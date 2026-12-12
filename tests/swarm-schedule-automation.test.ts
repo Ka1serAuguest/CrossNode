@@ -137,6 +137,69 @@ test('a draft compiles into one verbatim swarm_schedule create', () => {
   );
 });
 
+test('Antigravity-style timer conditions only reach the triggers that accept them', () => {
+  assert.deepEqual(
+    buildScheduleToolArgs(draft({ trigger: 'delay', seconds: 300, cancelOnMessage: 'any' })),
+    {
+      action: 'create',
+      target_name: 'coordinator',
+      prompt: 'Check the build and report back',
+      delay_seconds: 300,
+      cancel_on_message: 'any',
+    },
+  );
+  assert.deepEqual(
+    buildScheduleToolArgs(draft({ trigger: 'delay', seconds: 300, cancelOnMessage: 'worker-a' })),
+    {
+      action: 'create',
+      target_name: 'coordinator',
+      prompt: 'Check the build and report back',
+      delay_seconds: 300,
+      cancel_on_message: 'worker-a',
+    },
+    'a one-shot timer can be cancelled by one specific member',
+  );
+  assert.deepEqual(
+    buildScheduleToolArgs(draft({ trigger: 'delay', seconds: 300, daemon: true })),
+    {
+      action: 'create',
+      target_name: 'coordinator',
+      prompt: 'Check the build and report back',
+      delay_seconds: 300,
+    },
+    'a one-shot timer never becomes a daemon — the backend rejects that combination',
+  );
+  assert.deepEqual(
+    buildScheduleToolArgs(draft({ trigger: 'interval', seconds: 900, daemon: true })),
+    {
+      action: 'create',
+      target_name: 'coordinator',
+      prompt: 'Check the build and report back',
+      interval_seconds: 900,
+      is_daemon: true,
+    },
+    'a repeating job may stay resident, and never carries early cancellation',
+  );
+  assert.deepEqual(
+    buildScheduleToolArgs(draft({ trigger: 'cron', cron: '0 9 * * 1-5', daemon: true })),
+    {
+      action: 'create',
+      target_name: 'coordinator',
+      prompt: 'Check the build and report back',
+      cron: '0 9 * * 1-5',
+      is_daemon: true,
+    },
+  );
+});
+
+test('the creator exposes the Antigravity-style timer conditions', async () => {
+  const pane = await readFile(new URL('../packages/workbench/src/ui-swarm-pane.tsx', import.meta.url), 'utf8');
+  assert.match(pane, /cancelOnMessage/, 'the one-shot form offers early cancellation');
+  assert.match(pane, /draft\.daemon/, 'the repeating form offers the daemon flag');
+  assert.match(pane, /提前收到消息取消/, 'labelled the Antigravity way');
+  assert.match(pane, /跨回合持久常驻/);
+});
+
 test('wake-up targets list the coordinator first and never a killed member', () => {
   assert.deepEqual(
     scheduleTargetOptions([

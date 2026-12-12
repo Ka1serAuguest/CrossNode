@@ -18,6 +18,7 @@ import {
   splitTabsWithFocus,
   toggleSplitTab,
   urlHost,
+  webAiAppWindow,
   webAiHubOpenParams,
   webAiSiteStatus,
 } from '../packages/workbench/src/lib-center-stage.ts';
@@ -25,6 +26,7 @@ import {
 /** D3: Center Stage browser, SoM persistence, Web AI Hub shortcuts and the GrokBot send gate. */
 
 const panelSource = readFileSync(new URL('../packages/workbench/src/ui-center-stage.tsx', import.meta.url), 'utf8');
+const liveSource = readFileSync(new URL('../packages/workbench/src/ui-browser-live.tsx', import.meta.url), 'utf8');
 const schema = JSON.stringify(
   JSON.parse(readFileSync(new URL('../packages/contracts/generated/management-api.schema.json', import.meta.url), 'utf8')),
 );
@@ -47,6 +49,36 @@ test('the four built-in Web AI shortcuts resolve their hosts and pin the logged-
   assert.equal(webAiHubOpenParams(custom), null, 'a custom site never borrows the logged-in hub profile');
   assert.equal(normalizeCustomWebAiSite({ url: 'javascript:alert(1)' }), null);
   assert.equal(normalizeCustomWebAiSite({ url: 'localhost' }), null);
+});
+
+test('App Mode turns the four hub sites into named desktop app windows', () => {
+  assert.deepEqual(webAiAppWindow('https://grok.com/chat'), { siteId: 'grok', appName: 'Grok' });
+  assert.deepEqual(webAiAppWindow('https://chatgpt.com/c/abc'), { siteId: 'chatgpt', appName: 'ChatGPT' });
+  assert.deepEqual(webAiAppWindow('https://gemini.google.com/app'), { siteId: 'gemini', appName: 'Gemini' });
+  assert.deepEqual(webAiAppWindow('https://labs.google/fx/tools/flow'), { siteId: 'flow', appName: 'Flow' });
+  assert.equal(webAiAppWindow('https://example.com'), null, 'any other page keeps the ordinary browser chrome');
+  assert.equal(webAiAppWindow(''), null);
+  assert.equal(webAiAppWindow(null), null);
+  assert.deepEqual(
+    WEB_AI_SITES.map(site => webAiAppWindow(site.url)?.appName),
+    ['Grok', 'ChatGPT', 'Gemini', 'Flow'],
+    'every shortcut has a short app name for the 28px titlebar',
+  );
+});
+
+test('the app shell collapses the browser chrome behind the titlebar URL pill', () => {
+  assert.match(panelSource, /center-stage-appbar/, 'a 28px desktop titlebar strip is rendered per app window');
+  assert.match(panelSource, /center-stage-apps/, 'the four sites get a compact quick-switch app bar');
+  assert.match(panelSource, /appWindow=\{Boolean\(app\)\}/, 'only a hub tab in App Mode becomes an app window');
+  assert.match(panelSource, /appUrlOpen=\{urlOpen\}/, 'the URL pill brings the address chrome back on demand');
+  assert.match(panelSource, /data-tone="gate"/, 'the send gate stays visible as a titlebar badge');
+  assert.match(liveSource, /data-app-window/, 'the live view marks its app-window presentation');
+  assert.match(liveSource, /showChrome = !appWindow \|\| appUrlOpen/, 'the chrome collapses unless the URL pill is open');
+  assert.match(
+    liveSource,
+    /showControl = showChrome \|\| phase === 'disconnected'/,
+    'a lost stream keeps its reconnect control even without the chrome',
+  );
 });
 
 test('only tabs on the persistent hub profile can be reused', () => {

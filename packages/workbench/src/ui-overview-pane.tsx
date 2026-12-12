@@ -17,6 +17,8 @@ import {
   type GitStatusWithStats,
 } from './ui-git-commit-dialog.tsx';
 import { Icon } from './ui-icons.tsx';
+import type { Plan } from './lib-plan.ts';
+import { PlanCard } from './ui-plan.tsx';
 import { NativeSubagentEmbeddedSection, type OverviewSubagentsState } from './ui-native-subagents.tsx';
 import { OverviewContextSection, type OverviewFocusRequest } from './ui-overview-context.tsx';
 import { CenterStagePanel } from './ui-center-stage.tsx';
@@ -50,6 +52,20 @@ export type OverviewHostConfig = {
    * waits to auto-open until the user actually sends something. Undefined means started.
    */
   started?: boolean;
+  /** The live turn's plan; the Overview renders nothing at all while it has no items. */
+  plan?: Plan | null;
+  /** Custom `runtime_options.auto_compact` threshold, and the saver that persists it. */
+  autoCompact?: {
+    option: OverviewAutoCompactOption | null;
+    disabled?: boolean;
+    save: (next: OverviewAutoCompactOption) => unknown;
+  } | null;
+};
+
+/** `runtime_options.auto_compact` exactly as the coordinator's `autoCompactOptionSchema` accepts it. */
+export type OverviewAutoCompactOption = {
+  mode: 'default' | 'off' | 'window';
+  window_tokens?: number | null;
 };
 
 export type OverviewPaneProps = {
@@ -372,6 +388,98 @@ function formatInProgressOperation(op: string): string {
     default:
       return tr('操作进行中', 'In progress');
   }
+}
+
+/** Bounds mirror `autoCompactOptionSchema` in `packages/agent-host/src/inference-options.ts`. */
+const AUTO_COMPACT_MIN_TOKENS = 16_000;
+const AUTO_COMPACT_MAX_TOKENS = 2_000_000;
+const AUTO_COMPACT_FALLBACK_TOKENS = 200_000;
+
+function autoCompactTokensValid(tokens: number): boolean {
+  return Number.isInteger(tokens) && tokens >= AUTO_COMPACT_MIN_TOKENS && tokens <= AUTO_COMPACT_MAX_TOKENS;
+}
+
+/**
+ * 自动压缩门槛: the custom `runtime_options.auto_compact` threshold, next to the context reading.
+ * `default` and `off` are provider-native; `window` is enforced by the Coordinator host.
+ */
+function OverviewAutoCompact({ config }: { config: NonNullable<OverviewHostConfig['autoCompact']> }) {
+  useLocale();
+  const option = config.option ?? null;
+  const mode = option?.mode ?? 'default';
+  const [tokens, setTokens] = useState(String(option?.window_tokens ?? AUTO_COMPACT_FALLBACK_TOKENS));
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setTokens(String(option?.window_tokens ?? AUTO_COMPACT_FALLBACK_TOKENS));
+  }, [option?.window_tokens, mode]);
+  const parsed = Number(tokens);
+  const valid = mode !== 'window' || autoCompactTokensValid(parsed);
+  const commit = (next: OverviewAutoCompactOption) => {
+    setBusy(true);
+    void Promise.resolve()
+      .then(() => config.save(next))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="overview-autocompact" role="group" aria-label={tr('自动压缩门槛', 'Auto-compact threshold')}>
+      <span className="overview-autocompact-label">{tr('自动压缩门槛', 'Auto-compact threshold')}</span>
+      <div className="overview-autocompact-row">
+        <select
+          className="input overview-autocompact-mode"
+          value={mode}
+          disabled={config.disabled || busy}
+          onChange={(event) => {
+            const value = event.currentTarget.value as OverviewAutoCompactOption['mode'];
+            if (value !== 'window') {
+              commit({ mode: value });
+              return;
+            }
+            const next = Number(tokens);
+            commit({
+              mode: 'window',
+              window_tokens: autoCompactTokensValid(next) ? next : AUTO_COMPACT_FALLBACK_TOKENS,
+            });
+          }}
+        >
+          <option value="default">{tr('默认', 'Default')}</option>
+          <option value="off">{tr('关闭', 'Off')}</option>
+          <option value="window">{tr('自定义', 'Custom')}</option>
+        </select>
+        {mode === 'window' ? (
+          <input
+            className="input mono overview-autocompact-tokens"
+            type="number"
+            min={AUTO_COMPACT_MIN_TOKENS}
+            max={AUTO_COMPACT_MAX_TOKENS}
+            step={1000}
+            value={tokens}
+            disabled={config.disabled || busy}
+            aria-label={tr('自动压缩窗口（token）', 'Auto-compact window (tokens)')}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              setTokens(value);
+            }}
+            onBlur={() => {
+              if (valid) commit({ mode: 'window', window_tokens: parsed });
+            }}
+            onKeyDown={(event) => {
+              if (event.key !== 'Enter' || !valid) return;
+              event.preventDefault();
+              commit({ mode: 'window', window_tokens: parsed });
+            }}
+          />
+        ) : null}
+      </div>
+      {mode === 'window' && !valid ? (
+        <p className="overview-autocompact-hint" role="status">
+          {tr(
+            `需为 ${AUTO_COMPACT_MIN_TOKENS}–${AUTO_COMPACT_MAX_TOKENS} 的整数 token`,
+            `Must be a whole number of tokens between ${AUTO_COMPACT_MIN_TOKENS} and ${AUTO_COMPACT_MAX_TOKENS}`,
+          )}
+        </p>
+      ) : null}
+    </div>
+  );
 }
 
 export function OverviewPane({
@@ -1221,6 +1329,16 @@ export function OverviewPane({
           </section>
         ) : null}
 
+        {/* Plan: only while the agent actually has steps — otherwise nothing at all is rendered. */}
+        {host?.plan && host.plan.items.length > 0 ? (
+          <section className="overview-section overview-section-plan" aria-label={tr('执行计划', 'Plan')}>
+            <div className="overview-section-head">
+              <span className="overview-section-title">{tr('执行计划', 'Plan')}</span>
+            </div>
+            <PlanCard plan={host.plan} live={Boolean(host.active)} variant="overview" />
+          </section>
+        ) : null}
+
         {/* Section 3: Context window (moved here from the status bar) */}
         {effectiveProjectId && host?.conversationId ? (
         <CenterStagePanel
@@ -1230,6 +1348,7 @@ export function OverviewPane({
         />
       ) : null}
       <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
+      {host?.autoCompact ? <OverviewAutoCompact config={host.autoCompact} /> : null}
 
         {/* Section 4: Connectors */}
         <section className="overview-section" aria-label={tr('连接器', 'Connectors')}>

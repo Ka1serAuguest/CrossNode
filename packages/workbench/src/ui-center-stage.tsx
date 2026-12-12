@@ -14,6 +14,7 @@ import {
   matchesWebAiSite,
   isWebAiHubTab,
   toggleSplitTab,
+  webAiAppWindow,
   webAiHubOpenParams,
   webAiSiteStatus,
   type CenterStagePreference,
@@ -98,6 +99,8 @@ export function CenterStagePanel({
   const [pendingUrls, setPendingUrls] = useState<string[]>([]);
   const [recipeSite, setRecipeSite] = useState<'grokbot' | 'chatgpt' | 'gemini' | 'flow'>('grokbot');
   const [recipesOpen, setRecipesOpen] = useState(false);
+  /** Which app window has its `URL` pill open; one at a time keeps the stage uncluttered. */
+  const [urlPeekId, setUrlPeekId] = useState<string | null>(null);
   const action = useAction();
 
   useEffect(() => {
@@ -260,6 +263,11 @@ export function CenterStagePanel({
       ),
     );
 
+  const focusedTabView = openTabs.find((tab) => tab.browser_id === focusedTab) ?? null;
+  const gatePending = openTabs.some((tab) => extractSendConfirmation(tab.attention) !== null);
+  /** App Mode plus at least one hub tab: the stage collapses into desktop-app windows. */
+  const appShell = appMode && openTabs.some((tab) => webAiAppWindow(tab.url) !== null);
+
   const monitored = prefs.layout === 'split'
     ? splitTabs
     : focusedTab && activeIds.includes(focusedTab)
@@ -302,6 +310,33 @@ export function CenterStagePanel({
         </div>
       </header>
 
+      {appShell ? (
+        <div className="center-stage-apps" role="group" aria-label={tr('Web AI 应用', 'Web AI apps')}>
+          {WEB_AI_SITES.map((site) => {
+            const status = webAiSiteStatus(site, {
+              tabs: tabs as unknown as Parameters<typeof webAiSiteStatus>[1]['tabs'],
+              pendingUrls,
+            });
+            const appName = webAiAppWindow(site.url)?.appName ?? site.label;
+            const active = focusedTabView ? matchesWebAiSite(site, focusedTabView.url) : false;
+            return (
+              <button
+                key={site.id}
+                type="button"
+                className="center-stage-app"
+                data-status={status}
+                data-active={active || undefined}
+                disabled={readOnly || busy}
+                title={site.hint}
+                onClick={() => openSite(site)}
+              >
+                <span className="center-stage-app-glyph" aria-hidden="true">{appName.slice(0, 1)}</span>
+                <span className="center-stage-app-name">{appName}</span>
+              </button>
+            );
+          })}
+        </div>
+      ) : (
       <div className="center-stage-hub" role="group" aria-label={tr('Web AI 站点', 'Web AI sites')}>
         {WEB_AI_SITES.map((site) => {
           const status = webAiSiteStatus(site, {
@@ -333,6 +368,7 @@ export function CenterStagePanel({
           );
         })}
       </div>
+      )}
 
       {openTabs.map((tab) => {
         const confirmation = extractSendConfirmation(tab.attention);
@@ -401,17 +437,89 @@ export function CenterStagePanel({
           monitored.map((id) => {
             const tab = openTabs.find((item) => item.browser_id === id);
             if (!tab) return null;
+            const app = appMode ? webAiAppWindow(tab.url) : null;
+            const urlOpen = urlPeekId === id;
             return (
               <div
                 className="center-stage-cell"
                 key={id}
                 data-focused={focusedTab === id || undefined}
+                data-app-window={app ? 'true' : undefined}
                 onFocus={() => setFocusedTab(id)}
               >
+                {app ? (
+                  <div
+                    className="center-stage-appbar"
+                    role="toolbar"
+                    aria-label={tr(`${app.appName} 应用窗口`, `${app.appName} app window`)}
+                  >
+                    <span className="center-stage-appbar-id">
+                      <span className="center-stage-appbar-dot" aria-hidden="true" />
+                      <span className="center-stage-appbar-name">{app.appName}</span>
+                    </span>
+                    <span className="center-stage-appbar-tools">
+                      <button
+                        type="button"
+                        className="center-stage-pill"
+                        role="switch"
+                        aria-checked={appMode}
+                        data-active={appMode || undefined}
+                        disabled={readOnly || busy || !list.data}
+                        onClick={() => toggleSom(somOn, !appMode)}
+                      >
+                        {tr('应用模式', 'App mode')}
+                      </button>
+                      <button
+                        type="button"
+                        className="center-stage-pill"
+                        role="switch"
+                        aria-checked={somOn}
+                        data-active={somOn || undefined}
+                        disabled={readOnly || busy}
+                        onClick={() => toggleSom(!somOn)}
+                      >
+                        {tr('角标', 'SoM')}
+                      </button>
+                      <span
+                        className="center-stage-pill"
+                        data-tone="gate"
+                        data-pending={gatePending || undefined}
+                        title={
+                          gatePending
+                            ? tr('有高风险发送待人工确认', 'A high-risk send is waiting for you')
+                            : tr('发送闸门空闲', 'Send gate is idle')
+                        }
+                      >
+                        {tr('发送闸门', 'Send gate')}
+                      </span>
+                      <button
+                        type="button"
+                        className="center-stage-pill"
+                        aria-expanded={recipesOpen}
+                        data-active={recipesOpen || undefined}
+                        onClick={() => setRecipesOpen((value) => !value)}
+                      >
+                        {tr('配方', 'Recipe')}
+                      </button>
+                      <button
+                        type="button"
+                        className="center-stage-pill"
+                        data-quiet="true"
+                        aria-pressed={urlOpen}
+                        title={tr('展开地址栏查看或编辑原始 URL', 'Expand the address bar to inspect or edit the raw URL')}
+                        onClick={() => setUrlPeekId((current) => (current === id ? null : id))}
+                      >
+                        URL
+                      </button>
+                    </span>
+                  </div>
+                ) : null}
                 <LiveBrowser
                   base={base}
                   browserId={id}
                   stageAppMode={appMode}
+                  appWindow={Boolean(app)}
+                  appUrlOpen={urlOpen}
                   initialState={(tab.state ?? null) as never}
                   active={tab.active !== false}
                   source={(tab.source as 'web' | 'service' | 'local' | undefined) ?? 'web'}

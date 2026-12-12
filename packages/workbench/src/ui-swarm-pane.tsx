@@ -3547,7 +3547,7 @@ function SchedulesSection({
               </Select>
             </Field>
             {draft.trigger === 'delay' ? (
-              <Field label={tr('收到消息时取消', 'Cancel on message')}>
+              <Field label={tr('提前收到消息取消', 'Cancel on earlier message')}>
                 <Select value={draft.cancelOnMessage ?? 'never'} onChange={event => {
                   const cancelOnMessage = event.currentTarget.value;
                   setDraft(previous => ({ ...previous, cancelOnMessage }));
@@ -3565,7 +3565,7 @@ function SchedulesSection({
             <label><input type="checkbox" checked={!!draft.daemon} onChange={event => {
               const daemon = event.currentTarget.checked;
               setDraft(previous => ({ ...previous, daemon }));
-            }} /> {tr('常驻任务', 'Standing job')}</label>
+            }} /> {tr('跨回合持久常驻', 'Persistent across turns')}</label>
             <Field
               label={tr('最多运行次数（可选）', 'Max runs (optional)')}
               error={issueOf('maxRuns')}

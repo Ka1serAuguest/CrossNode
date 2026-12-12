@@ -239,8 +239,154 @@
   overflow-wrap: anywhere;
 }
 
+/* ── Web AI app windows (App Mode) ─────────────────────────────────────────────────────────
+   A hub tab renders as a frameless desktop app window: a 28px titlebar strip with the app
+   name on the left and compact pill controls on the right, and the streamed page full-bleed
+   underneath. Every other tab keeps the ordinary browser chrome. */
+
+.center-stage-apps {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.center-stage-apps::-webkit-scrollbar { display: none; }
+
+.center-stage-app {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 24px;
+  padding: 0 8px 0 4px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-3);
+  font: 500 11.5px/1 var(--sans);
+  cursor: pointer;
+}
+.center-stage-app:hover:not(:disabled) { background: var(--paper-2); color: var(--ink); }
+.center-stage-app:disabled { opacity: 0.55; cursor: not-allowed; }
+.center-stage-app:focus-visible { outline: 2px solid var(--persimmon); outline-offset: 1px; }
+.center-stage-app[data-active] {
+  border-color: var(--line);
+  background: var(--paper-2);
+  color: var(--ink);
+}
+
+.center-stage-app-glyph {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  background: var(--line-2);
+  color: var(--paper);
+  font: 600 10px/1 var(--sans);
+}
+.center-stage-app[data-status='live'] .center-stage-app-glyph { background: #3d7a35; }
+.center-stage-app[data-status='opening'] .center-stage-app-glyph { background: var(--persimmon); }
+.center-stage-app[data-status='attention'] .center-stage-app-glyph { background: var(--saffron); }
+
+.center-stage-app-name { min-width: 0; white-space: nowrap; }
+
+.center-stage-cell[data-app-window] {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  background: var(--paper);
+}
+
+.center-stage-appbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: none;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 6px 0 9px;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper-2);
+  min-width: 0;
+}
+
+.center-stage-appbar-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.center-stage-appbar-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--persimmon);
+}
+.center-stage-appbar-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font: 600 12px/1 var(--sans);
+  letter-spacing: 0.01em;
+}
+
+.center-stage-appbar-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-width: 0;
+}
+
+.center-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink-2);
+  font: 500 10.5px/1 var(--sans);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.center-stage-pill[data-active] {
+  border-color: color-mix(in srgb, var(--persimmon) 42%, var(--line-2));
+  color: var(--ink);
+}
+.center-stage-pill[data-quiet] { border-color: transparent; background: transparent; color: var(--ink-3); }
+.center-stage-pill[data-quiet][aria-pressed='true'] {
+  border-color: var(--line);
+  background: var(--paper);
+  color: var(--ink);
+}
+.center-stage-pill:disabled { opacity: 0.5; cursor: not-allowed; }
+.center-stage-pill:focus-visible { outline: 2px solid var(--persimmon); outline-offset: 1px; }
+.center-stage-pill[data-tone='gate'] { cursor: default; color: var(--ink-3); }
+.center-stage-pill[data-tone='gate'][data-pending] {
+  border-color: color-mix(in srgb, var(--saffron) 45%, var(--line));
+  background: color-mix(in srgb, var(--saffron) 12%, var(--paper));
+  color: var(--saffron-ink);
+}
+
+/* With the chrome collapsed the streamed page owns the whole window body. */
+.center-stage-cell[data-app-window] .task-browser-live { flex: 1; min-height: 0; }
+.center-stage-cell[data-app-window] .task-browser-viewport { border-radius: 0 0 9px 9px; }
+
 @media (max-width: 520px) {
   .center-stage-monitor[data-layout='split'] { grid-template-columns: minmax(0, 1fr); }
+  .center-stage-appbar-tools { gap: 2px; }
+  .center-stage-pill { padding: 0 5px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

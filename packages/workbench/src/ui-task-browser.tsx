@@ -539,7 +539,9 @@ export function TaskBrowserWorkspace({
         previous.refreshKey === config.refreshKey &&
         previous.onOpenWorktreeDialog === config.onOpenWorktreeDialog &&
         previous.compact === config.compact &&
-        previous.started === config.started
+        previous.started === config.started &&
+        previous.plan === config.plan &&
+        previous.autoCompact === config.autoCompact
       ) {
         return previous;
       }

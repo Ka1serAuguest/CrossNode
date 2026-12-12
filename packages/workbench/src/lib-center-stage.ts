@@ -128,6 +128,32 @@ export function matchWebAiSiteId(url: string | null | undefined): string | null 
   return WEB_AI_SITES.find((site) => matchesWebAiSite(site, url))?.id ?? null;
 }
 
+/** Short desktop-app names for the four hub sites, as shown in the 28px app titlebar. */
+const WEB_AI_APP_NAMES: Readonly<Record<string, string>> = {
+  grok: 'Grok',
+  chatgpt: 'ChatGPT',
+  gemini: 'Gemini',
+  flow: 'Flow',
+};
+
+export interface WebAiAppWindow {
+  siteId: string;
+  /** The short app name: `Grok`, `ChatGPT`, `Gemini` or `Flow`. */
+  appName: string;
+}
+
+/**
+ * The standalone desktop-app window a URL belongs to, or null for any other page.
+ * Only the four hub sites ever collapse into an app titlebar; every other tab keeps the
+ * full browser chrome.
+ */
+export function webAiAppWindow(url: string | null | undefined): WebAiAppWindow | null {
+  const siteId = matchWebAiSiteId(url);
+  if (!siteId) return null;
+  const appName = WEB_AI_APP_NAMES[siteId];
+  return appName ? { siteId, appName } : null;
+}
+
 export interface WebAiTabLike {
   browser_id: string;
   url?: string | null;

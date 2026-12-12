@@ -126,6 +126,8 @@ export function LiveBrowser({
   browserId,
   initialState,
   stageAppMode,
+  appWindow = false,
+  appUrlOpen = false,
   agentEnabled = true,
   opening = false,
   active = true,
@@ -141,6 +143,10 @@ export function LiveBrowser({
   browserId: string;
   initialState: LiveState | null;
   stageAppMode?: boolean;
+  /** App-window presentation: the stage draws a 28px desktop titlebar, so the browser chrome collapses. */
+  appWindow?: boolean;
+  /** The titlebar's `URL` pill is open, so the full address/navigation chrome returns for inspection. */
+  appUrlOpen?: boolean;
   agentEnabled?: boolean;
   active?: boolean;
   opening?: boolean;
@@ -1233,6 +1239,10 @@ export function LiveBrowser({
               : tr('实时', 'Live');
 
   const canPick = state?.capabilities?.element_picker !== false;
+  // In an app window the stage owns the titlebar; the URL pill brings the chrome back on demand.
+  // A lost stream still shows its control row, so "reconnect" never disappears with the chrome.
+  const showChrome = !appWindow || appUrlOpen;
+  const showControl = showChrome || phase === 'disconnected';
   const hoverOverlayRect =
     picking && hoverHit && lastFrame.current && canvas.current
       ? browserRectToCanvas(
@@ -1243,6 +1253,7 @@ export function LiveBrowser({
       : null;
 
   return <div className="task-browser-live" data-presentation="stream"
+    data-app-window={appWindow ? '1' : undefined}
     onKeyDown={(event) => {
       if (event.key === 'Escape' && (picking || picked)) {
         event.preventDefault();
@@ -1252,7 +1263,7 @@ export function LiveBrowser({
       }
       handleBrowserPaneShortcut(event, addressInput);
     }}>
-    <BrowserToolbar
+    {showChrome ? <BrowserToolbar
       address={address}
       currentUrl={shownUrl}
       inputRef={addressInput}
@@ -1289,8 +1300,8 @@ export function LiveBrowser({
           setError(message(failure));
         }
       }}
-    />
-    <div className="task-browser-control">
+    /> : null}
+    {showControl ? <div className="task-browser-control">
       <span className="task-browser-stream-state" data-live={phase === 'live'} data-load-phase={loadPhase} aria-live="polite">
         <i />{statusText}
       </span>
@@ -1299,7 +1310,7 @@ export function LiveBrowser({
         {!agentEnabled && controlMode !== 'owner' ? tr("Agent 访问已关闭", "Agent access off") : ''}
       </span>
       {phase === 'disconnected' ? <Button small variant="quiet" onClick={() => { setError(''); setRetry((value) => value + 1); }}>{tr("重新连接画面", "Reconnect view")}</Button> : null}
-    </div>
+    </div> : null}
     <BrowserPopupBanner
       notice={popupNotice}
       dismissed={popupDismissed}
@@ -1437,13 +1448,13 @@ export function LiveBrowser({
           sendText(text);
         }} />
     </div>
-    <div className="task-browser-footer">
+    {showChrome ? <div className="task-browser-footer">
       <span className="task-browser-stream-size" data-stream-size="true"
         title={tr("页面尺寸 · 像素倍率", "Page size · pixel ratio")}>
         {formatBrowserStreamSize(state?.width, state?.height, state?.device_scale_factor)}
       </span>
       <BrowserViewportPresets value={viewportMode} disabled={!interactive} onSelect={selectViewportMode} />
       <span className="task-browser-footer-hint">{tr("点击页面后输入", "Click the page to type")}</span>
-    </div>
+    </div> : null}
   </div>;
 }

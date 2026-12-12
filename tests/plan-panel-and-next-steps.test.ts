@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { build } from 'esbuild';
 import { testBrowser } from './helpers/browser.ts';
@@ -85,6 +86,8 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
               <div id="plan-empty"><PlanCard plan={emptyPlan} live /></div>
               <div id="plan-null"><PlanCard plan={null} live={false} /></div>
               <div id="plan-active"><PlanCard plan={activePlan} live /></div>
+              <div id="plan-overview"><PlanCard plan={activePlan} live variant="overview" /></div>
+              <div id="plan-overview-empty"><PlanCard plan={emptyPlan} live variant="overview" /></div>
               <div id="next-empty">
                 <NextStepsBar turnId="t1" suggestions={[]} onSend={() => {}} onPrefill={() => {}} />
               </div>
@@ -170,6 +173,13 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
     elements.filter(element => getComputedStyle(element).textDecorationLine.includes('line-through')).length);
   assert.equal(struck, 0, 'plan text is never struck through');
 
+  // Overview variant: the right-sidebar list, with no collapsible head, and still 0px without items.
+  await page.locator('#plan-overview .turn-plan').waitFor();
+  assert.equal(await page.locator('#plan-overview .turn-plan-item').count(), 4);
+  assert.equal(await page.locator('#plan-overview .turn-plan-head').count(), 0, 'the overview variant has no collapsible head');
+  assert.equal(await page.locator('#plan-overview-empty').innerHTML(), '', 'no steps renders nothing in the overview either');
+  assert.equal((await page.locator('#plan-overview-empty').boundingBox())?.height ?? 0, 0, 'and it takes 0px');
+
   // F2 — zero forced: nothing to suggest, nothing rendered.
   assert.equal(await page.locator('#next-empty').innerHTML(), '', 'no suggestions renders nothing');
   assert.equal((await page.locator('#next-empty').boundingBox())?.height ?? 0, 0, 'an empty suggestion bar takes 0px');
@@ -193,4 +203,19 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
   assert.ok(!html.includes('<!--'), 'no HTML comment survives rendering');
 
   assert.deepEqual(errors, []);
+});
+
+test('the right-sidebar Overview shows a plan only while it has steps, next to the auto-compact threshold', () => {
+  const overview = readFileSync(new URL('../packages/workbench/src/ui-overview-pane.tsx', import.meta.url), 'utf8');
+  assert.match(overview, /host\?\.plan && host\.plan\.items\.length > 0/, 'no steps, no section at all');
+  assert.match(overview, /<PlanCard plan=\{host\.plan\} live=\{Boolean\(host\.active\)\} variant="overview" \/>/);
+  assert.match(overview, /overview-autocompact/, 'the threshold control sits with the Context section');
+  assert.match(overview, /AUTO_COMPACT_MIN_TOKENS = 16_000/, 'bounds mirror the coordinator schema');
+  assert.match(overview, /AUTO_COMPACT_MAX_TOKENS = 2_000_000/);
+  assert.match(overview, /auto_compact/, 'the control persists runtime_options.auto_compact');
+
+  const detail = readFileSync(new URL('../packages/workbench/src/sessions/ConversationDetail.tsx', import.meta.url), 'utf8');
+  assert.match(detail, /plan: overviewPlan/, 'the chat feeds the live plan into the sidebar');
+  assert.match(detail, /autoCompact: overviewAutoCompact/);
+  assert.match(detail, /auto_compact: next/, 'the saver writes the same runtime option as /auto_compact');
 });

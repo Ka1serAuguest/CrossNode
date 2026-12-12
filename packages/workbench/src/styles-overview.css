@@ -2171,3 +2171,58 @@
     display: none;
   }
 }
+
+/* ── Overview plan + auto-compact threshold ──────────────────────────────────────────────────
+   The plan section only exists while the agent has steps, so it never reserves empty space.
+   The threshold control is one compact row that belongs visually to the Context section. */
+
+.overview-section-plan {
+  min-width: 0;
+}
+
+.overview-section-plan .turn-plan {
+  min-width: 0;
+}
+
+.overview-autocompact {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  margin-top: -4px;
+  padding: 0 2px;
+}
+
+.overview-autocompact-label {
+  color: var(--ink-3);
+  font: 500 11.5px/1.3 var(--sans);
+}
+
+.overview-autocompact-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.overview-autocompact-mode {
+  flex: 0 0 auto;
+  width: 96px;
+  height: 24px;
+  padding: 2px 6px;
+  font: 12px/1.3 var(--sans);
+}
+
+.overview-autocompact-tokens {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 2px 8px;
+  font: 12px/1.3 var(--mono);
+}
+
+.overview-autocompact-hint {
+  margin: 0;
+  color: var(--saffron-ink);
+  font: 11.5px/1.5 var(--sans);
+}

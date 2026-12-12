@@ -157,6 +157,7 @@ import { isLocalExecutionNode } from '../lib-directory-refs.ts';
 import { callSeatAttachmentDraftKey, callSeatDraftKey, readCallSeatDrafts, writeCallSeatDrafts } from '../lib-call-seat-drafts.ts';
 import { TaskBrowserHeaderTools, useTaskBrowserTools } from '../ui-task-browser.tsx';
 import { OverviewCompactBridge, type OverviewCompactState } from '../ui-overview-context.tsx';
+import type { OverviewAutoCompactOption } from '../ui-overview-pane.tsx';
 import { sharedFileLocateCache } from '../lib-file-locate-cache.ts';
 import { TitlebarCenterPortal, useTitlebarSlots } from '../ui-titlebar.tsx';
 import { Icon } from '../ui-icons.tsx';
@@ -2446,6 +2447,34 @@ export function ConversationDetail({
       : overviewPermMode === 'read_only'
         ? tr('当前会话处于只读权限模式', 'Current conversation is in read-only mode')
         : null;
+  // The sidebar's auto-compact threshold reads the live conversation, so the saver stays stable.
+  const saveOverviewAutoCompact = useCallback(
+    async (next: OverviewAutoCompactOption) => {
+      const current = latestConversationRef.current;
+      if (!current) return;
+      await mutate(
+        'conversations.update',
+        {
+          conversation_id: current.id,
+          expected_revision: current.revision,
+          runtime_options: { ...current.runtime_options, auto_compact: next },
+        },
+        tr('自动压缩', 'Auto-compact'),
+        { project_id: project.id },
+      );
+    },
+    [project.id],
+  );
+  const overviewAutoCompactOption = currentConversation?.runtime_options.auto_compact ?? null;
+  const overviewAutoCompact = useMemo(
+    () =>
+      currentConversation
+        ? { option: overviewAutoCompactOption, disabled: overviewReadOnly, save: saveOverviewAutoCompact }
+        : null,
+    [currentConversation, overviewAutoCompactOption, overviewReadOnly, saveOverviewAutoCompact],
+  );
+  // The sidebar plan mirrors the docked composer plan; it renders nothing without items.
+  const overviewPlan = dockedPlan?.plan ?? null;
   const swarmWorking = Boolean(
     (currentConversation?.swarm_activity?.working_members ?? 0) > 0 ||
       swarmStatusSnapshot.data?.members.some((member) =>
@@ -2484,6 +2513,8 @@ export function ConversationDetail({
       onOpenWorktreeDialog: boundCheckoutId ? openOverviewWorktreeDialog : undefined,
       compact: overviewCompact,
       started: overviewStarted,
+      plan: overviewPlan,
+      autoCompact: overviewAutoCompact,
     });
     return () => registerOverviewHost(null);
   }, [
@@ -2505,6 +2536,8 @@ export function ConversationDetail({
     openOverviewWorktreeDialog,
     overviewCompact,
     overviewStarted,
+    overviewPlan,
+    overviewAutoCompact,
   ]);
   const turnNavItems = useMemo<TurnNavItem[]>(() => {
     void chatLocale;
