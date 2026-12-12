@@ -39,12 +39,15 @@ export const workbenchLastRouteSchema = z.object({
 }).strict();
 export type WorkbenchLastRoute = z.infer<typeof workbenchLastRouteSchema>;
 export type NotificationMode = 'never' | 'background' | 'always';
+export type SwarmAutoBootstrapMode = 'on_user_request' | 'always' | 'manual_only';
 export interface WorkbenchPreferenceValues {
   locale: WorkbenchLocale;
   notify_mode: NotificationMode;
   notify_approvals: boolean;
   memory_enabled: boolean;
   usage_limit_auto_continue: boolean;
+  interleaved_progress_commentary: boolean;
+  swarm_auto_bootstrap: SwarmAutoBootstrapMode;
   last_route: WorkbenchLastRoute | null;
   reply_font_style: ReplyFontStyle;
   local_font_family: string | null;
@@ -77,6 +80,8 @@ export class WorkbenchPreferences {
     const approvals = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('notify_approvals');
     const memory = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('memory_enabled');
     const usageLimitAutoContinue = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('usage_limit_auto_continue');
+    const swarmAutoBootstrapRow = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('swarm_auto_bootstrap');
+    const commentary = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('interleaved_progress_commentary');
     const saved = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('last_route');
     const replyFontStyle = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('reply_font_style');
     let last_route: WorkbenchLastRoute | null = null;
@@ -86,12 +91,18 @@ export class WorkbenchPreferences {
     }
     const notify_mode: NotificationMode =
       mode?.value === 'never' || mode?.value === 'always' ? mode.value : 'background';
+    const swarm_auto_bootstrap: SwarmAutoBootstrapMode =
+      swarmAutoBootstrapRow?.value === 'always' || swarmAutoBootstrapRow?.value === 'manual_only'
+        ? swarmAutoBootstrapRow.value
+        : 'on_user_request';
     return {
       locale: row?.value === 'en' ? 'en' : row?.value === 'zh-TW' ? 'zh-TW' : 'zh-CN',
       notify_mode,
       notify_approvals: approvals?.value !== '0',
       memory_enabled: memory?.value !== '0',
       usage_limit_auto_continue: usageLimitAutoContinue?.value !== '0',
+      interleaved_progress_commentary: commentary?.value === '1',
+      swarm_auto_bootstrap,
       last_route,
       reply_font_style: replyFontStyle?.value === 'sans' ? 'sans' : 'serif',
       local_font_family: this.readFontFamily('local_font_family'),
@@ -112,6 +123,8 @@ export class WorkbenchPreferences {
       ui_font_family?: string | null;
       mono_font_family?: string | null;
     },
+    swarmAutoBootstrap?: SwarmAutoBootstrapMode,
+    interleavedProgressCommentary?: boolean,
   ) {
     this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('locale', locale);
     if (notifyMode !== undefined)
@@ -122,6 +135,10 @@ export class WorkbenchPreferences {
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('memory_enabled', memoryEnabled ? '1' : '0');
     if (usageLimitAutoContinue !== undefined)
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('usage_limit_auto_continue', usageLimitAutoContinue ? '1' : '0');
+    if (swarmAutoBootstrap !== undefined)
+      this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('swarm_auto_bootstrap', swarmAutoBootstrap);
+    if (interleavedProgressCommentary !== undefined)
+      this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('interleaved_progress_commentary', interleavedProgressCommentary ? '1' : '0');
     if (lastRoute === null) this.db.prepare('DELETE FROM workbench_preferences WHERE key=?').run('last_route');
     else if (lastRoute !== undefined)
       this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')

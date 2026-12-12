@@ -36,6 +36,74 @@ export const userInputRequestSchema = z
 export type UserQuestion = z.infer<typeof userQuestionSchema>;
 export type UserAnswer = z.infer<typeof userAnswerSchema>;
 export type UserInputRequest = z.infer<typeof userInputRequestSchema>;
+
+/** Model-facing schema for Crossnode's universal `ask_user_questions` MCP tool. */
+export const askUserQuestionOptionSchema = z
+  .object({
+    label: z.string().trim().min(1).max(200),
+    description: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export const askUserQuestionItemSchema = z
+  .object({
+    id: z.string().trim().min(1).max(80).optional(),
+    header: z.string().trim().max(80).optional(),
+    question: z.string().trim().min(1).max(1000),
+    detail: z.string().trim().max(2000).optional(),
+    options: z.array(askUserQuestionOptionSchema).max(12).optional(),
+    multi_select: z.boolean().optional(),
+    allow_custom: z.boolean().optional(),
+  })
+  .strict();
+
+export const askUserQuestionsSchema = z
+  .object({
+    idempotency_key: z.string().min(1).max(200),
+    questions: z.array(askUserQuestionItemSchema).min(1).max(10),
+  })
+  .strict();
+
+export type AskUserQuestionsInput = z.infer<typeof askUserQuestionsSchema>;
+
+/** Normalize model-facing `ask_user_questions` input into a Host `UserInputRequest`. */
+export function buildUserInputRequestFromAskTool(
+  raw: AskUserQuestionsInput,
+  meta: {
+    provider: UserInputRequest['provider'];
+    execution_node: string;
+    source?: NativeAgentSource;
+  },
+): UserInputRequest {
+  const usedIds = new Set<string>();
+  const questions: UserQuestion[] = raw.questions.map((item, index) => {
+    const base = item.id?.trim() || `q${index + 1}`;
+    let uniqueId = base;
+    let suffix = 2;
+    while (usedIds.has(uniqueId)) {
+      uniqueId = `${base}_${suffix++}`;
+    }
+    usedIds.add(uniqueId);
+    return {
+      id: uniqueId,
+      question: item.question,
+      ...(item.header ? { header: item.header } : {}),
+      ...(item.detail ? { detail: item.detail } : {}),
+      ...(item.options?.length ? { options: item.options } : {}),
+      multi_select: item.multi_select ?? false,
+      allow_custom: item.allow_custom ?? true,
+      secret: false,
+    };
+  });
+  return userInputRequestSchema.parse({
+    idempotency_key: raw.idempotency_key,
+    provider: meta.provider,
+    native_tool: 'ask_user_questions',
+    execution_node: meta.execution_node,
+    ...(meta.source ? { source: meta.source } : {}),
+    questions,
+  });
+}
 export interface UserInputRecord {
   id: string;
   project_id: string;

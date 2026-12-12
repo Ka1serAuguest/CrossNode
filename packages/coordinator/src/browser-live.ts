@@ -1,4 +1,11 @@
-import { createHash } from 'node:crypto';
+import type {
+  BrowserAttention,
+  BrowserSendConfirmation,
+  BrowserUploadProgress,
+  WebAiHubSiteKey,
+} from '../../contracts/src/browser-target.ts';
+import { verificationVisible } from './browser-web-ai-hub.ts';
+import { createHash, randomUUID } from 'node:crypto';
 import type { CDPSession, Page } from 'playwright-core';
 import { z } from 'zod';
 import { CrossnodeError, id } from '../../contracts/src/index.ts';
@@ -46,9 +53,13 @@ export interface BrowserActor {
   expected_revision?: number;
   /** Trusted Host callback; never serialized or accepted from Agent arguments. */
   before_action?: () => void;
+  resolveUploadFiles?: () => Promise<import('../../p0-host/src/files.ts').Files>;
+  resolveDownloadFiles?: () => Promise<import('../../p0-host/src/files.ts').Files>;
 }
 
 export interface BrowserLiveState {
+  attention?: BrowserAttention;
+  upload?: BrowserUploadProgress;
   browser_id: string;
   mode: 'agent' | 'taking_over' | 'owner';
   control_epoch: number;
@@ -288,6 +299,17 @@ export class BrowserLive {
   private lastMouseY?: number;
   private frameTimer?: ReturnType<typeof setTimeout>;
   private sharpFrameTimer?: ReturnType<typeof setTimeout>;
+  private verificationAttention = false;
+  private pendingSendConfirmation?: BrowserSendConfirmation & { doc_epoch: number };
+  private approvedSend?: {
+    confirmation_id: string;
+    site: WebAiHubSiteKey;
+    doc_epoch: number;
+    prompt_preview: string;
+    expires_at: number;
+  };
+  private upload?: BrowserUploadProgress;
+  private verificationProbe?: Promise<void>;
   private leaseTimer: ReturnType<typeof setInterval>;
 
   constructor(
@@ -317,6 +339,7 @@ export class BrowserLive {
     this.leaseTimer = setInterval(() => {
       this.expireOwner();
       if (this.viewers.size && Date.now() - this.lastTitleReadAt >= 1000) void this.refreshTitle();
+      else if (this.verificationAttention || this.queued > 0) void this.refreshAttention();
     }, 500);
     this.leaseTimer.unref();
     void this.refreshTitle();
@@ -347,6 +370,203 @@ export class BrowserLive {
     return () => {
       this.stateListeners.delete(listener);
     };
+  }
+
+  setUpload(progress: BrowserUploadProgress) {
+    this.upload = progress;
+    this.emitState();
+  }
+
+  currentAttention(): BrowserAttention | undefined {
+    if (this.verificationAttention) return { reason: 'human_attention_required' };
+    if (this.pendingSendConfirmation) {
+      if (this.pendingSendConfirmation.doc_epoch !== this.docEpoch) {
+        this.pendingSendConfirmation = undefined;
+        return undefined;
+      }
+      const pending = this.pendingSendConfirmation;
+      return {
+        reason: 'send_confirmation_required',
+        confirmation_id: pending.confirmation_id,
+        site: pending.site,
+        action: pending.action,
+        summary: pending.summary,
+        prompt_preview: pending.prompt_preview,
+        requested_at: pending.requested_at,
+      };
+    }
+    return undefined;
+  }
+
+  requestSendConfirmation(input: {
+    site: WebAiHubSiteKey;
+    url: string;
+    action: string;
+    summary: string;
+    prompt_preview: string;
+    doc_epoch: number;
+    target_selector?: string;
+    target_ref?: string;
+  }): Extract<BrowserAttention, { reason: 'send_confirmation_required' }> {
+    this.requireOpen();
+    if (this.verificationAttention) {
+      fail('BROWSER_OWNER_CONTROLLED', 'human_attention_required: complete verification in the task browser before continuing.');
+    }
+    const normalizedSummary = input.summary.slice(0, 240);
+    const normalizedPreview = input.prompt_preview.slice(0, 500);
+    const existing = this.pendingSendConfirmation;
+    if (
+      existing &&
+      existing.site === input.site &&
+      existing.doc_epoch === input.doc_epoch &&
+      existing.prompt_preview === normalizedPreview
+    ) {
+      const reused: BrowserSendConfirmation & { doc_epoch: number } = {
+        ...existing,
+        url: input.url,
+        action: input.action,
+        summary: normalizedSummary,
+        ...(input.target_selector ? { target_selector: input.target_selector } : {}),
+        ...(input.target_ref ? { target_ref: input.target_ref } : {}),
+      };
+      this.pendingSendConfirmation = reused;
+      this.approvedSend = undefined;
+      this.emitState();
+      return {
+        reason: 'send_confirmation_required',
+        confirmation_id: reused.confirmation_id,
+        site: reused.site,
+        action: reused.action,
+        summary: reused.summary,
+        prompt_preview: reused.prompt_preview,
+        requested_at: reused.requested_at,
+      };
+    }
+    const pending: BrowserSendConfirmation & { doc_epoch: number } = {
+      confirmation_id: 'confirm_' + randomUUID().replaceAll('-', '').slice(0, 12),
+      site: input.site,
+      url: input.url,
+      action: input.action,
+      summary: normalizedSummary,
+      prompt_preview: normalizedPreview,
+      requested_at: new Date().toISOString(),
+      doc_epoch: input.doc_epoch,
+      ...(input.target_selector ? { target_selector: input.target_selector } : {}),
+      ...(input.target_ref ? { target_ref: input.target_ref } : {}),
+    };
+    this.pendingSendConfirmation = pending;
+    this.approvedSend = undefined;
+    this.record('send_confirmation.requested', {
+      confirmation_id: pending.confirmation_id,
+      site: pending.site,
+      action: pending.action,
+    });
+    this.emitState();
+    return {
+      reason: 'send_confirmation_required',
+      confirmation_id: pending.confirmation_id,
+      site: pending.site,
+      action: pending.action,
+      summary: pending.summary,
+      prompt_preview: pending.prompt_preview,
+      requested_at: pending.requested_at,
+    };
+  }
+
+  resolveSendConfirmation(
+    confirmationId: string,
+    decision: 'approve' | 'reject',
+  ): { decision: 'approve' | 'reject'; confirmation_id: string; state: BrowserLiveState } {
+    this.requireOpen();
+    if (this.verificationAttention) {
+      fail('BROWSER_OWNER_CONTROLLED', 'human_attention_required: complete verification in the task browser before approving any send.');
+    }
+    const pending = this.pendingSendConfirmation;
+    if (!pending || pending.doc_epoch !== this.docEpoch || pending.confirmation_id !== confirmationId) {
+      if (pending && pending.doc_epoch !== this.docEpoch) {
+        this.pendingSendConfirmation = undefined;
+      }
+      fail('VERSION_CONFLICT', 'Pending send confirmation does not match or has already been resolved.');
+    }
+    this.pendingSendConfirmation = undefined;
+    if (decision === 'approve') {
+      this.approvedSend = {
+        confirmation_id: pending.confirmation_id,
+        site: pending.site,
+        doc_epoch: pending.doc_epoch,
+        prompt_preview: pending.prompt_preview,
+        expires_at: Date.now() + 5 * 60 * 1000,
+      };
+      this.record('send_confirmation.approved', {
+        confirmation_id: pending.confirmation_id,
+        site: pending.site,
+      });
+    } else {
+      this.approvedSend = undefined;
+      this.record('send_confirmation.rejected', {
+        confirmation_id: pending.confirmation_id,
+        site: pending.site,
+      });
+    }
+    this.emitState();
+    return { decision, confirmation_id: pending.confirmation_id, state: this.state() };
+  }
+
+  consumeApprovedSend(site: WebAiHubSiteKey, docEpoch: number, promptPreview: string): boolean {
+    const approved = this.approvedSend;
+    if (!approved) return false;
+    if (
+      approved.expires_at < Date.now() ||
+      approved.site !== site ||
+      approved.doc_epoch !== docEpoch ||
+      approved.prompt_preview !== promptPreview
+    ) {
+      this.approvedSend = undefined;
+      return false;
+    }
+    this.approvedSend = undefined;
+    return true;
+  }
+
+  clearApprovedSend() {
+    this.approvedSend = undefined;
+  }
+
+  refreshAttention() {
+    if (this.closed || this.navigationMode !== 'public_web' || !this.isRealPage()) return Promise.resolve();
+    if (this.verificationProbe) return this.verificationProbe;
+    const epoch = this.docEpoch;
+    this.verificationProbe = verificationVisible(this.page).then(visible => {
+      if (this.closed || epoch !== this.docEpoch || visible === this.verificationAttention) return;
+      this.verificationAttention = visible;
+      this.record(visible ? 'human_attention_required' : 'verification.cleared', {});
+      this.emitState();
+    }).catch(() => { /* A navigation can replace the execution context. */ })
+      .finally(() => { this.verificationProbe = undefined; });
+    return this.verificationProbe;
+  }
+
+  async checkVerification() {
+    if (this.navigationMode !== 'public_web') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.refreshAttention(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new CrossnodeError('TIMEOUT', 'Verification check did not complete.')), 1500);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  assertAutomation(epoch: number) {
+    this.requireOpen();
+    if (this.verificationAttention)
+      fail('BROWSER_OWNER_CONTROLLED', 'human_attention_required: complete verification in the task browser before continuing.');
+    if (this.mode !== 'agent' || epoch !== this.controlEpoch)
+      fail('BROWSER_CONTROL_CHANGED', 'Browser control changed during the action.');
   }
 
   setPopupNotice(notice: BrowserPopupNotice | null) {
@@ -516,6 +736,9 @@ export class BrowserLive {
 
   private navigation = (frame: ReturnType<Page['mainFrame']>) => {
     if (frame !== this.page.mainFrame()) return;
+    const hadPendingConfirmation = Boolean(this.pendingSendConfirmation);
+    this.pendingSendConfirmation = undefined;
+    this.approvedSend = undefined;
     this.pageRevision++;
     this.viewportEpoch++;
     this.viewportChangedAt = Date.now();
@@ -534,14 +757,19 @@ export class BrowserLive {
     }
     this.pickerBaseline = null;
     if (this.loadPhase === 'error') this.loadPhase = this.loading ? 'loading' : 'idle';
+    if (hadPendingConfirmation) this.emitState();
     this.requestFrame();
     void this.refreshTitle();
     void this.refreshNavigationHistory().finally(() => this.emitState());
   };
   private documentCommitted = () => {
+    const hadPendingConfirmation = Boolean(this.pendingSendConfirmation);
     this.docEpoch++;
+    this.pendingSendConfirmation = undefined;
+    this.approvedSend = undefined;
     this.lastNavigationAt = Date.now();
     this.onNavigationHook?.();
+    if (hadPendingConfirmation) this.emitState();
     this.loaded();
     this.requestFrame(true);
   };
@@ -597,6 +825,7 @@ export class BrowserLive {
     if (this.closed) return Promise.resolve();
     if (this.titleRefresh) return this.titleRefresh;
     this.lastTitleReadAt = Date.now();
+    void this.refreshAttention();
     this.titleRefresh = this.page.title().then(title => {
       if (!this.closed) this.title = title.slice(0, 500);
     }).catch(() => {}).finally(() => { this.titleRefresh = undefined; });
@@ -614,8 +843,11 @@ export class BrowserLive {
   state(): BrowserLiveState {
     const viewport = this.page.viewportSize() ?? { width: 1280, height: 800 };
     const agentActive = this.mode === 'agent' && this.agentExpires > Date.now();
+    const attention = this.currentAttention();
     return {
       browser_id: this.browserId,
+      ...(attention ? { attention } : {}),
+      ...(this.upload ? { upload: this.upload } : {}),
       mode: this.mode,
       control_epoch: this.controlEpoch,
       owner_id: this.ownerId,
@@ -1034,6 +1266,7 @@ export class BrowserLive {
           ? 'The user is interacting with this page. Wait briefly, then read the current page before acting.'
           : 'The user has taken control of this page. Wait until control is returned.',
       );
+    this.assertAutomation(epoch);
     if (actor?.expected_revision !== undefined && actor.expected_revision !== this.pageRevision)
       fail(
         'BROWSER_PAGE_CHANGED',
@@ -1075,6 +1308,7 @@ export class BrowserLive {
     this.requireOpen();
     this.assertAgent(actor, epoch);
     return this.enqueue(async () => {
+      await this.checkVerification();
       this.assertAgent(actor, epoch);
       try { actor?.before_action?.(); } catch(error) { markRequestRejected(error); throw error; }
       try {

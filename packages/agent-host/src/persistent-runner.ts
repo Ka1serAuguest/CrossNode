@@ -2,7 +2,7 @@
 import type {NativeMetadata} from './native-metadata.ts';
 import type {ClaudeContextReading} from './dashboard-claude.ts';
 import * as fs from 'node:fs/promises';
-import { statSync } from 'node:fs';
+import { statSync, watch } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
@@ -15,6 +15,7 @@ import { nativeUserDialogBroker, type NativeUserDialogHandler } from './native-u
 import { nativeAgentEnvironment } from './native-config.ts';
 import { dshNativeResolutionOptions } from './dsh-native.ts';
 import { nodeChildEnvironment, runtimeSettingsSchema } from './runtime-settings.ts';
+import type { AutoCompactOption } from './inference-options.ts';
 import { nativeImageInputsSchema, attachmentTransportLimits } from './image-input.ts';
 import { TurnImageCache } from './turn-image-cache.ts';
 import type { AgentImageInput } from './image-input.ts';
@@ -123,6 +124,7 @@ const commandSchema = z
         executable: z.string().min(1),
         executable_args: z.array(z.string()).max(10).default([]),
         mcp_config: absolutePath,
+        catalog_version_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
         prompt: z.string().min(1).max(100000),
         mode: z.enum(['default', 'plan']).optional(),
         native_controls: nativeControlsSchema.optional(),
@@ -171,7 +173,7 @@ interface Runtime {
   startMcpOAuth?(id:string,serverName:string,signal?:AbortSignal):Promise<NativeMcpOAuthResult>;
   interruptCurrent?(signal?: AbortSignal): Promise<{ status: 'stopped' | 'unconfirmed' | 'unsupported' | 'idle';
     reusable: boolean; sessionId: string | null; cancelledMessageIds: string[]; reason?: string }>;
-  configureTurn?(settings: { model?: string; reasoningEffort?: string; subagentPolicy?: 'off' | 'balanced' | 'aggressive' }, signal: AbortSignal): Promise<boolean>;
+  configureTurn?(settings: { model?: string; reasoningEffort?: string; subagentPolicy?: 'off' | 'balanced' | 'aggressive'; autoCompact?: AutoCompactOption }, signal: AbortSignal): Promise<boolean>;
   readonly alive: boolean;
   readonly idleForRetirement?: boolean;
   readonly modelCatalog?: ModelCatalog;
@@ -221,6 +223,7 @@ interface Runtime {
 const lifetime = new AbortController();
 let runtime: Runtime | undefined;
 let gate: RuntimeBridgeGate | undefined;
+let catalogWatcher: ReturnType<typeof watch> | undefined;
 type PreparedPrewarmValue =
   | {
       kind: 'claude';
@@ -1304,9 +1307,20 @@ async function execute(command: Command): Promise<void> {
       notifyCatalog: command.input.provider !== 'codex',
       catalogHint: command.input.catalog_hint,
       disableTools: !!command.input.control,
+      catalogVersionHash: command.input.catalog_version_hash,
+      ...(bootstrap.control_lease && path.basename(command.input.mcp_config) === 'runtime-' + bootstrap.control_lease + '.mcp.json'
+        ? { turnTokenFile: path.join(bootstrap.runtime_directory, command.id + '.token') } : {}),
       onImageTransfer: activity => emit({method:'crossnode/imageTransferProgress',params:activity}),
     });
     timing.record('bridge', bridgeStarted);
+    if (bootstrap.control_lease && !catalogWatcher) {
+      try {
+        catalogWatcher = watch(bootstrap.runtime_directory, { persistent: false }, (_, file) => {
+          if (file === 'catalog-refresh-' + bootstrap.control_lease) void gate?.refreshToolCatalog();
+        });
+        catalogWatcher.on('error', () => { catalogWatcher?.close(); catalogWatcher = undefined; });
+      } catch { /* Turn activation and browser_open still refresh without a filesystem watcher. */ }
+    }
     phase = 'checking_configuration';
     let preparedAntigravityPolicy: Awaited<ReturnType<typeof prepareAntigravityCrossnodePolicy>> | undefined;
     if (command.input.provider === 'antigravity') {
@@ -1891,7 +1905,7 @@ const commandChanges = new RuntimeDirectorySignal(bootstrap.runtime_directory, [
 write({
   type: 'crossnode.runtime.ready',
   ...(bootstrap.protocol_version === 3
-    ? { protocol_version: 3, control_lease: bootstrap.control_lease, model_catalog: true, claude_live_settings: true, codex_live_settings:true, codex_thread_title: true, antigravity_live_settings: true, minimax_live_settings: true, zcode_live_settings: true, grok_live_settings: true, native_interrupt: true, native_mcp:true, native_metadata:true, claude_prewarm:true, runtime_prewarm:true, claude_initial_context:true, idle_retirement:true, idle_touch:!!bootstrap.durable, catalog_hint:true, image_refs:!!turnImages, quota_read: true }
+    ? { protocol_version: 3, control_lease: bootstrap.control_lease, catalog_version: true, model_catalog: true, claude_live_settings: true, codex_live_settings:true, codex_thread_title: true, antigravity_live_settings: true, minimax_live_settings: true, zcode_live_settings: true, grok_live_settings: true, native_interrupt: true, native_mcp:true, native_metadata:true, claude_prewarm:true, runtime_prewarm:true, claude_initial_context:true, idle_retirement:true, idle_touch:!!bootstrap.durable, catalog_hint:true, image_refs:!!turnImages, quota_read: true }
     : {}),
 });
 controls?.start();

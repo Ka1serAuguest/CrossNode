@@ -5,7 +5,18 @@ import type {
   ReplyImageSnapshot,
 } from '../../contracts/src/assistant-output.ts';
 import type { Plan } from '../../contracts/src/plan.ts';
-import { applyPlanUpdate, extractPlanUpdate, sanitizePlan } from '../../contracts/src/plan.ts';
+import {
+  applyPlanUpdate,
+  extractPlanFromToolResult,
+  extractPlanUpdate,
+  sanitizePlan,
+} from '../../contracts/src/plan.ts';
+import {
+  sanitizeNextSteps,
+  extractNextStepsFromText,
+  stripStreamingNextStepsSuffix,
+  type NextStepSuggestion,
+} from '../../contracts/src/next-steps.ts';
 import { z } from 'zod';
 import {nativeAgentSourceSchema} from '../../contracts/src/native-subagents.ts';
 import {codexNativeGoalStateSchema,codexNativeGoalResultSchema} from '../../contracts/src/codex-native-goal.ts';
@@ -195,6 +206,7 @@ function initial(provider: Provider, current: unknown): AssistantOutputProjectio
     projection_version: 1,
     provider,
     messages: [],
+    next_steps: sanitizeNextSteps(old.next_steps),
     final_message_id: outputId(old.final_message_id),
     status: ['streaming', 'completed', 'interrupted', 'unknown'].includes(old.status)
       ? old.status
@@ -832,9 +844,14 @@ function anchorQuestion(state: AssistantOutputProjection, payload: ObjectValue) 
   const receipt = payload.result;
   const data = receipt?.data;
   const questionId = id(data?.id);
-  if (payload.tool !== 'agent_user_input' || !questionId || receipt.error || data.error ||
+  if (
+    (payload.tool !== 'agent_user_input' && payload.tool !== 'ask_user_questions') ||
+    !questionId ||
+    receipt.error ||
+    data.error ||
     !['accepted', 'running'].includes(data.status) ||
-    state.question_anchors?.some(anchor => anchor.id === questionId)) return;
+    state.question_anchors?.some(anchor => anchor.id === questionId)
+  ) return;
   const target = state.messages.findLast(entry => entry.text.length > 0);
   (state.question_anchors ??= []).push({
     id: questionId, message_id: target?.id ?? null, offset: target?.text.length ?? 0,
@@ -1486,10 +1503,20 @@ export function projectAssistantOutput(
   }
   // A dialog's terminal proof may follow its native result. Retraction remains
   // applicable after termination, but can never reopen or certify the turn.
+  if (payload.kind === 'message.delta' && payload.next_steps && !payload.source)
+    state.next_steps = sanitizeNextSteps(payload.next_steps);
   claudeRetractionReceipt(state, payload);
   // Host terminal events must never manufacture a native final message.
   if (payload.kind === 'host.tool_result') {
     anchorQuestion(state, payload);
+    const toolPlanUpdate = extractPlanFromToolResult(payload);
+    if (toolPlanUpdate) {
+      state.plan = applyPlanUpdate(
+        state.plan,
+        integer(payload.event_seq) ? payload.event_seq : 0,
+        toolPlanUpdate,
+      );
+    }
   } else if (payload.kind === 'image.updated') {
     // Saving image bytes may finish after the provider has emitted turn.finished.
     projectImage(state, payload.image);
@@ -1538,37 +1565,75 @@ export function projectAssistantOutput(
   return state;
 }
 
-/** Strip reconciliation internals and empty tool-only boundaries from the public response. */
+/** Strip reconciliation internals, controlled next-step markers, and empty tool-only boundaries from the public response. */
 export function assistantOutputView(current: AssistantOutputProjection): AssistantOutput {
   const images = validatedImages(current.images);
   const replyImages = validatedReplyImages(current.reply_images);
   const plan = sanitizePlan(current.plan);
+  const nonEmpty = current.messages.filter((entry) => !!entry.text);
+  const targetForNextStepsId =
+    current.status === 'completed'
+      ? (current.final_message_id ??
+        nonEmpty.findLast((entry) => entry.channel !== 'progress')?.id ??
+        null)
+      : null;
+
+  let nextSteps: NextStepSuggestion[] = current.next_steps ?? [];
+  const cleanedLengthById = new Map<string, number>();
+  const messages: AssistantOutputMessage[] = [];
+  for (const entry of nonEmpty) {
+    let cleanedText: string;
+    if (current.status === 'streaming') {
+      cleanedText = stripStreamingNextStepsSuffix(entry.text);
+    } else if (entry.id === targetForNextStepsId) {
+      const extracted = extractNextStepsFromText(entry.text);
+      cleanedText = extracted.text;
+      if (extracted.nextSteps.length) nextSteps = extracted.nextSteps;
+    } else {
+      cleanedText = extractNextStepsFromText(entry.text).text;
+    }
+    cleanedLengthById.set(entry.id, cleanedText.length);
+    if (!cleanedText) continue;
+    messages.push({
+      id: entry.id,
+      text: cleanedText,
+      channel: entry.channel,
+      status: entry.status,
+      basis: entry.basis,
+      ...(entry.step !== undefined ? { step: entry.step } : {}),
+      ...(entry.event_sequence !== undefined ? { event_sequence: entry.event_sequence } : {}),
+    });
+  }
+
+  const clampAnchors = (
+    anchors: Array<{ id: string; message_id: string | null; offset: number; event_sequence?: number }> | undefined,
+  ) =>
+    anchors?.map(({ id, message_id, offset, event_sequence }) => {
+      const maxLen = message_id ? cleanedLengthById.get(message_id) : undefined;
+      return {
+        id,
+        message_id,
+        offset: maxLen !== undefined ? Math.min(offset, maxLen) : offset,
+        ...(event_sequence !== undefined ? { event_sequence } : {}),
+      };
+    });
+
+  const finalMessageId =
+    current.final_message_id && messages.some((m) => m.id === current.final_message_id)
+      ? current.final_message_id
+      : null;
+
   return {
     version: 1,
-    messages: current.messages
-      .filter((entry) => !!entry.text)
-      .map(({ id, text, channel, status, basis, step, event_sequence }) => ({
-        id,
-        text,
-        channel,
-        status,
-        basis,
-        ...(step !== undefined ? { step } : {}),
-        ...(event_sequence !== undefined ? { event_sequence } : {}),
-      })),
-    final_message_id: current.final_message_id,
+    messages,
+    final_message_id: finalMessageId,
     status: current.status,
     truncated: current.truncated,
-    ...(current.input_anchors?.length ? {
-      input_anchors: current.input_anchors.map(({ id, message_id, offset, event_sequence }) => ({ id, message_id, offset,
-        ...(event_sequence !== undefined ? {event_sequence} : {}) })),
-    } : {}),
-    ...(current.question_anchors?.length ? {
-      question_anchors: current.question_anchors.map(({ id, message_id, offset, event_sequence }) => ({ id, message_id, offset,
-        ...(event_sequence !== undefined ? {event_sequence} : {}) })),
-    } : {}),
+    ...(current.input_anchors?.length ? { input_anchors: clampAnchors(current.input_anchors) } : {}),
+    ...(current.question_anchors?.length ? { question_anchors: clampAnchors(current.question_anchors) } : {}),
     ...(images.length ? { images } : {}),
     ...(replyImages.length ? { reply_images: replyImages } : {}),
-    ...(plan?.items.length ? { plan } : {}),
+    ...(plan ? { plan } : {}),
+    ...(current.status === 'completed' && nextSteps.length ? { next_steps: nextSteps } : {}),
   };
 }

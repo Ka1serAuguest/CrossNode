@@ -267,7 +267,10 @@ export class SharedBrowserProxy {
       failure: () => entry.lastFailure,
       updatePolicy: (next) => {
         active();
+        const wasClosed = !entry.policy.allowPublicWeb && !entry.policy.origins.size;
         entry.policy = normalizePolicy(next);
+        // The initial proxy check is expected to be denied before the first lease.
+        if (wasClosed) entry.lastFailure = null;
         this.revoke(entry);
       },
       allowServiceOrigin: (origin) => {
@@ -436,7 +439,7 @@ export class SharedBrowserProxy {
       entry.sockets.set(client, selected.target.href);
       const engine = await this.engine(entry, selected.key);
       // Only reports DNS-level rejections; the engine below enforces them again itself.
-      await engine.proxy.resolve(selected.target.hostname).catch(blocked);
+      await engine.proxy.resolve(selected.target.hostname, selected.target).catch(blocked);
       if (entry.closed || client.destroyed || destination(entry.policy, value, kind).key !== selected.key)
         return void client.destroy();
       // The tenant credential ends here; the engine strips this header before forwarding.

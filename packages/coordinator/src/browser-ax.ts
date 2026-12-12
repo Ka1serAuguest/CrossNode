@@ -27,6 +27,8 @@ export interface BrowserAxSnapshotOptions {
   max_text_chars?: number;
   max_elements?: number;
   diff?: boolean;
+  /** A screenshot can issue refs but must not consume the client's snapshot diff. */
+  preserveDiffBase?: boolean;
   include_hidden?: boolean;
 }
 
@@ -786,7 +788,7 @@ export class BrowserAxTracker {
       diffBaseSnapshotId = prev.snapshot_id;
     }
 
-    this.lastTreeByDocKey.set(docKey, {
+    if (!options.preserveDiffBase) this.lastTreeByDocKey.set(docKey, {
       snapshot_id: snapshotId,
       lines: treeLines,
     });

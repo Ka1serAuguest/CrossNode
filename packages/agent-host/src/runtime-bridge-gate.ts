@@ -58,6 +58,8 @@ export class RuntimeBridgeGate {
   private advertisedKey?: string;
   private advertisedSignature: string | undefined;
   private catalogClientSeen = false;
+  private catalogCache?: { key: string; catalog: ExtensionCatalog };
+  private refreshSerial = 0;
   private catalogServedGeneration = 0;
   private catalogServedAt = 0;
   private catalogWaiters = new Set<() => void>();
@@ -167,6 +169,7 @@ export class RuntimeBridgeGate {
   /** Freeze capability bytes before admitting this turn. A durable runtime may
    * rebind only the endpoint file while retaining that same original grant. */
   async activate(mcpConfig: string, signal: AbortSignal, policy: {mode?: 'default'|'plan'; disableTools?:boolean; notifyCatalog?: boolean;
+    catalogVersionHash?: string; turnTokenFile?: string;
     catalogHint?: {scope?:unknown;key:string};
     onImageTransfer?: (activity: ImageTransferActivity) => void} = {}): Promise<BridgeClient> {
     if (this.closed || this.active || this.activating || this.unsolicitedCall)
@@ -182,7 +185,7 @@ export class RuntimeBridgeGate {
         fail('INVALID_CONFIG', 'A scoped bridge configuration is required for this turn.');
       const source = new BridgeClient(JSON.parse(await fs.readFile(filename, 'utf8')));
       const endpoint = await source.endpoint();
-      const token = (await fs.readFile(source.config.token_file, 'utf8')).trim();
+      const token = (await fs.readFile(policy.turnTokenFile ?? source.config.token_file, 'utf8')).trim();
       if (token.length < 32) fail('AUTH_REQUIRED', 'Turn capability is missing or invalid.');
       tokenFile = this.tokenFile + '.epoch-' + generation;
       await fs.writeFile(tokenFile, token, { mode: 0o600, flag: 'wx' });
@@ -203,10 +206,13 @@ export class RuntimeBridgeGate {
       const catalogKey = scope && !policy.disableTools
         ? JSON.stringify([hint!.key, scope, policy.mode ?? 'default']) : undefined;
       const epoch: Epoch = {
-        scope: scope ?? undefined, catalogKey,
+        scope: scope ?? undefined,
         generation,
         mode: policy.mode,
         disableTools: policy.disableTools,
+        catalogKey: catalogKey ?? (policy.catalogVersionHash
+          ? JSON.stringify([policy.catalogVersionHash, policy.mode ?? 'default', !!policy.disableTools])
+          : undefined),
         catalogAllowed:!policy.disableTools&&policy.mode!=='plan',
         controller,
         bridge,
@@ -214,6 +220,8 @@ export class RuntimeBridgeGate {
         calls: new Set(),
         detach: () => { signal.removeEventListener('abort', abort); progress.close(); },
       };
+      if (!epoch.catalogKey || epoch.catalogKey !== this.catalogCache?.key) this.catalogCache = undefined;
+      else epoch.catalog = Promise.resolve(this.catalogCache.catalog);
       const call = bridge.call.bind(bridge);
       bridge.call = async (name, args, options = {}) => {
         if (this.active !== epoch || controller.signal.aborted)
@@ -226,7 +234,10 @@ export class RuntimeBridgeGate {
         });
         epoch.calls.add(pending);
         try {
-          return await pending;
+          const result = await pending;
+          if (this.active === epoch && (name === 'browser_open' || name === 'browser_release' || name === 'swarm_spawn'))
+            await this.refreshToolCatalog();
+          return result;
         } finally {
           epoch.calls.delete(pending);
         }
@@ -253,6 +264,16 @@ export class RuntimeBridgeGate {
     } finally {
       this.activating = false;
     }
+  }
+
+  async refreshToolCatalog(): Promise<void> {
+    const epoch = this.active;
+    if (!epoch || epoch.controller.signal.aborted || epoch.disableTools) return;
+    epoch.catalog = undefined;
+    epoch.catalogKey = undefined;
+    this.catalogCache = undefined;
+    await fs.writeFile(this.catalogSignalFile, epoch.generation + '-' + ++this.refreshSerial, {mode:0o600})
+      .catch(() => {});
   }
 
   async deactivate(): Promise<void> {
@@ -400,6 +421,11 @@ export class RuntimeBridgeGate {
       const pending=Promise.all([extensionsPending,scopePending])
         .then(([tools,allowedBuiltinTools])=>({tools,byName:new Map(tools.map(item=>[item.definition.name,item])),allowedBuiltinTools}));
       epoch.catalog=pending;
+      void pending.then(catalog => {
+        if (this.active === epoch && !epoch.controller.signal.aborted && epoch.catalog === pending &&
+            epoch.catalogKey && catalog.allowedBuiltinTools)
+          this.catalogCache = { key: epoch.catalogKey, catalog };
+      }, () => {});
       void pending.catch(()=>{if(epoch.catalog===pending)epoch.catalog=undefined;});
     }
     return epoch.catalog;
@@ -431,7 +457,9 @@ export class RuntimeBridgeGate {
         return;
       }
       try{
-        const resolved=await this.catalog(epoch);
+        const pending = this.catalog(epoch);
+        let resolved = await pending;
+        if (!epoch.disableTools && epoch.catalog !== pending) resolved = await this.catalog(epoch);
         const {tools,allowedBuiltinTools}=resolved;
         if(this.active!==epoch||epoch.controller.signal.aborted)fail('GRANT_REVOKED','Tool discovery belongs to an ended turn.');
         response.end(JSON.stringify({ok:true,result:{generation:epoch.generation,active:true,tools:tools.map(item=>item.definition),

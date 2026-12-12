@@ -6,7 +6,7 @@ import {Nodes,nodeRuntimeHash} from '../packages/coordinator/src/nodes.ts';
 import {hash,canonical} from '../packages/p0-host/src/hash.ts';
 import {ConversationBranches,originalConversationBranchId} from '../packages/coordinator/src/conversation-branches.ts';
 
-function fixture(t:TestContext, priorTurn=false,provider:'claude'|'codex'|'antigravity'='claude',nativeGoal=false){
+function fixture(t:TestContext, priorTurn=false,provider:'claude'|'codex'|'antigravity'='claude',nativeGoal=false,cc=false){
   const db=new DatabaseSync(':memory:'),nodes=new Nodes(db);
   nodes.register({id:'remote',name:'Private fixture',host:'invalid.test',username:'root',execution_user:'dev',
     host_key_sha256:'SHA256:'+'a'.repeat(43),remote_root:'/owned'});
@@ -27,6 +27,7 @@ function fixture(t:TestContext, priorTurn=false,provider:'claude'|'codex'|'antig
   const record:SessionDurableTurn={session_id:'turn',conversation_id:'chat',project_id:'project',node_id:'remote',node_runtime_hash:nodeHash,
     runtime_directory:'/owned/private-runtime',lease_sha256:'f'.repeat(64),runner:'/owned/bundles/crossnode-persistent-session.mjs',
     mcpScript:'/owned/bundles/crossnode-mcp.mjs',created_at:at};
+  if(cc) db.exec("ALTER TABLE conversation_turns ADD COLUMN compact_mode TEXT; UPDATE conversation_turns SET kind='compact',compact_mode='crossnode_cc' WHERE id='turn'");
   sessions.registerDurableTurn(record,{seq:7,offset:1500});
   const row=()=>db.prepare("SELECT * FROM agent_sessions WHERE id='turn'").get()!;
   const events=()=>db.prepare("SELECT kind,payload_json FROM session_events WHERE session_id='turn' ORDER BY seq").all();
@@ -486,3 +487,10 @@ test('restart-detached durable turn reports pending and detached flags accuratel
   assert.equal(next.durableTurnDetachedByRestart('turn'),false);
 });
 
+
+test('remote Antigravity durable CC compaction accepts ordinary prompt, rejects mismatched native control', t => {
+  const f = fixture(t, true, 'antigravity', false, true);
+  assert.equal(f.sessions.durableCursor('turn')?.seq, 7);
+  f.db.exec("UPDATE agent_sessions SET request_json=json_set(request_json,'$.control','compact') WHERE id='turn'");
+  assert.throws(() => f.sessions.registerDurableTurn(f.record, {seq:7, offset:1500}), {code:'SCOPE_DENIED'});
+});

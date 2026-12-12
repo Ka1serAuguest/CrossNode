@@ -154,7 +154,7 @@ export function minimaxDataDirectory(
   return base;
 }
 
-async function readSafeJson(filePath: string): Promise<unknown | null> {
+export async function readSafeJson(filePath: string): Promise<unknown | null> {
   try {
     const stat = await fs.lstat(filePath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_AUTH_FILE_BYTES) {
@@ -166,7 +166,7 @@ async function readSafeJson(filePath: string): Promise<unknown | null> {
   }
 }
 
-async function readPreferredRegion(dataDir: string): Promise<'cn' | 'en' | null> {
+export async function readPreferredRegion(dataDir: string): Promise<'cn' | 'en' | null> {
   const pref = await readSafeJson(path.join(dataDir, 'preferences', 'mcode-region.json'));
   if (!record(pref) || pref.version !== 1 || !record(pref.regions)) return null;
   const prod = pref.regions.prod;

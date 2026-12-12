@@ -93,8 +93,9 @@ export const codexOverrides = {
   web_search: 'disabled',
 };
 export {codexNativePermissions,confirmCodexNativePermissions} from './codex-native-permissions.ts';
-export function codexDynamicTools() {
+export function codexDynamicTools(options?: { swarm?: SwarmRuntimeControls }) {
   const projectTools = toolNames
+    .filter(name => name !== 'ask_user_questions' || options?.swarm?.role !== 'worker')
     .filter((name) => !['agent_native_approval', 'agent_user_input', 'agent_user_input_cancel'].includes(name))
     .map((name) => ({
       type: 'function',
@@ -1973,7 +1974,7 @@ async function bootCodexRuntime(
         if(latest?.goal!==null)throw Error('A goal appeared before standby resume.');
       }
       if (options.resume || options.fork) options.progress?.('restoring_session');
-      const dynamicTools = refreshThreadTools ? codexDynamicTools() : undefined;
+      const dynamicTools = refreshThreadTools ? codexDynamicTools(options) : undefined;
       const openingThread = rpc(
         options.fork ? 'thread/fork' : options.resume ? 'thread/resume' : 'thread/start',
         options.fork

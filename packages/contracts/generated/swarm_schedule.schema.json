@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "action": {
+      "type": "string",
+      "enum": [
+        "create",
+        "list",
+        "cancel"
+      ]
+    },
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "prompt": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4000
+    },
+    "target_name": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "delay_seconds": {
+      "type": "integer",
+      "minimum": 5,
+      "maximum": 86400
+    },
+    "interval_seconds": {
+      "type": "integer",
+      "minimum": 15,
+      "maximum": 86400
+    },
+    "cron": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 100
+    },
+    "max_runs": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100
+    },
+    "schedule_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+    },
+    "include_inactive": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "action"
+  ],
+  "additionalProperties": false
+}

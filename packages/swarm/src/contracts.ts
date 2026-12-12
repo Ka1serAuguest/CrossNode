@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
+import type { SwarmScheduleRecord } from './schedules.ts';
 import {
   SWARM_LIMIT_MAX_BODY_CHARS,
   SWARM_LIMIT_MAX_BRIEF_CHARS,
@@ -47,6 +48,9 @@ export const swarmStatusSchema = z.enum([
   'shutdown',
 ]);
 export type SwarmStatus = z.infer<typeof swarmStatusSchema>;
+
+export const swarmWakeLimitModeSchema = z.enum(['adaptive', 'fixed', 'unlimited']);
+export type SwarmWakeLimitMode = z.infer<typeof swarmWakeLimitModeSchema>;
 
 export const swarmPermissionSchema = z.enum(['read_only', 'workspace_full']);
 export type SwarmPermission = z.infer<typeof swarmPermissionSchema>;
@@ -309,6 +313,9 @@ export const swarmCreateInputSchema = z
     base_oid: z.string().trim().min(1).max(128).nullable().optional(),
     base_mode: swarmBaseModeSchema.default('head'),
     max_active_workers: z.number().int().min(1).max(32).default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
+    wake_limit_mode: swarmWakeLimitModeSchema.default('adaptive'),
+    epoch_wake_limit: z.number().int().min(1).max(10000).optional(),
+    bootstrap_grant_id: id.optional(),
     coordinator: swarmCoordinatorBootstrapSchema,
     authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
     idempotency_key: id.optional(),
@@ -398,6 +405,9 @@ export type SwarmKillInput = z.input<typeof swarmKillInputSchema>;
 
 export const swarmPendingModelSwitchSchema = z
   .object({
+    agent_profile_id: id.optional(),
+    provider: swarmProviderSchema.optional(),
+    node_id: id.optional(),
     model: z.string().trim().min(1).max(200).nullable(),
     model_provider: swarmModelProviderSchema.nullable().optional(),
     reasoning_effort: z.string().trim().min(1).max(64).nullable(),
@@ -412,6 +422,9 @@ export const swarmMemberStatePatchSchema = z
   .object({
     member_state: swarmMemberStateSchema.optional(),
     runtime_state: swarmRuntimeStateSchema.optional(),
+    agent_profile_id: id.optional(),
+    provider: swarmProviderSchema.optional(),
+    node_id: id.optional(),
     model: z.string().trim().min(1).max(200).nullable().optional(),
     model_provider: swarmModelProviderSchema.nullable().optional(),
     reasoning_effort: z.string().trim().min(1).max(64).nullable().optional(),
@@ -497,6 +510,8 @@ export interface SwarmRecord {
   epoch: number;
   epoch_wake_count: number;
   epoch_wake_limit: number;
+  wake_limit_mode: SwarmWakeLimitMode;
+  bootstrap_grant_id: string | null;
   max_active_workers: number;
   overview: SwarmOverview;
   board_head_seq: number;
@@ -627,6 +642,8 @@ export interface SwarmBudgetSummary {
   epoch: number;
   wake_count: number;
   wake_limit: number;
+  wake_limit_mode: SwarmWakeLimitMode;
+  unlimited: boolean;
   remaining: number;
   utilization_ratio: number;
   warning_80pct: boolean;
@@ -640,6 +657,53 @@ export interface SwarmMemberActivitySummary {
   last_activity_at: string;
 }
 
+/** What `swarm.send` did with an owner message (returned next to the snapshot). */
+export interface SwarmSendDelivery {
+  /** Board seq of the owner directive. */
+  board_seq: number;
+  /** True when a Coordinator turn has picked the message up. */
+  dispatched: boolean;
+  coordinator_state: SwarmMemberState;
+  swarm_status: SwarmStatus;
+}
+
+export interface SwarmProfileBadgeSummary {
+  agent_profile_id: string;
+  name: string;
+  provider: SwarmProvider;
+  node_id: string;
+  model: string | null;
+  reasoning_effort: string | null;
+}
+
+export interface SwarmTimelineLink {
+  request_seq: number;
+  reply_seq: number | null;
+  from: string | null;
+  to: string;
+  wait_ms: number;
+  undelivered: boolean;
+  failed: boolean;
+  target_session_id: string | null;
+  target_message_seq: number;
+}
+
+export interface SwarmTimelineRun {
+  lane_id: string;
+  parent_lane_id: string | null;
+  target_turn_seq: number | null;
+  elapsed_ms: number;
+  failed: boolean;
+  links: SwarmTimelineLink[];
+  session_id: string;
+  member_name: string;
+  status: string;
+  started_at: string;
+  ended_at: string | null;
+  updated_at: string;
+  board_seq_at_settle: number | null;
+}
+
 export interface SwarmSnapshot {
   swarm: SwarmRecord;
   members: SwarmMemberRecord[];
@@ -647,9 +711,15 @@ export interface SwarmSnapshot {
   authorized_slots: SwarmAuthorizedSlotRecord[];
   active_loop_edges: SwarmLoopEdge[];
   recent_messages: SwarmBoardMessage[];
+  timeline_links?: SwarmTimelineLink[];
+  timeline_runs?: SwarmTimelineRun[];
   landings: SwarmLandingRecord[];
+  schedules: SwarmScheduleRecord[];
   watchdog: SwarmWatchdogState | null;
   budget: SwarmBudgetSummary;
+  host_agent_profile?: SwarmProfileBadgeSummary | null;
+  coordinator_profile?: SwarmProfileBadgeSummary | null;
+  coordinator_decoupled?: boolean;
 }
 
 export const swarmOwnerProcedures = {
@@ -664,6 +734,8 @@ export const swarmOwnerProcedures = {
       permission_ceiling: swarmPermissionSchema,
       write_ceiling_confirmed: z.boolean().optional(),
       base_mode: swarmBaseModeSchema.default('head'),
+      wake_limit_mode: swarmWakeLimitModeSchema.default('adaptive'),
+      epoch_wake_limit: z.number().int().min(1).max(10000).optional(),
       max_active_workers: z
         .number()
         .int()
@@ -671,6 +743,11 @@ export const swarmOwnerProcedures = {
         .max(32)
         .default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
       authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
+      /**
+       * The owner chose "new context" in the host conversation: the coordinator must start a fresh
+       * native session instead of resuming the host conversation's last (possibly broken) session.
+       */
+      new_context: z.boolean().optional(),
       idempotency_key: id.optional(),
     })
     .strict()
@@ -688,6 +765,8 @@ export const swarmOwnerProcedures = {
       authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
       from_main_chat: z.boolean().optional(),
       await_dispatch: z.boolean().optional(),
+      /** The Coordinator's next turn starts a fresh native context (the owner chose "new context"). */
+      new_context: z.boolean().optional(),
       idempotency_key: id,
     })
     .strict()
@@ -726,18 +805,43 @@ export const swarmOwnerProcedures = {
       swarm_id: id,
       extra_wakes: z.number().int().min(1).max(200).optional(),
       open_new_epoch: z.boolean().default(true),
+      wake_limit_mode: swarmWakeLimitModeSchema.optional(),
+      fixed_limit: z.number().int().min(1).max(10000).optional(),
+    })
+    .strict(),
+  'swarm.set_budget_mode': z
+    .object({
+      swarm_id: id,
+      wake_limit_mode: swarmWakeLimitModeSchema,
+      fixed_limit: z.number().int().min(1).max(10000).optional(),
     })
     .strict(),
   'swarm.reconcile_unknown': z
     .object({
       swarm_id: id,
-      member_name: swarmMemberNameSchema,
+      /** One quarantined member (original form). Choose exactly one of member_name, member_names, all_unknown. */
+      member_name: swarmMemberNameSchema.optional(),
+      /** Several quarantined members resolved atomically with one board notice. */
+      member_names: z.array(swarmMemberNameSchema).min(1).max(32).optional(),
+      /** Every member currently in `unknown`. */
+      all_unknown: z.literal(true).optional(),
       resolution: z.enum(['stopped', 'failed', 'kill']),
       worktree_action: swarmWorktreeActionSchema.default('keep_branch'),
+      /**
+       * `stopped` members keep unread mentions. true re-dispatches them right away; the default
+       * leaves the member on standby (a quota-exhausted member would otherwise fail again).
+       */
+      resume_pending: z.boolean().default(false),
       note: z.string().trim().max(2000).optional(),
       idempotency_key: id,
     })
-    .strict(),
+    .strict()
+    .refine(
+      (p) =>
+        [p.member_name !== undefined, p.member_names !== undefined, p.all_unknown === true].filter(Boolean)
+          .length === 1,
+      'Choose exactly one of member_name, member_names, or all_unknown.',
+    ),
   'swarm.landing_confirm': z
     .object({
       project_id: id,
@@ -791,16 +895,35 @@ export const swarmOwnerProcedures = {
     .object({
       swarm_id: id,
       target_name: swarmMemberNameSchema,
-      model: z.string().trim().min(1).max(200).optional(),
+      agent_profile_id: id.optional(),
+      model: z.string().trim().min(1).max(200).nullable().optional(),
       reasoning_effort: z.string().trim().min(1).max(64).nullable().optional(),
       cancel_active_turn: z.boolean().optional(),
       reason: z.string().trim().min(1).max(2000).default('Switched by owner.'),
       idempotency_key: id,
     })
     .strict()
-    .refine((value) => value.model !== undefined || value.reasoning_effort !== undefined, {
-      message: 'Provide at least one of model or reasoning_effort.',
-    }),
+    .refine(
+      (value) =>
+        value.agent_profile_id !== undefined ||
+        value.model !== undefined ||
+        value.reasoning_effort !== undefined,
+      {
+        message: 'Provide at least one of agent_profile_id, model, or reasoning_effort.',
+      },
+    ),
+  'swarm.member_switch_profile': z
+    .object({
+      swarm_id: id,
+      target_name: swarmMemberNameSchema,
+      agent_profile_id: id,
+      model: z.string().trim().min(1).max(200).nullable().optional(),
+      reasoning_effort: z.string().trim().min(1).max(64).nullable().optional(),
+      cancel_active_turn: z.boolean().optional(),
+      reason: z.string().trim().min(1).max(2000).default('Switched profile by owner.'),
+      idempotency_key: id,
+    })
+    .strict(),
   'swarm.land_plan': z
     .object({
       swarm_id: id,
@@ -860,6 +983,13 @@ export const swarmOwnerProcedures = {
       message: 'Write a message or attach at least one file.',
       path: ['text'],
     }),
+  'swarm.schedule.cancel': z
+    .object({
+      swarm_id: id,
+      schedule_id: id,
+      idempotency_key: id,
+    })
+    .strict(),
 } as const;
 
 export type SwarmOwnerProcedureName = keyof typeof swarmOwnerProcedures;

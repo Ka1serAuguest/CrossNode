@@ -79,6 +79,8 @@ export interface ResolveBrowserOptions {
   env?: NodeJS.ProcessEnv;
   exists?: (p: string) => boolean;
   bundledMacosPath?: string;
+  /** Skip OS-installed browsers (e.g. when enterprise proxy policy overrides --proxy-server). */
+  skipSystemBrowsers?: boolean;
 }
 
 export function resolvePlatformKey(
@@ -169,8 +171,10 @@ export function resolveBrowserExecutable(options: ResolveBrowserOptions = {}): B
       fileURLToPath(new URL('../../../dist/native/browser/chrome-headless-shell', import.meta.url));
     if (exists(bundled)) return found(bundled, 'bundled');
   }
-  for (const file of systemBrowsers(platform, env, options.preferredChannel))
-    if (exists(file)) return found(file, 'system');
+  if (!options.skipSystemBrowsers) {
+    for (const file of systemBrowsers(platform, env, options.preferredChannel))
+      if (exists(file)) return found(file, 'system');
+  }
   if (platform !== 'win32' && env.CROSSNODE_BROWSER_AUTO_DOWNLOAD === '0')
     fail(
       'BROWSER_NOT_INSTALLED',

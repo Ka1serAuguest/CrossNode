@@ -319,8 +319,8 @@ export class SwarmBoardRouter {
         }
 
         if (isPeerAutoRouting && senderName !== null) {
-          // Layer 3: Check Epoch Total Wake Cap.
-          if (projectedWakeCount >= swarm.epoch_wake_limit) {
+          // Layer 3: Check Epoch Total Wake Cap (skipped when mode is unlimited).
+          if (swarm.wake_limit_mode !== 'unlimited' && projectedWakeCount >= swarm.epoch_wake_limit) {
             suppressTargets.set(targetName, {
               status: 'skipped_budget_exhausted',
               reason: `Epoch wake limit (${swarm.epoch_wake_limit}) exhausted; awaiting owner refill.`,
@@ -926,7 +926,7 @@ export class SwarmBoardRouter {
     const xml = [
       `<swarm_board_delta swarm_id="${escapeXmlAttr(swarm.id)}" epoch="${swarm.epoch}" viewer="${escapeXmlAttr(memberName)}" from_seq="${fromSeq}" to_seq="${toSeq}" compacted="${compacted ? 'true' : 'false'}">`,
       `  <control>`,
-      `    <budget epoch="${budget.epoch}" wake_count="${budget.wake_count}" wake_limit="${budget.wake_limit}" remaining="${budget.remaining}" warning_80pct="${budget.warning_80pct ? 'true' : 'false'}" exhausted="${budget.exhausted ? 'true' : 'false'}" />`,
+      `    <budget epoch="${budget.epoch}" mode="${budget.wake_limit_mode}" unlimited="${budget.unlimited ? 'true' : 'false'}" wake_count="${budget.wake_count}" wake_limit="${budget.wake_limit}" remaining="${budget.remaining}" warning_80pct="${budget.warning_80pct ? 'true' : 'false'}" exhausted="${budget.exhausted ? 'true' : 'false'}" />`,
       capacityLine,
       workspaceLine,
       rosterOpenTag,

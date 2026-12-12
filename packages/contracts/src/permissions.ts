@@ -1,5 +1,10 @@
 import { z } from 'zod';
 import type { Grant } from './index.ts';
+import {
+  clarificationWizardPolicy,
+  executionPlanPolicy,
+  nextStepsSuggestionPolicy,
+} from './context-policy.ts';
 
 export const permissionModeSchema = z.enum(['read_only', 'ask', 'auto', 'full_access']);
 export type PermissionMode = z.infer<typeof permissionModeSchema>;
@@ -51,11 +56,13 @@ export interface TurnWorkspaceContext {
   agent_host_is_remote: boolean;
   agent_cwd_is_workspace: boolean;
   checkout_id?: string;
+  /** True only for interactive user-facing turns (never compaction, handoff, or unattended Swarm workers). */
+  interactive_guidance?: boolean;
 }
 
 /** Fresh per-turn policy: no static native process can retain an obsolete grant mode. */
 export function turnPermissionContext(
-  grant: Pick<Grant, 'permission_mode' | 'modes' | 'approval_tools'>,
+  grant: Pick<Grant, 'permission_mode' | 'modes' | 'approval_tools'> & { swarm?: Grant['swarm'] },
   workspace?: TurnWorkspaceContext,
 ): string {
   if (!grant.permission_mode) return ''; // Legacy grants discover their exact capabilities via workspace_info.
@@ -65,6 +72,11 @@ export function turnPermissionContext(
       ? '\nVerify actual workspace contents with files_list or files_search rather than inferring from screenshots.'
       : '\nProject files live on the execution node at workspace_root, NOT in this Agent process working directory (an isolated runtime directory). Use Crossnode MCP tools (files_list, files_search, files_read, changes_apply, commands_exec) for project work; do not use native Bash/Read/Glob/LS on the Agent host to look for project files, and verify workspace contents with files_list/files_search rather than inferring them from user screenshots.'
     : '';
+  const isUnattendedWorker = grant.swarm?.role === 'worker' || Boolean(grant.swarm?.unattended);
+  const interactiveGuidance =
+    workspace?.interactive_guidance && !isUnattendedWorker
+      ? '\n' + executionPlanPolicy + '\n' + clarificationWizardPolicy + '\n' + nextStepsSuggestionPolicy
+      : '';
   return (
     '\n\n[Crossnode current-turn authorization]\n' +
     JSON.stringify({
@@ -89,6 +101,7 @@ export function turnPermissionContext(
     (canExecute
       ? '\nExecute task commands directly via commands_exec without asking for chat approval; missing command profiles do not restrict commands_exec.'
       : '\nRead-only turn; call workspace_info for current capabilities.') +
+    interactiveGuidance +
     '\n'
   );
 }

@@ -58,6 +58,7 @@ export {
   swarmRuntimeStateSchema,
   swarmSpawnInputSchema,
   swarmStatusSchema,
+  swarmWakeLimitModeSchema,
   swarmWorkspaceModeSchema,
   swarmWorkstreamSchema,
   swarmWorkstreamStatusSchema,
@@ -102,12 +103,16 @@ export type {
   SwarmOwnerProcedureName,
   SwarmPendingModelSwitch,
   SwarmPermission,
+  SwarmProfileBadgeSummary,
   SwarmProvider,
   SwarmRecord,
   SwarmRuntimeState,
+  SwarmSendDelivery,
   SwarmSnapshot,
   SwarmSpawnInput,
   SwarmStatus,
+  SwarmTimelineRun,
+  SwarmWakeLimitMode,
   SwarmWatchdogState,
   SwarmWorkspaceMode,
   SwarmWorkstream,
@@ -115,6 +120,7 @@ export type {
   SwarmWorktreeAction,
 } from './contracts.ts';
 
+export { listSwarmTimelineRuns } from './timeline.ts';
 export {
   SwarmStore,
   adaptiveEpochWakeLimit,
@@ -233,3 +239,18 @@ export {
   sanitizeSwarmMemberError,
 } from './member-error.ts';
 export type { SwarmMemberErrorSummary } from './member-error.ts';
+export {
+  SWARM_SCHEDULE_DEFAULT_REPEATING_RUNS,
+  SWARM_SCHEDULE_MAX_ACTIVE,
+  SwarmScheduleStore,
+  computeNextCronTime,
+  nextCronRun,
+  parseCron,
+} from './schedules.ts';
+export type {
+  ParsedCron,
+  SwarmScheduleCreateInput,
+  SwarmScheduleRecord,
+  SwarmScheduleStatus,
+  SwarmScheduleTrigger,
+} from './schedules.ts';

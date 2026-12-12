@@ -1,12 +1,26 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
 import { CrossnodeError, type Grant } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { Host } from '../../p0-host/src/host.ts';
 import type { Browsers } from './browsers.ts';
 import type { Services } from './services.ts';
 import type { BrowserTaskTarget } from './task-browser-contracts.ts';
-import { PUBLIC_WEB_SERVICE_ID } from '../../contracts/src/browser-target.ts';
+import {
+  ensureWebAiRecipeTable,
+  hubProfileId,
+  hubProfileRecord,
+  inspectWebAiHubProfile,
+  listWebAiRecipes,
+  upsertWebAiRecipe,
+  webAiRecipe,
+} from './browser-web-ai-hub.ts';
+import {
+  PUBLIC_WEB_SERVICE_ID,
+  WEB_AI_HUB_PROFILE,
+  type WebAiHubSiteKey,
+} from '../../contracts/src/browser-target.ts';
 import { permissionCanUseNodeCommand } from '../../contracts/src/permissions.ts';
 import { findOwnedLocalPreview } from './local-preview-owner.ts';
 import { ProjectFilePreviews } from './project-file-preview.ts';
@@ -137,6 +151,14 @@ export class TaskBrowsers {
         .some((row) => row.name === 'default_profile_id')
     )
       db.exec('ALTER TABLE task_browser_settings ADD COLUMN default_profile_id TEXT');
+    if (
+      !db
+        .prepare('PRAGMA table_info(task_browser_settings)')
+        .all()
+        .some((row) => row.name === 'som_annotate_default')
+    )
+      db.exec('ALTER TABLE task_browser_settings ADD COLUMN som_annotate_default INTEGER NOT NULL DEFAULT 0');
+    ensureWebAiRecipeTable(db);
     this.browsers.onNewWindow = (parentBrowserId, request) =>
       this.handleNewWindow(parentBrowserId, request);
   }
@@ -204,6 +226,7 @@ export class TaskBrowsers {
           enabled: Boolean(row.enabled),
           ids: JSON.parse(String(row.service_ids_json)) as string[],
           webEnabled: Boolean(row.web_enabled),
+          somAnnotateDefault: Boolean(row.som_annotate_default),
         }
       : null;
   }
@@ -360,6 +383,7 @@ export class TaskBrowsers {
       auto_open: settings?.enabled ?? true,
       service_ids: settings?.ids ?? services.map((s) => s.id),
       web_enabled: settings?.webEnabled ?? true,
+      ...({ som_annotate_default: settings?.somAnnotateDefault ?? false } as { som_annotate_default?: boolean }),
       capabilities: {
         open_file: true,
         prewarm: this.browsers.prewarmEnabled(),
@@ -515,13 +539,15 @@ export class TaskBrowsers {
     enabled: boolean,
     ids: string[],
     webEnabled?: boolean,
+    somAnnotateDefault?: boolean,
   ) {
     this.assertTarget(host, target);
     for (const id of ids) this.services.get(host, id);
+    const existing = this.settings(host, target);
     this.db
       .prepare(
-        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled) VALUES(?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
-      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled`,
+        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled,som_annotate_default) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
+      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled,som_annotate_default=excluded.som_annotate_default`,
       )
       .run(
         host.config.workspace.id,
@@ -529,13 +555,109 @@ export class TaskBrowsers {
         target.id,
         Number(enabled),
         JSON.stringify([...new Set(ids)]),
-        Number(webEnabled ?? this.settings(host, target)?.webEnabled ?? true),
+        Number(webEnabled ?? existing?.webEnabled ?? true),
+        Number(somAnnotateDefault ?? existing?.somAnnotateDefault ?? false),
       );
     if (!enabled) {
       this.cancelReplenish(this.filePreviewScopeKey(host, target));
       void this.browsers.discardStandbyForTarget(host.config.workspace.id, target);
     }
     return this.list(host, target);
+  }
+  listWebAiRecipes(host: Host, target: BrowserTaskTarget) {
+    this.assertTarget(host, target);
+    return {
+      recipes: listWebAiRecipes(this.db, host.config.workspace.id, host.files?.root),
+    };
+  }
+  upsertWebAiRecipe(
+    host: Host,
+    target: BrowserTaskTarget,
+    input: {
+      site: WebAiHubSiteKey;
+      url?: string;
+      editor?: string;
+      send?: string;
+      stop?: string;
+      response?: string;
+      upload?: string;
+      send_confirmation_required?: boolean;
+      reset?: boolean;
+    },
+  ) {
+    this.assertTarget(host, target);
+    return {
+      recipes: upsertWebAiRecipe(this.db, host.config.workspace.id, input, host.files?.root),
+    };
+  }
+  webAiProfileStatus(host: Host, target: BrowserTaskTarget) {
+    this.assertTarget(host, target);
+    const record = hubProfileRecord(this.browsers.profiles, host.config.workspace.id);
+    let activeTabCount = 0;
+    if (record) {
+      const rows = this.db
+        .prepare('SELECT browser_id FROM task_browser_tabs WHERE project_id=? AND profile_id=?')
+        .all(host.config.workspace.id, record.id) as Array<{ browser_id?: string }>;
+      activeTabCount = rows.filter((row) => typeof row.browser_id === 'string' && this.browsers.live.has(row.browser_id)).length;
+    }
+    return inspectWebAiHubProfile(this.browsers.profiles, host.config.workspace.id, activeTabCount);
+  }
+  async resetWebAiProfile(host: Host, target: BrowserTaskTarget) {
+    this.assertTarget(host, target);
+    const record = hubProfileRecord(this.browsers.profiles, host.config.workspace.id);
+    if (!record) {
+      return {
+        reset: true,
+        archived_profile_id: null as string | null,
+        closed_tab_ids: [] as string[],
+        profile: this.webAiProfileStatus(host, target),
+      };
+    }
+    // Archive synchronously before any await so concurrent web-ai-hub opens allocate a fresh profile
+    // and never mount onto the retiring user_data_dir while tabs/context are closing.
+    this.browsers.profiles.archive(record.id);
+    const rows = this.db
+      .prepare('SELECT browser_id, kind, target_id FROM task_browser_tabs WHERE project_id=? AND profile_id=?')
+      .all(host.config.workspace.id, record.id) as Array<{
+      browser_id: string;
+      kind: BrowserTaskTarget['kind'];
+      target_id: string;
+    }>;
+    const closedTabIds: string[] = [];
+    for (const row of rows) {
+      if (!this.browsers.live.has(row.browser_id)) continue;
+      try {
+        await this.close(host, { kind: row.kind, id: String(row.target_id) }, String(row.browser_id));
+        closedTabIds.push(String(row.browser_id));
+      } catch {
+        try {
+          await this.browsers.close(host, String(row.browser_id));
+          closedTabIds.push(String(row.browser_id));
+        } catch {
+          // Best-effort close before profile shutdown.
+        }
+      }
+    }
+    if (typeof this.browsers.closeProfile === 'function') {
+      await this.browsers.closeProfile(record.id).catch(() => {});
+    }
+    await rm(record.user_data_dir, { recursive: true, force: true }).catch(() => {});
+    return {
+      reset: true,
+      archived_profile_id: record.id,
+      closed_tab_ids: closedTabIds,
+      profile: this.webAiProfileStatus(host, target),
+    };
+  }
+  confirmSend(
+    host: Host,
+    target: BrowserTaskTarget,
+    browserId: string,
+    confirmationId: string,
+    decision: 'approve' | 'reject',
+  ) {
+    this.tab(host, target, browserId);
+    return this.browsers.resolveSendConfirmation(host, browserId, confirmationId, decision);
   }
   tab(host: Host, target: BrowserTaskTarget, browserId: string) {
     this.assertTarget(host, target);
@@ -599,6 +721,7 @@ export class TaskBrowsers {
       } catch { /* ignore */ }
     }
     const displayUrl = state?.display_url ?? state?.url ?? String(history?.last_url ?? '');
+    const profileRecord = typeof row.profile_id === 'string' ? this.browsers.profiles.get(row.profile_id) : null;
     return {
       browser_id: browserId,
       service_id: String(row.service_id),
@@ -620,6 +743,20 @@ export class TaskBrowsers {
       cleanup_pending:this.closing.has(browserId)||this.browsers.cleanupPending(host,browserId),
       title: state?.title ?? '',
       url: displayUrl,
+      profile_id: typeof row.profile_id === 'string' ? row.profile_id : null,
+      profile_name: profileRecord?.name ?? null,
+      persistent: Boolean(profileRecord),
+      ...(state?.attention ? { attention: state.attention } : {}),
+      ...(state?.upload ? { upload: state.upload } : {}),
+      ...(() => {
+        const resolvedRecipe = webAiRecipe(displayUrl, {
+          db: this.db,
+          projectId: host.config.workspace.id,
+          workspaceRoot: host.files?.root,
+          needsHumanAttention: Boolean(state?.attention),
+        });
+        return resolvedRecipe ? { recipe: resolvedRecipe, web_ai_recipe: resolvedRecipe } : {};
+      })(),
       state,
     };
   }
@@ -726,6 +863,25 @@ export class TaskBrowsers {
     }
   }
   /** Opens a task browser and reports per-stage timing (names and milliseconds only). */
+  private resolveProfile(host: Host, p: {
+    profile_id?: string; profile_mode?: 'project' | 'ephemeral' | 'named'; url?: string; service_id?: string;
+  }) {
+    const project = host.config.workspace.id;
+    if (p.profile_id && p.profile_mode && p.profile_mode !== 'named')
+      fail('INVALID_REQUEST', 'Use named mode with a profile id.');
+    if (p.profile_mode === 'project') return this.browsers.profiles.ensureProjectProfile(project).id;
+    if (!p.profile_id && p.profile_mode !== 'named') return null;
+    if (!p.profile_id || p.profile_id === WEB_AI_HUB_PROFILE) {
+      if ((p.service_id && p.service_id !== PUBLIC_WEB_SERVICE_ID) || !webAiRecipe(p.url ?? ''))
+        fail('SCOPE_DENIED', 'The web-ai-hub alias requires a Web AI Hub site.');
+      return hubProfileId(this.browsers.profiles, project);
+    }
+    const record = this.browsers.profiles.get(p.profile_id);
+    if (!record || record.archived_at) fail('NOT_FOUND', 'Browser profile is missing or archived.');
+    if (record.project_id && record.project_id !== project) fail('SCOPE_DENIED', 'Browser profile belongs to another project.');
+    if (p.profile_mode === 'named' && record.scope !== 'named') fail('INVALID_REQUEST', 'Expected a named profile.');
+    return record.id;
+  }
   async open(
     host: Host,
     target: BrowserTaskTarget,
@@ -847,12 +1003,14 @@ export class TaskBrowsers {
           ? 'Use an HTTP or HTTPS website URL without credentials.'
           : 'The task browser can only open its registered local service.',
       );
+    const profileId = this.resolveProfile(host, p);
     const digest = createHash('sha256')
       .update(
         JSON.stringify([
           host.config.workspace.id,
           target,
           serviceId,
+          ...(profileId ? ['profile', profileId] : []),
           localPreview?.file_url ?? url.href,
           p.width ?? 1280,
           p.height ?? 800,
@@ -939,7 +1097,7 @@ export class TaskBrowsers {
         resolvedProvenance?.original_origin ?? null,
         resolvedProvenance?.original_port ?? null,
         Number(Boolean(resolvedProvenance?.forwarded)),
-        p.profile_id ?? null,
+        profileId,
         p.owner_session_id ?? null,
       );
     timing.mark('tab_record');
@@ -957,7 +1115,7 @@ export class TaskBrowsers {
         width,
         height,
         navigation_mode: publicWeb && !ownerPreview && !localPreview ? 'public_web' : 'service',
-        ...(p.profile_id ? { profile_id: p.profile_id } : {}),
+        ...(profileId ? { profile_id: profileId } : {}),
         ...(p.profile_mode ? { profile_mode: p.profile_mode } : {}),
         ...(terminalOrigin?.forwarded ? { display_origin: terminalOrigin.original_origin } : {}),
         native_target: { project_id: host.config.workspace.id, target },
@@ -1212,7 +1370,7 @@ export class TaskBrowsers {
       .prepare(`INSERT INTO task_browser_tabs(browser_id,project_id,kind,target_id,service_id,request_hash,created_at,
         local_origin,local_operation_id,local_profile_id,local_owner_authorized,local_file_url,
         preview_kind,preview_node_id,preview_node_label,preview_terminal_id,preview_terminal_name,
-        preview_original_origin,preview_original_port,preview_forwarded) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        preview_original_origin,preview_original_port,preview_forwarded,profile_id,owner_session_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(
         childId,
         host.config.workspace.id,
@@ -1234,6 +1392,8 @@ export class TaskBrowsers {
         parentMode === 'public_web' ? null : (parentRow.preview_original_origin ?? null),
         parentMode === 'public_web' ? null : (parentRow.preview_original_port ?? null),
         parentMode === 'public_web' ? 0 : Number(Boolean(parentRow.preview_forwarded)),
+        parentRow.profile_id ?? null,
+        parentRow.owner_session_id ?? null,
       );
 
     const childFileScopeKey = localFileUrl ? this.filePreviewScopeKey(host, target) : undefined;
@@ -1247,6 +1407,7 @@ export class TaskBrowsers {
         width,
         height,
         navigation_mode: parentMode,
+        ...(parentRow.profile_id ? { profile_id: String(parentRow.profile_id) } : {}),
         ...(parentMode !== 'public_web' && parentRow.preview_forwarded && parentRow.preview_original_origin
           ? { display_origin: String(parentRow.preview_original_origin) }
           : {}),
@@ -1409,10 +1570,25 @@ export class TaskBrowsers {
         },
       };
     const list = this.list(host, target);
+    const webAllowed = this.allowedWeb(host, grant, target);
+    const webAiHubRecipes = webAllowed
+      ? listWebAiRecipes(this.db, host.config.workspace.id, host.files?.root).map(
+          ({ builtin: _b, has_override: _h, updated_at: _u, ...recipe }) => recipe,
+        )
+      : [];
     return {
       target,
       auto_open: list.auto_open,
       web_enabled: list.web_enabled,
+      som_annotate_default: list.som_annotate_default,
+      ...(webAllowed
+        ? {
+            web_ai_hub: {
+              profile_id: WEB_AI_HUB_PROFILE,
+              recipes: webAiHubRecipes,
+            },
+          }
+        : {}),
       local_preview: {
         available: list.auto_open && grant.modes.includes('execute'), requires_service_registration:false,
         project_file_urls: true,
@@ -1420,9 +1596,9 @@ export class TaskBrowsers {
         origins: [...new Set(list.tabs.filter(tab => tab.source === 'local' && this.canAccess(host,grant,tab.browser_id)).map(tab=>tab.local_preview!.origin))],
       },
       public_web: {
-        available: this.allowedWeb(host, grant, target),
+        available: webAllowed,
         can_open:
-          list.auto_open && this.allowedWeb(host, grant, target) && grant.modes.includes('execute'),
+          list.auto_open && webAllowed && grant.modes.includes('execute'),
         requires_service_registration: false,
         legacy_service_id: PUBLIC_WEB_SERVICE_ID,
         open_arguments: {
@@ -1499,6 +1675,7 @@ export class TaskBrowsers {
         'Browser access is disabled for this task or the target is outside its authorization.',
       );
     if (args.reuse_tab === true && !projectFile) {
+      const requestedProfile = this.resolveProfile(host, args);
       const existingTabs = this.list(host, target).tabs.filter(
         (tab) => tab.active && this.canAccess(host, grant, tab.browser_id),
       );
@@ -1512,9 +1689,7 @@ export class TaskBrowsers {
           return false;
         }
         const tabProfileId = metaRow?.profile_id ?? null;
-        if (args.profile_mode === 'ephemeral' && tabProfileId !== null) return false;
-        if (args.profile_id && tabProfileId !== args.profile_id) return false;
-        if (args.profile_mode === 'project' && tabProfileId === null) return false;
+        if (tabProfileId !== requestedProfile) return false;
         if (args.service_id && args.service_id !== PUBLIC_WEB_SERVICE_ID) {
           return tab.service_id === args.service_id;
         }

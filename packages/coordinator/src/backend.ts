@@ -16,7 +16,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { openSqliteDatabase } from '../../platform/src/sqlite.ts';
 import { readRemoteBundleBytes } from '../../platform/src/protected-runtime.ts';
 import { buildBackendCapabilities } from './backend-capabilities.ts';
-import { dispatchManagementProcedure } from './backend-dispatch.ts';
+import { dispatchManagementProcedure, installOpenSwarmConversationRouter } from './backend-dispatch.ts';
 import { dispatchProjectProcedure } from './backend-dispatch-project.ts';
 import { materializeAntigravityFork } from './antigravity-eager-fork.ts';
 import { Host } from '../../p0-host/src/host.ts';
@@ -71,11 +71,13 @@ import { ModelCatalogRefreshLoop } from './model-catalog-refresh.ts';
 import { loadAgent } from './agent-loading.ts';
 import { SwarmStore } from '../../swarm/src/index.ts';
 import { SwarmService } from './swarm-service.ts';
+import { declinesSwarm, requestsSwarm } from '../../contracts/src/tool-scope.ts';
 
 const DEFAULT_PROJECT_COMMAND_SLOTS = 6;
 import { refreshDshAgentConfiguration } from './agent-configuration-refresh.ts';
 import { selectLocalFile } from './file-picker.ts';
-import { InferenceOptionsStore } from '../../agent-host/src/inference-options.ts';
+import { InferenceOptionsStore, inferenceOptionsSchema, type AutoCompactOption } from '../../agent-host/src/inference-options.ts';
+import { AutoCompactController } from './auto-compact.ts';
 import {
   PROVIDER_DEFAULT_CORE_MCP_TOKENS,
   estimateTokensForText,
@@ -173,6 +175,18 @@ const COMMAND_SUPPORT_CANDIDATE_SESSION_SCAN_LIMIT = 100;
 const COMMAND_SUPPORT_MATCHED_SESSION_LIMIT = 20;
 const COMMAND_SUPPORT_RECENT_NATIVE_EVENTS_LIMIT = 100;
 const COMMAND_SUPPORT_EARLY_NATIVE_EVENTS_LIMIT = 20;
+
+export function hostAutoCompactRequest(conversation_id: string, expected_revision: number, idempotency_key: string) {
+  // The controller's logical key contains colons and may exceed the wire ID bound.
+  const identity = hash(canonical([conversation_id, idempotency_key])).slice(7);
+  return {
+    conversation_id,
+    mode: 'crossnode_cc' as const,
+    id: 'auto_compact_' + identity,
+    expected_revision,
+    idempotency_key: 'auto_key_' + identity,
+  };
+}
 
 export class Backend {
   private dshCommandSupport = new Map<string, {plan:boolean;permission:boolean;goal:boolean}>();
@@ -421,6 +435,7 @@ export class Backend {
   sessions: Sessions;
   subagents: NativeSubagents;
   dashboard: Dashboard;
+  autoCompact: AutoCompactController;
   dashboardQuotas?: DashboardQuotas;
   usage: TokenUsageStore;
   readonly agentAccounts: AgentAccounts;
@@ -482,6 +497,19 @@ export class Backend {
       .get(conversationId);
     return row != null && row.sidecar_of != null;
   }
+  private sessionAutoCompactOption(sessionId: string | null): AutoCompactOption | null {
+    if (!sessionId) return null;
+    try {
+      const row = this.db
+        .prepare('SELECT inference_options_json FROM agent_sessions WHERE id=?')
+        .get(sessionId);
+      if (!row?.inference_options_json) return null;
+      const parsed = inferenceOptionsSchema.safeParse(JSON.parse(String(row.inference_options_json)));
+      return parsed.success ? (parsed.data.auto_compact ?? null) : null;
+    } catch {
+      return null;
+    }
+  }
   private buildContextBreakdownHints(input: ContextBreakdownHintsQuery): ContextBreakdownHints {
     const mcpTools: ContextBreakdownToolItem[] = [
       {
@@ -534,6 +562,54 @@ export class Backend {
       ...(skillsTotal > 0 ? { skills: { total: skillsTotal, included: skillsTotal, tokens: skillsTokens } } : {}),
       ...(memoryFiles.length > 0 ? { memory_files: memoryFiles } : {}),
     };
+  }
+  private maybeTriggerHostAutoCompact(sessionId: string): void {
+    try {
+      const turnRow = this.db
+        .prepare('SELECT conversation_id, kind FROM conversation_turns WHERE id=?')
+        .get(sessionId);
+      if (!turnRow?.conversation_id) return;
+      const conversationId = String(turnRow.conversation_id);
+      if (this.isSidecarConversationId(conversationId)) return;
+      const conv = this.conversations.get(conversationId);
+      const sessionRow = this.db
+        .prepare("SELECT json_extract(request_json,'$.control') AS control, provider, status FROM agent_sessions WHERE id=?")
+        .get(sessionId);
+      if (sessionRow?.status !== 'succeeded' || this.conversations.activePathLastTurnId(conversationId) !== sessionId) return;
+      const isCompactTurn = sessionRow.control === 'compact' || turnRow.kind === 'compact';
+      const rawProvider = String(sessionRow?.provider ?? conv.agent_profile?.provider ?? '');
+      const provider =
+        rawProvider === 'codex' ||
+        rawProvider === 'claude' ||
+        rawProvider === 'dsh' ||
+        rawProvider === 'antigravity' ||
+        rawProvider === 'minimax' ||
+        rawProvider === 'grok' ||
+        rawProvider === 'zcode'
+          ? rawProvider
+          : null;
+      const snap = this.dashboard.get({ project_id: conv.project_id, conversation_id: conversationId });
+      const isIdle =
+        !conv.active_session_id &&
+        !this.conversations.interjections.hasOutstanding(conversationId);
+      const runtimeLaunchedWith = this.sessionAutoCompactOption(sessionId);
+      const hasActiveRuntime = this.sessions.conversationRuntimes.hasResident(conversationId);
+      void this.autoCompact
+        .onTurnSucceeded({
+          conversationId,
+          sessionId,
+          provider,
+          configured: conv.runtime_options.auto_compact ?? null,
+          runtimeLaunchedWith,
+          hasActiveRuntime,
+          usedTokens: snap.context.used_tokens,
+          isCompactTurn,
+          isIdle,
+        })
+        .catch(() => {});
+    } catch {
+      /* Auto-compact check must never disrupt turn completion. */
+    }
   }
   private reconcileSettledDurableRuntimes(nodeId:string){
     if(this.closing||nodeId==='local'||this.settledRetirements.has(nodeId))return;
@@ -1250,6 +1326,8 @@ export class Backend {
       sessions: this.sessions,
       workspaces: this.workspaces,
       checkoutLeases: this.checkoutLeases,
+      getSwarmAutoBootstrapMode: () => this.preferences.get().swarm_auto_bootstrap,
+      progressCommentary: () => this.preferences.get().interleaved_progress_commentary,
       scheduler: this.sessions.scheduler,
       issueGrant: async (input) =>
         (await this.dispatchProject('grants.issue', procedures['grants.issue'].parse(input))) as {
@@ -1283,10 +1361,18 @@ export class Backend {
         this.conversations.failSwarmCoordinatorTurn(sessionId, error),
       recoverHostConversationIfInterrupted: (conversationId) =>
         this.conversations.recoverInterruptedContextIfAvailable(conversationId),
+      pendingHandoff: (id) => this.conversations.pendingHandoff(id),
       resolveHostConversationContext: (conversationId) => {
         try {
           const conv = this.conversations.get(conversationId);
           return {
+            agent_profile_id: conv.agent_profile_id,
+            agent_profile_name: conv.agent_profile?.name ?? conv.agent_profile_id,
+            provider: conv.agent_profile?.provider ?? null,
+            node_id: conv.agent_profile?.node_id ?? null,
+            model: conv.runtime_options.model ?? conv.agent_profile?.model ?? null,
+            reasoning_effort: conv.runtime_options.reasoning_effort ?? null,
+            cc_handoff_summary: this.conversations.buildCompactHandoffSummaryText(conversationId),
             last_session_id: conv.last_session_id,
             ...(conv.settings.extension_ids !== undefined
               ? { extension_ids: conv.settings.extension_ids }
@@ -1444,6 +1530,7 @@ export class Backend {
       host: (id) => this.requireOpen(id),
       nativeMetadata:(conversationId,sessionId)=>this.conversationMetadata(conversationId,true,sessionId),
       nativePlanSupported: async profile => (await this.readDshCommandSupport(profile)).plan,
+      progressCommentary: () => this.preferences.get().interleaved_progress_commentary,
       prepareTurnPrompt: (context) =>
         this.conversationSideQuestions.prepareTurnPrompt(context) ??
         this.conversationCalls.prepareTurnPrompt(context),
@@ -1696,6 +1783,8 @@ export class Backend {
       !this.conversationPermissionChanges.has(id) &&
       !this.conversationForksInFlight.has(id) &&
       this.conversationGoals.canAutoResume(id);
+    // Queued inputs and server continuations follow the same open-Swarm route as owner sends.
+    installOpenSwarmConversationRouter(this);
     this.conversations.canAcceptInput = (id) =>
       !this.closing &&
       !this.updates.gated &&
@@ -1757,6 +1846,14 @@ export class Backend {
       this.dashboardQuotas?.peekCachedQuota(profile) ?? Promise.resolve(null);
     this.conversations.verifyQuotaAfterReset = (profile, resetsAtMs) =>
       this.dashboardQuotas?.verifyQuotaAfterReset(profile, resetsAtMs) ?? Promise.resolve({ status: 'clear' });
+    this.autoCompact = new AutoCompactController({
+      triggerCompact: async ({ conversation_id, idempotency_key }) => {
+        if (this.closing) return;
+        const conv = this.conversations.get(conversation_id);
+        if (conv.active_session_id) return;
+        await this.conversations.compact(hostAutoCompactRequest(conversation_id, conv.revision, idempotency_key));
+      },
+    });
     this.dashboard = new Dashboard(this.db, {
       project: (id) => this.project(id),
       conversation: (id) => this.conversations.get(id),
@@ -1804,10 +1901,21 @@ export class Backend {
       if (!this.closing) {
         const receivedAt = new Date().toISOString();
         const observed = this.dashboard.observe(id, update, receivedAt);
+        const parsed = dashboardUpdateSchema.safeParse(update);
         if (observed && this.dashboardQuotas) {
-          const parsed = dashboardUpdateSchema.safeParse(update);
           if (parsed.success && parsed.data.quota?.windows.length) {
             void this.dashboardQuotas.observeNative(id, parsed.data, receivedAt).catch(() => {});
+          }
+        }
+        if (parsed.success && typeof parsed.data.context?.used_tokens === 'number') {
+          const turnRow = this.db
+            .prepare('SELECT conversation_id FROM conversation_turns WHERE id=?')
+            .get(id);
+          if (turnRow?.conversation_id) {
+            this.autoCompact.observePostCompactUsage(
+              String(turnRow.conversation_id),
+              parsed.data.context.used_tokens,
+            );
           }
         }
         try {
@@ -1860,6 +1968,10 @@ export class Backend {
       this.conversations.observe(id, kind, payload);
       if (kind === 'session.succeeded' || kind === 'session.failed') {
         this.historySearch?.enqueueTurn(id);
+      }
+      // Sessions.live still owns the turn at session.succeeded. Wait for release.
+      if (kind === 'session.cleaned_up' && !this.closing) {
+        this.maybeTriggerHostAutoCompact(id);
       }
       this.conversationCalls.observeSession(id, kind);
       this.conversationSideQuestions.observeSession(id, kind);
@@ -2284,6 +2396,7 @@ export class Backend {
       request.method.startsWith('dashboard.') ||
       request.method.startsWith('usage.') ||
       request.method.startsWith('subagents.') ||
+      request.method === 'conversations.prepare_handoff' ||
       request.method === 'conversations.goal.get' ||
       request.method === 'conversations.goal.update' ||
       request.method === 'conversations.usage_limit_continue.get' ||
@@ -3354,6 +3467,7 @@ export class Backend {
       this.sessions.recordToolReceipt(grant.id, {
         tool,
         input,
+        ...(context.source ? { source: context.source } : {}),
         ...(projection ? {projection} : {}),
         ...(projectionError ? {projection_error: projectionError} : {}),
         result: {
@@ -3362,6 +3476,9 @@ export class Backend {
             ...(typeof data.operation_id === 'string' ? { operation_id: data.operation_id } : {}),
             ...(typeof data.status === 'string' ? { status: data.status } : {}),
             ...(typeof operation.status === 'string' ? { status: operation.status } : {}),
+            ...(tool === 'plan_update' && !error && data.plan && typeof data.plan === 'object'
+              ? { plan: data.plan }
+              : {}),
             ...(run.exit_code === null || typeof run.exit_code === 'number'
               ? { exit_code: run.exit_code }
               : {}),
@@ -3402,11 +3519,35 @@ export class Backend {
       return row?.name ? String(row.name) : null;
     };
     host.scopedSwarmTool = (grant, tool, args) => this.swarmService.invoke(grant, tool, args);
+    host.scopedSessionProvider = (grant) => {
+      const row = this.db
+        .prepare('SELECT provider FROM agent_sessions WHERE id=? OR grant_id=? ORDER BY created_at DESC LIMIT 1')
+        .get(grant.session_id, grant.id);
+      const provider = typeof row?.provider === 'string' ? row.provider : null;
+      return provider === 'claude' ||
+        provider === 'codex' ||
+        provider === 'dsh' ||
+        provider === 'antigravity' ||
+        provider === 'minimax' ||
+        provider === 'zcode' ||
+        provider === 'grok'
+        ? provider
+        : null;
+    };
+    host.extensionSnapshotHash = (id) => {
+      const snapshot = this.extensions.sessionSnapshot(id);
+      if (!snapshot || snapshot.context.session_id !== id || snapshot.context.project_id !== host.config.workspace.id) return;
+      // snapshot_hash includes a fresh session ID on every turn. Validate it first, then
+      // hash all effective fields and the actual MCP catalog, excluding only that nonce.
+      const { snapshot_hash: _digest, context, ...records } = this.extensions.registry.validateSnapshot(snapshot);
+      const { session_id: _session, ...selection } = context;
+      return hash(canonical({ ...records, selection, catalog: this.extensions.sessionCatalog(id)?.catalog_hash ?? null }));
+    };
     host.scopedToolProfile = (grant) => {
       let isCallSidecar = false;
       let hasCalls = false;
       const turnRow = this.db
-        .prepare('SELECT conversation_id FROM conversation_turns WHERE grant_id=? ORDER BY sequence DESC LIMIT 1')
+        .prepare('SELECT conversation_id,text,kind FROM conversation_turns WHERE grant_id=? ORDER BY sequence DESC LIMIT 1')
         .get(grant.id);
       if (turnRow?.conversation_id) {
         const conversationId = String(turnRow.conversation_id);
@@ -3425,14 +3566,49 @@ export class Backend {
       const hasMcpExtensions = Boolean(
         snapshot?.extensions.some((record) => record.definition.kind === 'mcp'),
       );
+      const prefs = this.preferences.get();
+      const bootstrappedSwarm = !grant.swarm
+        ? this.swarmService.findBootstrappedSwarmForGrant(grant.id)
+        : null;
+      const currentTurnText = String(turnRow?.text ?? '');
+      const requestedSwarmRecently =
+        prefs.swarm_auto_bootstrap === 'on_user_request' &&
+        !declinesSwarm(currentTurnText) &&
+        (requestsSwarm(currentTurnText) ||
+          (Boolean(turnRow?.conversation_id) &&
+            (
+              this.db
+                .prepare(
+                  "SELECT text FROM conversation_turns WHERE conversation_id=? AND kind='message' ORDER BY sequence DESC LIMIT 3",
+                )
+                .all(String(turnRow!.conversation_id)) as Array<{ text?: unknown }>
+            ).some((row) => requestsSwarm(String(row.text ?? '')))));
+      const canAutoBootstrap =
+        !grant.swarm &&
+        !bootstrappedSwarm &&
+        Boolean(turnRow?.conversation_id) &&
+        !isCallSidecar &&
+        turnRow?.kind === 'message' &&
+        (prefs.swarm_auto_bootstrap === 'always' || requestedSwarmRecently);
+      const browserSettings = turnRow?.conversation_id
+        ? this.db.prepare("SELECT enabled FROM task_browser_settings WHERE project_id=? AND kind='conversation' AND target_id=?")
+            .get(grant.workspace_id, turnRow.conversation_id)
+        : undefined;
+      const hasTabs = Boolean(host.scopedBrowserInfo?.(grant).length);
       return {
+        ...(turnRow?.conversation_id ? {
+          browser_enabled: hasTabs || !browserSettings || Boolean(browserSettings.enabled),
+          has_open_browser_tabs: hasTabs,
+        } : {}),
         is_call_sidecar: isCallSidecar,
         has_calls: hasCalls,
         has_mcp_extensions: hasMcpExtensions,
-        memory_enabled: this.preferences.get().memory_enabled,
+        memory_enabled: prefs.memory_enabled,
         ...(grant.swarm
           ? { swarm_role: grant.swarm.role, swarm_depth: grant.swarm.depth }
-          : {}),
+          : bootstrappedSwarm
+            ? { swarm_role: 'coordinator' as const, swarm_depth: 0 }
+            : { swarm_auto_bootstrap: canAutoBootstrap }),
       };
     };
     host.scopedResourcePolicy = (grant, tool, args) => {
@@ -3722,6 +3898,17 @@ export class Backend {
           : {
               session_id: grant.session_id,
               expected_revision: args.expected_revision as number | undefined,
+              resolveUploadFiles: async () => {
+                if (!grant.modes.includes('read')) fail('SCOPE_DENIED', 'Browser uploads require read access.');
+                return (await host.checkouts.resolveContext(grant)).files;
+              },
+              resolveDownloadFiles: async () => {
+                if (grant.permission_mode === 'read_only' || !grant.modes.includes('edit'))
+                  fail('SCOPE_DENIED', 'Browser downloads require edit access.');
+                if (grant.approval_tools?.includes('changes_apply'))
+                  fail('SCOPE_DENIED', 'Browser auto-download is disabled when file edits require explicit approval.');
+                return (await host.checkouts.resolveContext(grant)).files;
+              },
               before_action: () => {
                 beforeAction?.();
                 if (!this.taskBrowsers.canAccess(host, grant, id))
@@ -3856,6 +4043,9 @@ export class Backend {
       this.revokeUncertainSessions(host);
       await this.pruneRevokedGrants(host);
       this.bindResources(host);
+      this.hosts.set(id, host);
+      // Swarm crash recovery resolves this project's Host, so it runs only once it is registered.
+      void this.swarmService.recoverProject(id).catch(() => {});
       this.closedPendingSummaryCache.delete(id);
       await this.refreshBridges(host);
       this.hosts.set(id, host);
@@ -3949,7 +4139,13 @@ export class Backend {
       method==='conversations.get' ? 'detail' :
       method==='conversations.list' || method==='projections.thread_shells' || method==='projections.unread_summary' ||
         method==='conversations.unread_counts' ? 'lists' : undefined;
-    if (!group) return dispatchManagementProcedure(this,method,p,requestId);
+    if (!group) {
+    const result = await dispatchManagementProcedure(this, method, p, requestId);
+    if (['task_browsers.open', 'task_browsers.open_file', 'task_browsers.configure', 'task_browsers.close'].includes(method)
+        && p.target?.kind === 'conversation')
+      this.sessions.conversationRuntimes.refreshToolCatalog(p.target.id);
+    return result;
+    }
     const begin=performance.now();
     try {
       // No await here. Count only synchronous work that occupied the Host

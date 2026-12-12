@@ -1,3 +1,8 @@
+import { extractNextStepsFromText, stripStreamingNextStepsSuffix } from '../../contracts/src/next-steps.ts';
+import { randomUUID } from 'node:crypto';
+import { withInterleavedCommentary } from '../../contracts/src/interleaved-commentary.ts';
+import { gitStatus } from '../../p0-host/src/git.ts';
+import { decodeTextBytes } from '../../p0-host/src/files.ts';
 import type { DatabaseSync, SQLOutputValue, StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { fail, publicError } from '../../contracts/src/index.ts';
@@ -16,7 +21,31 @@ import type { NativeMetadata } from '../../agent-host/src/native-metadata.ts';
 import type { AgentProfiles } from './agent-profiles.ts';
 import type { Sessions } from './sessions.ts';
 import { conversationProcedures, conversationSettingsSchema } from './conversation-contracts.ts';
-import type { ConversationSettings } from './conversation-contracts.ts';
+import type {
+  CompactMode,
+  ConversationHandoffMode,
+  ConversationSettings,
+} from './conversation-contracts.ts';
+import {
+  buildCcCompactPrompt,
+  enrichPostCompactRecoveryFiles,
+  formatRealGitStatusSummary,
+  POST_COMPACT_MAX_FILE_BYTES,
+  buildConversationHandoffSummary,
+  buildCrossnodeHandoffXml,
+  buildDeterministicCcSummary,
+  buildPostCompactRecovery,
+  buildReplayRecentSummary,
+  formatCcCompactSummary,
+  microcompactTranscriptTurns,
+  normalizeSafeRelativeRecoveryPath,
+  recommendHandoffMode,
+  resolveEffectiveCompactMode,
+  type CcCompactSection,
+  type CcTranscriptTurnInput,
+  type ConversationHandoffSummary,
+  type PostCompactRecoveryInfo,
+} from './cc-compact.ts';
 import { projectConversationOutput, type ConversationOutputProjection } from './conversation-output.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import { permissionAuthorization } from '../../contracts/src/permissions.ts';
@@ -29,7 +58,7 @@ import {
 import { ConversationTimings } from './conversation-timing.ts';
 import type { ConversationTiming } from './conversation-timing.ts';
 import { Artifacts } from './artifacts.ts';
-import { AssistantOutputStore } from './assistant-output-store.ts';
+import { AssistantOutputStore, legacyAssistantOutput } from './assistant-output-store.ts';
 import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
 import { ConversationBranches } from './conversation-branches.ts';
 import { ConversationForks, forkTitle, type MaterializedFork } from './conversation-forks.ts';
@@ -72,6 +101,7 @@ const TERMINAL_SESSION_EVENTS = new Set([
 interface LiveProjectionEntry {
   conversationId: string;
   provider: AgentProvider;
+  isCcCompact?: boolean;
   projection: ConversationOutputProjection | null;
   lastSavedText: string;
   lastSavedTruncated: boolean;
@@ -158,8 +188,40 @@ export interface ConversationTurnSwarmMeta {
   is_followup_report?: boolean;
   authorized_slots?: ConversationTurnSwarmSlot[];
 }
+export type {
+  CcCompactSection,
+  ConversationHandoffSummary,
+  PostCompactRecoveryInfo,
+} from './cc-compact.ts';
+export interface ConversationAgentEndpointSummary {
+  agent_profile_id: string;
+  name: string;
+  provider: AgentProvider;
+  node_id: string;
+  model: string | null;
+  reasoning_effort: string | null;
+}
+export interface ConversationAgentHandoffMeta {
+  from: ConversationAgentEndpointSummary;
+  to: ConversationAgentEndpointSummary;
+  handoff_mode: ConversationHandoffMode;
+  instructions?: string | null;
+  custom_edited?: boolean;
+}
+export interface ConversationPreparedHandoff {
+  prepare_id?: string;
+  conversation_id: string;
+  recommended_mode: ConversationHandoffMode;
+  handoff_mode: ConversationHandoffMode;
+  turn_count: number;
+  summary: string;
+  handoff_summary: ConversationHandoffSummary;
+}
 export interface ConversationTurn {
-  kind?: 'message' | 'compact';
+  kind?: 'message' | 'compact' | 'agent_handoff';
+  compact_mode?: CompactMode;
+  handoff_summary?: ConversationHandoffSummary | null;
+  agent_handoff?: ConversationAgentHandoffMeta | null;
   goal?: { id: string; objective: string; round_number: number; report_tag: string };
   swarm?: ConversationTurnSwarmMeta | null;
   id: string;
@@ -205,6 +267,7 @@ export interface ConversationPorts {
   nativeMetadata?: (conversationId:string,sessionId:string) => Promise<NativeMetadata|null|undefined>;
   nativePlanSupported?: (profile: AgentProfileRecord) => Promise<boolean>;
   event?: (kind: string, payload: { project_id: string; conversation_id: string; revision: number }) => void;
+  progressCommentary?: () => boolean;
   prepareTurnPrompt?: (context: {
     conversation_id: string;
     turn_id: string;
@@ -230,6 +293,19 @@ export interface RuntimeHibernateDecision {
 }
 
 /** A durable chat owns messages; each send owns a separate scoped execution. */
+/**
+ * How an owner message in a chat coordinated by an open Swarm was delivered. `turn` in the
+ * same result is then the Coordinator turn that took it, or the chat's latest turn when the
+ * message is waiting on the Swarm board; the UI keeps the sent bubble in either case.
+ */
+export interface SwarmMainChatDelivery {
+  status: 'dispatched' | 'queued_on_board' | 'coordinator_unavailable';
+  swarm_id: string;
+  board_seq: number | null;
+  coordinator_state: string;
+  message: string;
+}
+
 export class Conversations {
   private changes?: ConversationChanges;
   readonly db: DatabaseSync;
@@ -258,6 +334,32 @@ export class Conversations {
   private nativeTitleStopped = false;
   canAutoResume?: (conversationId: string) => boolean;
   canAcceptInput?: (conversationId: string) => boolean;
+  /**
+   * Installed by the backend. While an open Swarm owns a conversation's main chat, owner
+   * messages sent from the server side (queued inputs) go to its coordinator exactly like an
+   * owner `conversations.send`; system continuations wait instead of racing the coordinator.
+   */
+  openSwarmRouter?: {
+    owns: (conversationId: string) => boolean;
+    /**
+     * True while the Swarm Coordinator runs a turn on this conversation's runtime, even one
+     * not attached to the chat (watchdog turns), so no direct turn is recorded meanwhile.
+     */
+    isCoordinatorBusy?: (conversationId: string) => boolean;
+    /** Null when this message is not eligible for the Swarm (fork, control, native goal, ...). */
+    send: (
+      input: Record<string, any>,
+    ) => Promise<{ conversation: Conversation; turn: ConversationTurn; swarm_delivery?: SwarmMainChatDelivery } | null>;
+    /** Posts a new owner input straight to the Swarm board (no conversation queue). */
+    post: (input: {
+      conversation_id: string;
+      text: string;
+      attachments: Array<{ artifact_id: string }>;
+      priority: 'normal' | 'urgent';
+      interrupt_if_unsteerable: boolean;
+      idempotency_key: string;
+    }) => Promise<void>;
+  };
   routeInterjectionSend?: (
     input: {
       conversation_id: string;
@@ -332,6 +434,10 @@ export class Conversations {
       ON conversations(project_id,archived_at DESC,id DESC) WHERE archived_at IS NOT NULL;`);
     if (!db.prepare('PRAGMA table_info(conversation_turns)').all().some(column => column.name === 'dsh_control_state_json'))
       db.exec('ALTER TABLE conversation_turns ADD COLUMN dsh_control_state_json TEXT');
+    if (!db.prepare('PRAGMA table_info(conversation_turns)').all().some(column => column.name === 'compact_mode'))
+      db.exec('ALTER TABLE conversation_turns ADD COLUMN compact_mode TEXT');
+    if (!db.prepare('PRAGMA table_info(conversation_turns)').all().some(column => column.name === 'handoff_json'))
+      db.exec('ALTER TABLE conversation_turns ADD COLUMN handoff_json TEXT');
     if (!db.prepare('PRAGMA table_info(conversations)').all().some(column => column.name === 'dsh_control_intent_override_json'))
       db.exec('ALTER TABLE conversations ADD COLUMN dsh_control_intent_override_json TEXT');
     db.exec(`CREATE INDEX IF NOT EXISTS conversations_project_deleted ON conversations(project_id,deleted_at DESC,id DESC)
@@ -572,10 +678,24 @@ export class Conversations {
       throw error;
     }
   }
+  private isContextBoundaryRow(row: Row): boolean {
+    if (row.kind === 'agent_handoff') return true;
+    if (row.kind === 'compact' && row.compact_mode === 'crossnode_cc')
+      return (row.session_status ?? row.status) === 'succeeded';
+    return Boolean(row.context_reset) && row.session_id !== null;
+  }
+  private lastSessionAfterAgentHandoff(rows: Row[]): Row | undefined {
+    for (let index = rows.length - 1; index >= 0; index--) {
+      const turn = rows[index]!;
+      if (turn.kind === 'agent_handoff') return undefined;
+      if (turn.session_id !== null) return turn;
+    }
+    return undefined;
+  }
   private hasUnknownBoundary(id: string, rows = this.pathRows(id, true), latest?: Session | null): boolean {
     let start = 0;
     for (let index = 0; index < rows.length; index++)
-      if (rows[index].context_reset && rows[index].session_id !== null) start = index;
+      if (this.isContextBoundaryRow(rows[index]!)) start = index;
     return (
       rows
         .slice(start)
@@ -600,7 +720,7 @@ export class Conversations {
       }
     }
     const select = summary
-      ? `SELECT t.id,t.conversation_id,t.sequence,t.status,t.context_reset,t.created_at,t.updated_at,t.dsh_control_state_json,
+      ? `SELECT t.id,t.conversation_id,t.sequence,t.status,t.kind,t.compact_mode,t.context_reset,t.created_at,t.updated_at,t.dsh_control_state_json,
           s.id AS session_id,s.status AS session_status,s.updated_at AS session_updated_at
         FROM conversation_turns t LEFT JOIN agent_sessions s ON s.id=t.id`
       : 'SELECT t.* FROM conversation_turns t';
@@ -630,7 +750,7 @@ export class Conversations {
     const branchHeadById = new Map<string, string>();
     const pathsByConv = new Map<string, Row[]>();
     if (!ids.length) return { branchHeadById, pathsByConv };
-    const summarySelect = `SELECT t.id,t.conversation_id,t.sequence,t.status,t.context_reset,t.created_at,t.updated_at,t.dsh_control_state_json,
+    const summarySelect = `SELECT t.id,t.conversation_id,t.sequence,t.status,t.kind,t.compact_mode,t.context_reset,t.created_at,t.updated_at,t.dsh_control_state_json,
         s.id AS session_id,s.status AS session_status,s.updated_at AS session_updated_at
       FROM conversation_turns t LEFT JOIN agent_sessions s ON s.id=t.id`;
     this.forEachChunk(ids, 200, (chunk) => {
@@ -703,7 +823,7 @@ export class Conversations {
   ): boolean {
     let start = 0;
     for (let index = 0; index < rows.length; index++)
-      if (rows[index].context_reset && rows[index].session_id !== null) start = index;
+      if (this.isContextBoundaryRow(rows[index]!)) start = index;
     const slice = rows.slice(start);
     if (
       slice.some((row) => {
@@ -882,7 +1002,7 @@ export class Conversations {
       const forked = !!fork;
       const path = pathsByConv.get(id) ?? [];
       const last = path.at(-1);
-      const lastSession = path.findLast((turn) => turn.session_id !== null);
+      const lastSession = this.lastSessionAfterAgentHandoff(path);
       // Only hydrate full session state when stored status is 'unknown' (preserving
       // legacy Claude compact status derivation) to avoid O(N) JSON parses.
       const session =
@@ -1066,13 +1186,33 @@ export class Conversations {
    * may be durably recorded without starting a provider process; it must not
    * hide the preceding native session from a retry.
    */
+  private sessionMatchesConversationProfile(session: Session, conversationId: string): boolean {
+    const convProfileId = String(this.row(conversationId).agent_profile_id);
+    const rawReqJson = (session as unknown as { request_json?: unknown }).request_json;
+    const sessionProfileId =
+      session.agent_profile?.profile_id ??
+      (typeof rawReqJson === 'string'
+        ? parse<{ agent_profile_id?: string } | null>(rawReqJson, null)?.agent_profile_id
+        : undefined);
+    if (sessionProfileId && sessionProfileId !== convProfileId) return false;
+    return true;
+  }
   private latestNativeContext(id: string): Session | null {
     const forked = this.db.prepare('SELECT 1 FROM conversation_forks WHERE conversation_id=?').get(id);
     for (const row of [...this.pathRows(id)].reverse()) {
+      if (row.kind === 'agent_handoff') return null;
       // Source history must be forked before it becomes this chat's own runtime.
       if (forked && String(row.conversation_id) !== id) continue;
       const session = this.session(String(row.id));
+      if (
+        row.kind === 'compact' &&
+        row.compact_mode === 'crossnode_cc' &&
+        (session?.status ?? String(row.status)) === 'succeeded'
+      ) {
+        return null;
+      }
       if (!session) continue;
+      if (!this.sessionMatchesConversationProfile(session, id)) return null;
       if (session.native_session_id && resumable.has(session.status)) return session;
       const retained = this.retainedResumedContext(id, session);
       if (retained) return retained;
@@ -1123,7 +1263,7 @@ export class Conversations {
     const rows = this.pathRows(id, true);
     let start = 0;
     for (let index = 0; index < rows.length; index++)
-      if (rows[index].context_reset && rows[index].session_id !== null) start = index;
+      if (this.isContextBoundaryRow(rows[index]!)) start = index;
     return rows.slice(start);
   }
 
@@ -1219,9 +1359,7 @@ export class Conversations {
     const fork = this.forks.get(id), forked = !!fork;
     const path = this.pathRows(id, true),
       last = path.at(-1);
-    const lastSession = [...path]
-      .reverse()
-      .find((turn) => turn.session_id !== null);
+    const lastSession = this.lastSessionAfterAgentHandoff(path);
     // Only hydrate full session state when stored status is 'unknown' (preserving
     // legacy Claude compact status derivation) to avoid overflow-page reads and JSON parses.
     const session =
@@ -1880,6 +2018,8 @@ export class Conversations {
     titleHint?: string;
     attachments?: Array<{ artifact_id: string }>;
     resumeFrom?: string | null;
+    /** The coordinator starts a fresh native context instead of continuing the host's. */
+    contextReset?: boolean;
   }): { parentSessionId: string | null } {
     let parentSessionId: string | null = null;
     let projectId = '';
@@ -1937,7 +2077,7 @@ export class Conversations {
              id,conversation_id,key,request_hash,text,status,grant_id,
              parent_session_id,context_reset,created_at,updated_at,
              attachments_json,context_json,kind,checkout_id,checkout_generation
-           ) VALUES(?,?,?,?,?,'running',?,?,0,?,?,?,?,'message',?,?)`,
+           ) VALUES(?,?,?,?,?,'running',?,?,?,?,?,?,?,'message',?,?)`,
         )
         .run(
           input.sessionId,
@@ -1947,6 +2087,8 @@ export class Conversations {
           input.userText,
           input.grantId,
           effectiveParent,
+          // A fresh coordinator context after existing history is a real context break.
+          input.contextReset && !input.resumeFrom && effectiveParent ? 1 : 0,
           now,
           now,
           JSON.stringify(attachments),
@@ -2883,26 +3025,59 @@ export class Conversations {
         ...(authorizedSlots.length > 0 ? { authorized_slots: authorizedSlots } : {}),
       };
     })();
+    const parsedHandoff = parse<{
+      handoff_summary?: ConversationHandoffSummary | null;
+      agent_handoff?: ConversationAgentHandoffMeta | null;
+    } | null>(row.handoff_json, null);
+    const turnKind: ConversationTurn['kind'] =
+      row.kind === 'compact'
+        ? 'compact'
+        : row.kind === 'agent_handoff'
+          ? 'agent_handoff'
+          : 'message';
+    const compactMode: CompactMode | undefined =
+      row.compact_mode === 'auto' ||
+      row.compact_mode === 'native' ||
+      row.compact_mode === 'crossnode_cc'
+        ? row.compact_mode
+        : undefined;
+    const resolvedStatus = session?.status ?? String(row.status);
+    const isCleanSummaryTurn =
+      turnKind === 'agent_handoff' ||
+      (turnKind === 'compact' && compactMode === 'crossnode_cc' && resolvedStatus === 'succeeded');
+    const cleanAssistantText = isCleanSummaryTurn
+      ? (parsedHandoff?.handoff_summary?.raw_summary ??
+        formatCcCompactSummary(String(row.assistant_text)))
+      : extractNextStepsFromText(String(row.assistant_text)).text;
     return {
       id,
       session_id: id,
-      kind: row.kind === 'compact' ? 'compact' : 'message',
+      kind: turnKind,
+      ...(compactMode ? { compact_mode: compactMode } : {}),
+      ...(parsedHandoff?.handoff_summary !== undefined
+        ? { handoff_summary: parsedHandoff.handoff_summary }
+        : {}),
+      ...(parsedHandoff?.agent_handoff !== undefined
+        ? { agent_handoff: parsedHandoff.agent_handoff }
+        : {}),
       goal: this.turnGoal(id),
       swarm,
       conversation_id: String(row.conversation_id),
       text: String(row.text),
       attachments: parse(row.attachments_json, []),
-      assistant_text: String(row.assistant_text),
+      assistant_text: cleanAssistantText,
       input_anchors: (parse<Record<string, unknown>>(row.projection_json, {}).input_anchors as
         | Array<{ id: string; offset: number; text?: string }>
         | undefined) ?? [],
-      assistant_output: this.assistantOutputs.read(
-        id,
-        session?.status ?? String(row.status),
-        String(row.assistant_text),
-        !!row.output_truncated,
-      ),
-      status: session?.status ?? String(row.status),
+      assistant_output: isCleanSummaryTurn
+        ? legacyAssistantOutput(cleanAssistantText, resolvedStatus, !!row.output_truncated)
+        : this.assistantOutputs.read(
+            id,
+            resolvedStatus,
+            String(row.assistant_text),
+            !!row.output_truncated,
+          ),
+      status: resolvedStatus,
       created_at: String(row.created_at),
       updated_at: session?.updated_at ?? String(row.updated_at),
       session,
@@ -3272,7 +3447,7 @@ export class Conversations {
     const path = this.pathRows(conversationId),
       index = path.findIndex((turn) => turn.id === turnId);
     if (index < 0) fail('SCOPE_DENIED', '消息不属于当前会话版本。');
-    if (path[index].kind === 'compact')
+    if (path[index].kind === 'compact' || path[index].kind === 'agent_handoff')
       fail('UNSUPPORTED', 'Context maintenance cannot be edited as a user message.');
     if (this.turnGoal(turnId))
       fail('UNSUPPORTED', 'Goal continuations are managed through the goal controls.');
@@ -3705,6 +3880,20 @@ export class Conversations {
           'SYSTEM_CONTINUATION_MANAGED',
           'Background continuation turns are managed by the server. Send a new owner message instead.',
         );
+      const conversationId =
+        input && typeof input === 'object' && 'conversation_id' in input
+          ? String((input as { conversation_id: unknown }).conversation_id)
+          : '';
+      if (conversationId && this.openSwarmRouter?.owns(conversationId)) {
+        // The Swarm coordinator owns this chat: a server continuation would race it.
+        if (origin === 'system')
+          fail('BUSY', 'An open Swarm coordinates this conversation; the continuation waits until it closes.');
+        const routed = await this.openSwarmRouter.send(input as Record<string, any>);
+        if (routed) {
+          recorded = true;
+          return routed;
+        }
+      }
       return await this.sendIntent(
         input,
         origin,
@@ -3715,6 +3904,7 @@ export class Conversations {
         undefined,
         queueInputId,
         undefined,
+        undefined,
         assertCurrent,
       );
     } catch (error) {
@@ -3722,35 +3912,1094 @@ export class Conversations {
       throw error;
     }
   }
-  async compact(input: unknown): Promise<{ conversation: Conversation; turn: ConversationTurn }> {
+  private collectActiveContextAndRecovery(conversationId: string, beforeTurn?: string): {
+    turns: CcTranscriptTurnInput[];
+    recovery: PostCompactRecoveryInfo;
+  } {
+    const convRow = this.row(conversationId);
+    const projectId = String(convRow.project_id);
+    const settings = parse<ConversationSettings>(
+      convRow.settings_json,
+      conversationSettingsSchema.parse({}),
+    );
+    const path = this.pathRows(conversationId);
+    const end = beforeTurn ? path.findIndex(row => row.id === beforeTurn) : -1;
+    const allRows = end < 0 ? path : path.slice(0, end);
+
+    // Find the start of the current active context window (including any latest handoff/compact anchor).
+    let startIdx = 0;
+    for (let i = 0; i < allRows.length; i++) {
+      const r = allRows[i]!;
+      const session = this.session(String(r.id));
+      if (this.isContextBoundaryRow({ ...r, session_id: session?.id ?? null, session_status: session?.status ?? null })) {
+        startIdx = i;
+      }
+    }
+    const activeRows = allRows.slice(startIdx);
+    const editedFiles: string[] = [];
+    const readFiles: string[] = [];
+    const mentionedTexts: string[] = [];
+    const turns: CcTranscriptTurnInput[] = [];
+
+    const convCheckoutId = convRow.checkout_id ? String(convRow.checkout_id) : 'primary';
+    let hostRef: Host | null = null;
+    let checkoutRoot: string | null = null;
+    try {
+      const h = this.ports.host(projectId);
+      if (!h.closed) {
+        hostRef = h;
+        const matchedCheckout = h.checkouts
+          .list()
+          .find((c) => c.checkout_id === convCheckoutId);
+        checkoutRoot = matchedCheckout?.code_root ?? h.files.root;
+      }
+    } catch {
+      hostRef = null;
+      checkoutRoot = null;
+    }
+
+    const hasSessionEventsTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_events'")
+        .get(),
+    );
+
+    const extractReadPathsFromPayload = (rawPayload: unknown, out: string[]) => {
+      if (!rawPayload || typeof rawPayload !== 'object') return;
+      const rec = rawPayload as Record<string, unknown>;
+      const result = rec.result as { error?: unknown; data?: { error?: unknown } } | undefined;
+      if (result?.error || result?.data?.error) return;
+      const name = String(rec.tool ?? rec.name ?? rec.tool_name ?? '').replace(
+        /^mcp__crossnode__|^crossnode_/,
+        '',
+      );
+      const argsObj =
+        (rec.arguments && typeof rec.arguments === 'object' ? rec.arguments : null) ??
+        (rec.input && typeof rec.input === 'object' ? rec.input : null);
+      if (
+        (name === 'files_read' ||
+          name === 'documents_read' ||
+          name === 'images_read' ||
+          name === 'Read') &&
+        argsObj &&
+        typeof argsObj === 'object'
+      ) {
+        const a = argsObj as Record<string, unknown>;
+        if (typeof a.path === 'string') {
+          const safe = normalizeSafeRelativeRecoveryPath(a.path, checkoutRoot);
+          if (safe) out.push(safe);
+        }
+        if (typeof a.file_path === 'string') {
+          const safe = normalizeSafeRelativeRecoveryPath(a.file_path, checkoutRoot);
+          if (safe) out.push(safe);
+        }
+        if (Array.isArray(a.paths)) {
+          for (const p of a.paths) {
+            if (typeof p === 'string') {
+              const safe = normalizeSafeRelativeRecoveryPath(p, checkoutRoot);
+              if (safe) out.push(safe);
+            }
+          }
+        }
+        if (Array.isArray(a.items)) {
+          for (const item of a.items) {
+            if (item && typeof item === 'object' && typeof (item as { path?: unknown }).path === 'string') {
+              const safe = normalizeSafeRelativeRecoveryPath(
+                (item as { path: string }).path,
+                checkoutRoot,
+              );
+              if (safe) out.push(safe);
+            }
+          }
+        }
+      }
+      if (Array.isArray(rec.content)) {
+        for (const block of rec.content) {
+          if (block && typeof block === 'object' && (block as { type?: unknown }).type === 'tool_use') {
+            extractReadPathsFromPayload(block, out);
+          }
+        }
+      }
+      if (rec.message && typeof rec.message === 'object') {
+        extractReadPathsFromPayload(rec.message, out);
+      }
+      if (rec.event && typeof rec.event === 'object') {
+        extractReadPathsFromPayload(rec.event, out);
+      }
+    };
+
+    for (const r of activeRows) {
+      const turnId = String(r.id);
+      const session = this.session(turnId);
+      const status = session?.status ?? String(r.status);
+      if (r.kind === 'compact' && r.compact_mode === 'crossnode_cc' && status !== 'succeeded') continue;
+      if (['failed', 'cancelled'].includes(status) && (!session || session.result?.model_started === false)) {
+        continue;
+      }
+      const parsedHandoff = parse<{
+        handoff_summary?: ConversationHandoffSummary | null;
+      } | null>(r.handoff_json, null);
+      const userText = String(r.text ?? '');
+      const assistantText = extractNextStepsFromText(String(r.assistant_text ?? '')).text;
+      if (userText) mentionedTexts.push(userText);
+      if (assistantText) mentionedTexts.push(assistantText);
+
+      const turnChangedFiles: string[] = [];
+      const turnReadFiles: string[] = [];
+      const rowCheckoutId = r.checkout_id ? String(r.checkout_id) : 'primary';
+
+      if (hostRef && r.grant_id && rowCheckoutId === convCheckoutId) {
+        try {
+          const ops = hostRef.store.db
+            .prepare(
+              `SELECT result_json FROM operations
+               WHERE grant_id = ? AND tool = 'changes_apply' AND status = 'succeeded'
+               ORDER BY created_at DESC, id DESC LIMIT 40`,
+            )
+            .all(String(r.grant_id));
+          for (const op of ops.reverse()) {
+            const res = parse<{
+              checkout_id?: unknown;
+              files?: Array<{ path?: unknown }>;
+            } | null>(op.result_json, null);
+            if (res?.checkout_id && String(res.checkout_id) !== convCheckoutId) continue;
+            for (const f of res?.files ?? []) {
+              if (typeof f?.path === 'string') {
+                const safe = normalizeSafeRelativeRecoveryPath(f.path, checkoutRoot);
+                if (safe) turnChangedFiles.push(safe);
+              }
+            }
+          }
+        } catch {
+          /* Best-effort P0 host operation extraction. */
+        }
+      }
+
+      if (hasSessionEventsTable && rowCheckoutId === convCheckoutId) {
+        try {
+          const evRows = this.db
+            .prepare(
+              `SELECT payload_json FROM session_events
+               WHERE session_id = ? AND kind IN ('host.tool_result', 'tool.call', 'assistant.tool_use', 'assistant.message', 'native', 'native.event')
+               ORDER BY seq DESC LIMIT 120`,
+            )
+            .all(turnId);
+          for (const ev of evRows.reverse()) {
+            const payload = parse<unknown>(ev.payload_json, null);
+            extractReadPathsFromPayload(payload, turnReadFiles);
+          }
+        } catch {
+          /* Best-effort session_events read tool extraction. */
+        }
+      }
+
+      for (const f of turnChangedFiles) editedFiles.push(f);
+      for (const f of turnReadFiles) readFiles.push(f);
+
+      turns.push({
+        id: turnId,
+        kind:
+          r.kind === 'compact'
+            ? 'compact'
+            : r.kind === 'agent_handoff'
+              ? 'agent_handoff'
+              : 'message',
+        user_text: userText,
+        assistant_text: assistantText,
+        created_at: String(r.created_at ?? ''),
+        changed_files: turnChangedFiles,
+        read_files: turnReadFiles,
+        handoff_summary: parsedHandoff?.handoff_summary ?? null,
+      });
+    }
+
+    // Newest files first for top-5 Post-Compact workspace recovery.
+    const newestEditedFirst = [...editedFiles].reverse();
+    const newestReadFirst = [...readFiles].reverse();
+    const workspaceRoot = checkoutRoot;
+
+    const pendingTasks: string[] = [];
+    try {
+      const activeGoal = this.db
+        .prepare(
+          "SELECT objective FROM conversation_goals WHERE conversation_id=? AND status IN ('active','paused') ORDER BY updated_at DESC LIMIT 1",
+        )
+        .get(conversationId);
+      if (activeGoal?.objective) {
+        pendingTasks.push(`Active Goal: ${String(activeGoal.objective).trim()}`);
+      }
+    } catch {
+      /* Goals table optional. */
+    }
+    try {
+      const queuedInputs = this.db
+        .prepare(
+          "SELECT text FROM conversation_interjections WHERE conversation_id=? AND status IN ('queued','paused') ORDER BY created_at ASC LIMIT 5",
+        )
+        .all(conversationId);
+      for (const q of queuedInputs) {
+        if (q.text && String(q.text).trim()) {
+          pendingTasks.push(`Queued user message: ${String(q.text).trim().slice(0, 200)}`);
+        }
+      }
+    } catch {
+      /* Interjections table optional. */
+    }
+
+    const activeSkills: string[] = [];
+    try {
+      if (
+        this.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='extensions'")
+          .get()
+      ) {
+        const disabledSet = new Set(settings.disabled_extension_ids ?? []);
+        const allowedSet = settings.extension_ids ? new Set(settings.extension_ids) : null;
+        const extRows = this.db
+          .prepare('SELECT id, name, kind FROM extensions WHERE archived_at IS NULL LIMIT 100')
+          .all();
+        for (const ext of extRows) {
+          const extId = String(ext.id ?? '');
+          if (!extId || disabledSet.has(extId)) continue;
+          if (allowedSet && !allowedSet.has(extId)) continue;
+          if (String(ext.kind ?? '') === 'skill') {
+            activeSkills.push(String(ext.name ?? extId));
+          }
+        }
+      }
+    } catch {
+      /* Extensions table optional in unit tests. */
+    }
+
+    const recovery = buildPostCompactRecovery({
+      editedFiles: newestEditedFirst,
+      readFiles: newestReadFirst,
+      mentionedTexts,
+      workspaceRoot,
+      gitStatusSummary: null,
+      pendingTasks,
+      activeSkills,
+      maxFiles: 5,
+    });
+
+    return { turns, recovery };
+  }
+
+  pendingHandoff(id: string): string | null {
+    const anchor = this.pendingHandoffAnchor(id);
+    return anchor ? this.buildHandoffXmlFromAnchorRow(anchor, this.get(id)) : null;
+  }
+
+  private pendingHandoffAnchor(conversationId: string): Row | null {
+    const rows = this.pathRows(conversationId);
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const r = rows[i]!;
+      const session = this.session(String(r.id));
+      const status = session?.status ?? String(r.status);
+      if (['failed', 'cancelled'].includes(status) &&
+          (!session || session.result?.model_started === false ||
+           (r.kind === 'compact' && r.compact_mode === 'crossnode_cc'))) {
+        continue;
+      }
+      if (r.kind === 'agent_handoff' && status === 'succeeded') {
+        return r;
+      }
+      if (r.kind === 'compact' && r.compact_mode === 'crossnode_cc' && status === 'succeeded') {
+        return r;
+      }
+      // A normal turn after the anchor already started/continued the post-handoff native session.
+      return null;
+    }
+    return null;
+  }
+
+  private buildHandoffXmlFromAnchorRow(anchorRow: Row, conversation: Conversation): string {
+    const parsedHandoff = parse<{
+      handoff_summary?: ConversationHandoffSummary | null;
+      agent_handoff?: ConversationAgentHandoffMeta | null;
+      recovery?: PostCompactRecoveryInfo | null;
+      custom_instructions?: string | null;
+    } | null>(anchorRow.handoff_json, null);
+
+    const isAgentSwitch = anchorRow.kind === 'agent_handoff';
+    const handoffMode: ConversationHandoffMode =
+      parsedHandoff?.agent_handoff?.handoff_mode ?? 'cc_compact';
+    const summaryObj =
+      parsedHandoff?.handoff_summary ??
+      buildConversationHandoffSummary({
+        engine: 'crossnode_cc',
+        rawText: String(anchorRow.assistant_text ?? ''),
+        recovery: parsedHandoff?.recovery ?? null,
+        customInstructions: parsedHandoff?.custom_instructions ?? null,
+      });
+
+    return buildCrossnodeHandoffXml({
+      kind: isAgentSwitch ? 'agent_handoff' : 'cc_compact',
+      handoff_mode: handoffMode,
+      handoff_summary: summaryObj,
+      from_agent: parsedHandoff?.agent_handoff?.from ?? null,
+      to_agent:
+        parsedHandoff?.agent_handoff?.to ??
+        (conversation.agent_profile
+          ? {
+              name: conversation.agent_profile.name,
+              provider: conversation.agent_profile.provider,
+              model: conversation.runtime_options.model ?? conversation.agent_profile.model ?? null,
+            }
+          : null),
+    });
+  }
+
+  private finalizeCcCompactTurn(sessionId: string): void {
+    this.flushLiveProjection(sessionId);
+    const row = this.db.prepare('SELECT * FROM conversation_turns WHERE id=?').get(sessionId);
+    if (!row || row.kind !== 'compact' || row.compact_mode !== 'crossnode_cc') return;
+
+    const prevProj = parse<Record<string, unknown> | null>(row.projection_json, null);
+    const rawText =
+      typeof prevProj?.text === 'string' && prevProj.text
+        ? prevProj.text
+        : String(row.assistant_text ?? '');
+    const existingMeta = parse<{
+      handoff_summary?: ConversationHandoffSummary | null;
+      recovery?: PostCompactRecoveryInfo | null;
+      custom_instructions?: string | null;
+    } | null>(row.handoff_json, null);
+
+    // A successful CC turn is already a boundary. Build any fallback from its input history.
+    const { turns: priorTurns, recovery: freshRecovery } = this.collectActiveContextAndRecovery(
+      String(row.conversation_id), sessionId,
+    );
+    const recovery = existingMeta?.recovery ?? freshRecovery;
+    const customInstructions = existingMeta?.custom_instructions ?? null;
+
+    let handoffSummary = buildConversationHandoffSummary({
+      engine: 'crossnode_cc',
+      rawText,
+      recovery,
+      customInstructions,
+    });
+
+    if (!handoffSummary.raw_summary || handoffSummary.sections.length === 0) {
+      const fallback = buildDeterministicCcSummary({
+        turns: priorTurns,
+        recovery,
+        ...(customInstructions ? { instructions: customInstructions } : {}),
+      });
+      handoffSummary = {
+        engine: 'crossnode_cc',
+        raw_summary: handoffSummary.raw_summary || fallback.raw_summary,
+        sections: handoffSummary.sections.length > 0 ? handoffSummary.sections : fallback.sections,
+        recovery,
+        custom_instructions: customInstructions,
+      };
+    }
+
+    const cleanSummaryText = handoffSummary.raw_summary;
+    const nextProj = prevProj
+      ? JSON.stringify({
+          ...prevProj,
+          text: cleanSummaryText,
+          characters: cleanSummaryText.length,
+        })
+      : row.projection_json;
+
+    this.db
+      .prepare(
+        'UPDATE conversation_turns SET assistant_text=?,projection_json=?,handoff_json=?,updated_at=? WHERE id=?',
+      )
+      .run(
+        cleanSummaryText,
+        nextProj ?? null,
+        JSON.stringify({
+          handoff_summary: handoffSummary,
+          recovery,
+          custom_instructions: customInstructions,
+          requested_mode: (existingMeta as { requested_mode?: CompactMode } | null)?.requested_mode,
+        }),
+        new Date().toISOString(),
+        sessionId,
+      );
+  }
+
+  buildCompactHandoffSummaryText(conversationId: string): string | null {
+    try {
+      const prepared = this.ruleHandoff({
+        conversation_id: conversationId,
+        handoff_mode: 'cc_compact',
+      });
+      return prepared.summary || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private readonly handoffPreviews = new Map<string, {
+    controller: AbortController;
+    stamp: string;
+    prepared?: ConversationPreparedHandoff;
+  }>();
+  private readonly cancelledHandoffPrepareIds = new Map<string, number>();
+
+  private handoffStamp(conversation: Conversation, instructions?: string) {
+    return hash(canonical({
+      revision: conversation.revision, profile: conversation.agent_profile_id,
+      profileRevision: this.profiles.get(conversation.agent_profile_id).revision,
+      checkout: [conversation.checkout_id, conversation.checkout_generation],
+      last: this.activePathLastTurnId(conversation.id), instructions: instructions ?? null,
+    }));
+  }
+
+  private async enrichRecovery(conversation: Conversation, recovery: PostCompactRecoveryInfo) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const host = this.ports.host(conversation.project_id);
+      const ctx = await host.checkouts.resolveContext(undefined, conversation.checkout_id);
+      if (host.closed || ctx.checkout_generation !== conversation.checkout_generation) return;
+      const [files, git] = await Promise.all([
+        enrichPostCompactRecoveryFiles(recovery.recent_files, async (relative) => {
+          const bytes = await ctx.files.readBytes(relative, POST_COMPACT_MAX_FILE_BYTES);
+          return decodeTextBytes(bytes).content;
+        }),
+        Promise.race([
+          gitStatus(ctx.files, 64, { includeStats: true })
+            .then(status => formatRealGitStatusSummary(status)).catch(() => null),
+          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 4000); }),
+        ]),
+      ]);
+      if (host.closed || host.checkouts.getOptional(ctx.checkout_id)?.generation !== ctx.checkout_generation) return;
+      recovery.recent_files = files;
+      recovery.git_status_summary = git;
+    } catch {
+      // Missing, moved or inaccessible checkout: keep path-only recovery, never fall back to primary.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** An isolated session uses the source profile without appending to its native thread or branch. */
+  private async generateHandoff(conversation: Conversation, prompt: string, signal: AbortSignal) {
+    const profile = this.profiles.get(conversation.agent_profile_id);
+    if (profile.archived_at) fail('AGENT_PROFILE_ARCHIVED', 'Source Agent is unavailable.');
+    const host = this.ports.host(conversation.project_id);
+    const id = 'handoff_' + randomUUID();
+    const check = () => {
+      if (signal.aborted) fail('CANCELLED', 'Handoff generation was cancelled or timed out.');
+    };
+    let launched = false;
+    const cancel = () => { void this.sessions.cancel(id).catch(() => {}); };
+    try {
+      await this.ports.validate(profile);
+      check();
+      const grant = await this.ports.issueGrant({
+        project_id: conversation.project_id, session_id: id,
+        ...(conversation.checkout_id !== 'primary' ? { checkout_id: conversation.checkout_id } : {}),
+        ...permissionAuthorization('read_only', []), artifact_ids: [],
+      });
+      check();
+      if (this.profiles.get(profile.id).revision !== profile.revision)
+        fail('VERSION_CONFLICT', 'Source Agent changed during preparation.');
+      const controls = profile.provider === 'claude' ? undefined : defaultNativeControls(profile.provider, 'read_only');
+      this.ports.launch({
+        id, project_id: conversation.project_id, grant_id: grant.id, agent_profile_id: profile.id,
+        expected_profile_revision: profile.revision, prompt, idempotency_key: id,
+        runtime_options: conversation.runtime_options, timeout_ms: 120_000,
+        attachments: [], extension_ids: [], disabled_extension_ids: [],
+        ...(controls ? { native_controls: controls } : {}),
+      }, host);
+      launched = true;
+      signal.addEventListener('abort', cancel, { once: true });
+      if (signal.aborted) {
+        cancel();
+        check();
+      }
+      while (true) {
+        check();
+        const session = this.sessions.get(id);
+        if (!activeStates.has(session.status)) {
+          if (session.status !== 'succeeded') fail('HANDOFF_FAILED', 'Source Agent failed to generate a summary.');
+          let output = this.assistantOutputs.read(id, session.status, '');
+          for (let page = 1; output.rebuilding && page < 32; page++) output = this.assistantOutputs.read(id, session.status, '');
+          if (output.rebuilding) fail('HANDOFF_FAILED', 'Source output was too long.');
+          const message = output.messages.find(m => m.id === output.final_message_id) ??
+            output.messages.filter(m => m.channel !== 'progress').at(-1);
+          return message?.text ?? '';
+        }
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+    } finally {
+      signal.removeEventListener('abort', cancel);
+      if (launched && signal.aborted) cancel();
+      if (!launched) {
+        for (const grant of host.config.grants.filter(g => g.session_id === id))
+          await this.ports.abandonGrant(host, grant.id, id);
+      }
+    }
+  }
+
+  async prepareHandoff(input: unknown): Promise<ConversationPreparedHandoff> {
+    const args = conversationProcedures['conversations.prepare_handoff'].parse(input);
+    const conversation = this.get(args.conversation_id);
+    const key = (id: string) => JSON.stringify([conversation.id, id]);
+    const now = Date.now();
+    for (const [ck, expiresAt] of this.cancelledHandoffPrepareIds) {
+      if (expiresAt <= now) this.cancelledHandoffPrepareIds.delete(ck);
+    }
+    if (args.cancel_prepare_id) {
+      const k = key(args.cancel_prepare_id);
+      this.handoffPreviews.get(k)?.controller.abort();
+      this.handoffPreviews.delete(k);
+      if (this.cancelledHandoffPrepareIds.size >= 128) {
+        const oldest = this.cancelledHandoffPrepareIds.keys().next().value;
+        if (oldest !== undefined) this.cancelledHandoffPrepareIds.delete(oldest);
+      }
+      this.cancelledHandoffPrepareIds.set(k, now + 60_000);
+      return this.ruleHandoff({ conversation_id: conversation.id, handoff_mode: 'clean' });
+    }
+    const deep = args.handoff_mode === 'cc_compact' && args.compact_strategy === 'llm';
+    if (!deep) {
+      const result = this.ruleHandoff(args);
+      if (result.handoff_summary.recovery && args.compact_strategy === 'deterministic')
+        await this.enrichRecovery(conversation, result.handoff_summary.recovery);
+      return result;
+    }
+    this.assertWritable(this.row(conversation.id));
+    if (conversation.active_session_id || this.pending.has(conversation.id) ||
+        this.interjections.hasOutstanding(conversation.id) || this.branchMutations.has(conversation.id) ||
+        this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id))
+      fail('BUSY', 'Wait for the conversation to become idle.');
+    const prepareId = args.prepare_id ?? randomUUID();
+    const k = key(prepareId);
+    if (this.cancelledHandoffPrepareIds.delete(k)) {
+      fail('CANCELLED', 'Handoff generation was cancelled before starting.');
+    }
+    if (this.handoffPreviews.has(k) || this.handoffPreviews.size >= 32)
+      fail('BUSY', 'A handoff preview is already running or the preview limit was reached.');
+    const stamp = this.handoffStamp(conversation, args.instructions);
+    const controller = new AbortController();
+    this.handoffPreviews.set(k, { controller, stamp });
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+    try {
+      const { turns, recovery } = this.collectActiveContextAndRecovery(conversation.id);
+      if (!turns.length) fail('CONVERSATION_CONTEXT_UNAVAILABLE', 'There are no messages to summarize.');
+      const prompt = buildCcCompactPrompt({
+        transcriptText: microcompactTranscriptTurns(turns), isNativeResume: false, instructions: args.instructions,
+      });
+      const [rawText] = await Promise.race([
+        Promise.all([this.generateHandoff(conversation, prompt, signal), this.enrichRecovery(conversation, recovery)]),
+        new Promise<never>((_, reject) => signal.addEventListener('abort', () =>
+          reject(new Error('Handoff generation cancelled or timed out.')), { once: true })),
+      ]);
+      if (signal.aborted || this.handoffStamp(this.get(conversation.id), args.instructions) !== stamp)
+        fail('VERSION_CONFLICT', 'Conversation changed during handoff generation.');
+      const summary = buildConversationHandoffSummary({
+        engine: 'crossnode_cc', rawText, recovery, customInstructions: args.instructions, generatedBy: 'llm',
+      });
+      if (summary.sections.length !== 9 || summary.raw_summary.length > 40_000)
+        fail('HANDOFF_FAILED', 'Source Agent returned an incomplete or oversized summary.');
+      const prepared: ConversationPreparedHandoff = {
+        conversation_id: conversation.id, prepare_id: prepareId, handoff_mode: args.handoff_mode,
+        recommended_mode: recommendHandoffMode(turns.length), turn_count: turns.length,
+        summary: summary.raw_summary, handoff_summary: summary,
+      };
+      this.handoffPreviews.set(k, { controller, stamp, prepared });
+      setTimeout(() => {
+        if (this.handoffPreviews.get(k)?.controller === controller) this.handoffPreviews.delete(k);
+      }, 15 * 60_000).unref();
+      return prepared;
+    } catch (error) {
+      if (this.handoffPreviews.get(k)?.controller === controller) this.handoffPreviews.delete(k);
+      throw error;
+    }
+  }
+
+  private ruleHandoff(input: unknown): ConversationPreparedHandoff {
+    const args = conversationProcedures['conversations.prepare_handoff'].parse(input);
+    const conversation = this.get(args.conversation_id);
+    const { turns, recovery } = this.collectActiveContextAndRecovery(conversation.id);
+    const contentTurns = turns.filter((t) => t.user_text.trim() || t.assistant_text.trim());
+    const recommended = recommendHandoffMode(contentTurns.length);
+    const mode = args.handoff_mode;
+
+    let handoffSummary: ConversationHandoffSummary;
+    if (mode === 'clean') {
+      handoffSummary = {
+        engine: 'clean',
+        raw_summary: '',
+        sections: [],
+        recovery: null,
+        custom_instructions: args.instructions ?? null,
+      };
+    } else if (mode === 'replay_recent') {
+      const replayText = buildReplayRecentSummary(contentTurns, {
+        ...(args.instructions ? { instructions: args.instructions } : {}),
+      });
+      handoffSummary = buildConversationHandoffSummary({
+        engine: 'replay_recent',
+        rawText: replayText,
+        recovery,
+        customInstructions: args.instructions ?? null,
+      });
+    } else {
+      const priorCc =
+        contentTurns.length === 1 &&
+        contentTurns[0]?.handoff_summary?.engine === 'crossnode_cc' &&
+        !args.instructions
+          ? contentTurns[0].handoff_summary
+          : null;
+      if (priorCc) {
+        handoffSummary = {
+          ...priorCc,
+          recovery: priorCc.recovery ?? recovery,
+        };
+      } else {
+        const built = buildDeterministicCcSummary({
+          turns: contentTurns,
+          recovery,
+          ...(args.instructions ? { instructions: args.instructions } : {}),
+        });
+        handoffSummary = {
+          engine: 'crossnode_cc',
+          raw_summary: built.raw_summary,
+          sections: built.sections,
+          recovery,
+          custom_instructions: args.instructions ?? null,
+        };
+      }
+    }
+
+    return {
+      conversation_id: conversation.id,
+      recommended_mode: recommended,
+      handoff_mode: mode,
+      turn_count: contentTurns.length,
+      summary: handoffSummary.raw_summary,
+      handoff_summary: handoffSummary,
+    };
+  }
+
+  async switchAgent(input: unknown, onCommitted?: () => void): Promise<{ conversation: Conversation; turn: ConversationTurn }> {
+    let recorded = false;
+    try {
+      const args = conversationProcedures['conversations.switch_agent'].parse(input);
+      const requestHash = hash(
+        canonical({
+          operation: 'conversations.switch_agent',
+          args,
+        }),
+      );
+      const existing = this.db
+        .prepare('SELECT * FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
+        .get(args.id, args.conversation_id, args.idempotency_key);
+      if (existing) {
+        if (
+          String(existing.conversation_id) !== args.conversation_id ||
+          String(existing.id) !== args.id ||
+          String(existing.request_hash) !== requestHash
+        ) {
+          fail('IDEMPOTENCY_CONFLICT', 'Switch turn ID or idempotency key is already bound to another request.');
+        }
+        return {
+          conversation: this.get(args.conversation_id),
+          turn: this.getTurn(String(existing.id)),
+        };
+      }
+
+      const conversation = this.get(args.conversation_id);
+      const convRow = this.row(conversation.id);
+      this.assertWritable(convRow);
+      if (this.interjections.hasOutstanding(conversation.id)) {
+        fail('BUSY', 'Queued input is waiting. Cancel or send it before switching the main Agent.');
+      }
+      if (conversation.revision !== args.expected_revision) {
+        fail('VERSION_CONFLICT', 'Conversation settings changed. Reload before switching Agent.');
+      }
+      if (
+        conversation.active_session_id ||
+        this.pending.has(conversation.id) ||
+        this.branchMutations.has(conversation.id)
+      ) {
+        fail('BUSY', 'This conversation already has a turn in progress. Wait or cancel before switching Agent.');
+      }
+      if (this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id)) {
+        fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
+      }
+      if (
+        this.db
+          .prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?')
+          .get(args.id, args.idempotency_key)
+      ) {
+        fail('IDEMPOTENCY_CONFLICT', 'This execution ID or key is already in use.');
+      }
+
+      const preCheckTarget = this.profiles.get(args.target_agent_profile_id);
+      if (!preCheckTarget || preCheckTarget.archived_at) {
+        fail('AGENT_PROFILE_ARCHIVED', 'The target Agent profile is archived or unavailable.');
+      }
+      const stamp = this.handoffStamp(conversation, args.instructions);
+      await this.ports.validate(preCheckTarget);
+      const deep = args.handoff_mode === 'cc_compact' && args.compact_strategy === 'llm';
+      const previewKey = JSON.stringify([conversation.id, args.prepare_id]);
+      const rules = !deep && args.handoff_mode !== 'clean'
+        ? this.ruleHandoff({ conversation_id: conversation.id, handoff_mode: args.handoff_mode, instructions: args.instructions })
+        : null;
+      if (rules?.handoff_summary.recovery && args.handoff_mode === 'cc_compact' && !args.custom_summary)
+        await this.enrichRecovery(conversation, rules.handoff_summary.recovery);
+
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const postAwaitExisting = this.db
+          .prepare('SELECT * FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
+          .get(args.id, args.conversation_id, args.idempotency_key);
+        if (postAwaitExisting) {
+          if (
+            String(postAwaitExisting.conversation_id) !== args.conversation_id ||
+            String(postAwaitExisting.id) !== args.id ||
+            String(postAwaitExisting.request_hash) !== requestHash
+          ) {
+            fail(
+              'IDEMPOTENCY_CONFLICT',
+              'Switch turn ID or idempotency key is already bound to another request.',
+            );
+          }
+          this.db.exec('COMMIT');
+          return {
+            conversation: this.get(args.conversation_id),
+            turn: this.getTurn(String(postAwaitExisting.id)),
+          };
+        }
+
+        const freshConversation = this.get(args.conversation_id);
+        const freshConvRow = this.row(freshConversation.id);
+        this.assertWritable(freshConvRow);
+        if (this.interjections.hasOutstanding(freshConversation.id)) {
+          fail('BUSY', 'Queued input is waiting. Cancel or send it before switching the main Agent.');
+        }
+        if (
+          freshConversation.revision !== args.expected_revision ||
+          Number(freshConvRow.revision) !== args.expected_revision
+        ) {
+          fail('VERSION_CONFLICT', 'Conversation settings changed. Reload before switching Agent.');
+        }
+        if (
+          freshConversation.active_session_id ||
+          this.pending.has(freshConversation.id) ||
+          this.branchMutations.has(freshConversation.id)
+        ) {
+          fail(
+            'BUSY',
+            'This conversation already has a turn in progress. Wait or cancel before switching Agent.',
+          );
+        }
+        if (this.openSwarmRouter?.isCoordinatorBusy?.(freshConversation.id)) {
+          fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
+        }
+        if (
+          this.db
+            .prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?')
+            .get(args.id, args.idempotency_key)
+        ) {
+          fail('IDEMPOTENCY_CONFLICT', 'This execution ID or key is already in use.');
+        }
+
+        const targetProfile = this.profiles.get(args.target_agent_profile_id);
+        if (!targetProfile || targetProfile.archived_at) {
+          fail('AGENT_PROFILE_ARCHIVED', 'The target Agent profile is archived or unavailable.');
+        }
+
+        if (targetProfile.revision !== preCheckTarget.revision) {
+          fail('VERSION_CONFLICT', 'Target Agent profile changed during validation. Reload and retry.');
+        }
+        const previousProfile = freshConversation.agent_profile;
+        const fromEndpoint: ConversationAgentEndpointSummary = {
+          agent_profile_id: freshConversation.agent_profile_id,
+          name: previousProfile?.name ?? freshConversation.agent_profile_id,
+          provider: previousProfile?.provider ?? targetProfile.provider,
+          node_id: previousProfile?.node_id ?? targetProfile.node_id,
+          model: freshConversation.runtime_options.model ?? previousProfile?.model ?? null,
+          reasoning_effort: freshConversation.runtime_options.reasoning_effort ?? null,
+        };
+
+        const providerChanged = previousProfile?.provider !== targetProfile.provider;
+        const profileChanged = freshConversation.agent_profile_id !== targetProfile.id;
+        const resolvedNextModel =
+          args.model !== undefined
+            ? (args.model ?? undefined)
+            : profileChanged
+              ? (targetProfile.model ?? undefined)
+              : freshConversation.runtime_options.model;
+        const resolvedNextEffort =
+          args.reasoning_effort !== undefined
+            ? (args.reasoning_effort ?? undefined)
+            : profileChanged
+              ? undefined
+              : freshConversation.runtime_options.reasoning_effort;
+
+        const nextRuntimeOptions: InferenceOptions = {
+          ...freshConversation.runtime_options,
+        };
+        if (resolvedNextModel !== undefined) nextRuntimeOptions.model = resolvedNextModel;
+        else delete nextRuntimeOptions.model;
+        if (resolvedNextEffort !== undefined) nextRuntimeOptions.reasoning_effort = resolvedNextEffort;
+        else delete nextRuntimeOptions.reasoning_effort;
+
+        const toEndpoint: ConversationAgentEndpointSummary = {
+          agent_profile_id: targetProfile.id,
+          name: targetProfile.name,
+          provider: targetProfile.provider,
+          node_id: targetProfile.node_id,
+          model: nextRuntimeOptions.model ?? targetProfile.model ?? null,
+          reasoning_effort: nextRuntimeOptions.reasoning_effort ?? null,
+        };
+
+        let handoffSummary: ConversationHandoffSummary;
+        let customEdited = false;
+        if (args.handoff_mode === 'clean') {
+          handoffSummary = {
+            engine: 'clean',
+            raw_summary: '',
+            sections: [],
+            recovery: null,
+            custom_instructions: args.instructions ?? null,
+          };
+        } else {
+          const preview = deep ? this.handoffPreviews.get(previewKey) : undefined;
+          const prepared = deep ? preview?.prepared : rules;
+          if (!prepared || (deep && preview?.stamp !== stamp) ||
+              this.handoffStamp(freshConversation, args.instructions) !== stamp)
+            fail('VERSION_CONFLICT', 'Handoff preview is stale or missing. Generate it again.');
+          customEdited = Boolean(
+            args.custom_summary &&
+              args.custom_summary.trim().length > 0 &&
+              args.custom_summary.trim() !== prepared.handoff_summary.raw_summary.trim(),
+          );
+          if (customEdited && args.custom_summary) {
+            handoffSummary = buildConversationHandoffSummary({
+              engine: args.handoff_mode === 'cc_compact' ? 'crossnode_cc' : 'replay_recent',
+              rawText: args.custom_summary,
+              recovery: null,
+              customInstructions: args.instructions ?? null,
+            });
+          } else {
+            handoffSummary = prepared.handoff_summary;
+          }
+        }
+
+        const agentHandoffMeta: ConversationAgentHandoffMeta = {
+          from: fromEndpoint,
+          to: toEndpoint,
+          handoff_mode: args.handoff_mode,
+          instructions: args.instructions ?? null,
+          custom_edited: customEdited,
+        };
+
+        const nextSettings: ConversationSettings = {
+          ...freshConversation.settings,
+        };
+        if (providerChanged) {
+          const { permission_mode } = nextSettings.authorization;
+          // Legacy grants carry individual modes. A broad native preset would expand them
+          // when persistedSettings derives the grant for the next turn.
+          if (permission_mode)
+            nextSettings.native_controls = defaultNativeControls(targetProfile.provider, permission_mode);
+          else delete nextSettings.native_controls;
+        }
+
+        const now = new Date().toISOString();
+        const checkoutId = freshConvRow.checkout_id ? String(freshConvRow.checkout_id) : 'primary';
+        const checkoutGeneration = Number(freshConvRow.checkout_generation ?? 1);
+        const parentTurnId = this.activePathLastTurnId(freshConversation.id);
+        const visibleLabel = `切换主 Agent：${fromEndpoint.name} → ${toEndpoint.name}`;
+
+        this.branchStore.ensure(freshConversation.id);
+        this.db
+          .prepare(
+            `INSERT INTO conversation_turns(
+               id,conversation_id,key,request_hash,text,assistant_text,status,
+               parent_session_id,context_reset,created_at,updated_at,
+               attachments_json,settings_json,context_json,kind,handoff_json,
+               checkout_id,checkout_generation
+             ) VALUES(?,?,?,?,?,?,'succeeded',?,1,?,?,?,?,?,'agent_handoff',?,?,?)`,
+          )
+          .run(
+            args.id,
+            freshConversation.id,
+            args.idempotency_key,
+            requestHash,
+            visibleLabel,
+            handoffSummary.raw_summary,
+            parentTurnId,
+            now,
+            now,
+            '[]',
+            JSON.stringify(this.persistedSettings(nextSettings)),
+            JSON.stringify({ new_context: true, agent_handoff: agentHandoffMeta }),
+            JSON.stringify({
+              handoff_summary: handoffSummary,
+              agent_handoff: agentHandoffMeta,
+            }),
+            checkoutId,
+            checkoutGeneration,
+          );
+        this.branchStore.append(freshConversation.id, args.id);
+        const updateRes = this.db
+          .prepare(
+            `UPDATE conversations
+             SET agent_profile_id=?,expected_profile_revision=?,runtime_options_json=?,
+                 settings_json=?,dsh_control_intent_override_json=?,revision=revision+1,updated_at=?
+             WHERE id=? AND revision=?`,
+          )
+          .run(
+            targetProfile.id,
+            targetProfile.revision,
+            JSON.stringify(nextRuntimeOptions),
+            JSON.stringify(this.persistedSettings(nextSettings)),
+            targetProfile.provider === 'dsh'
+              ? (freshConvRow.dsh_control_intent_override_json ?? null)
+              : null,
+            now,
+            freshConversation.id,
+            args.expected_revision,
+          );
+        if (updateRes.changes !== 1) {
+          fail('VERSION_CONFLICT', 'Conversation settings changed concurrently. Reload and retry.');
+        }
+        this.db.exec('COMMIT');
+        recorded = true;
+      } catch (txError) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {}
+        throw txError;
+      }
+
+      if (deep) this.handoffPreviews.delete(previewKey);
+      onCommitted?.();
+      const updatedConversation = this.get(args.conversation_id);
+      const insertedTurn = this.getTurn(args.id);
+      this.ports.event?.('conversation.agent_switched', {
+        project_id: updatedConversation.project_id,
+        conversation_id: updatedConversation.id,
+        revision: updatedConversation.revision,
+      });
+      return { conversation: updatedConversation, turn: insertedTurn };
+    } catch (error) {
+      if (!recorded) markRequestRejected(error);
+      throw error;
+    }
+  }
+
+  async compact(input: unknown, onCommitted?: () => void): Promise<{ conversation: Conversation; turn: ConversationTurn }> {
     let recorded = false;
     try {
       const args = conversationProcedures['conversations.compact'].parse(input);
       const previous = this.db
         .prepare('SELECT kind FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
         .get(args.id, args.conversation_id, args.idempotency_key);
+      let effectiveMode: 'native' | 'crossnode_cc' = args.mode === 'crossnode_cc' ? 'crossnode_cc' : 'native';
+      let ccCompactOptions:
+        | {
+            requestedMode: CompactMode;
+            instructions?: string;
+            prompt: string;
+            recovery: PostCompactRecoveryInfo;
+            forceNewContext: boolean;
+          }
+        | undefined;
+
       if (!previous) {
         const conversation = this.get(args.conversation_id);
         this.assertWritable(this.row(conversation.id));
         this.assertInactive(this.row(conversation.id), false, 'compact');
-        if (args.instructions && conversation.agent_profile?.provider !== 'claude')
-          fail(
-            'SESSION_CONTROL_UNSUPPORTED',
-            'Custom compaction instructions are supported for Claude Code only.',
-          );
-        if (!this.latestNativeContext(conversation.id))
-          fail(
-            'CONVERSATION_CONTEXT_UNAVAILABLE',
-            'Send a message before compacting this conversation.',
-          );
+        const provider = conversation.agent_profile?.provider ?? 'claude';
+        const nativeCtx = this.latestNativeContext(conversation.id);
+        const providerSupportsNativeCompact =
+          provider === 'claude' || provider === 'codex' || provider === 'antigravity';
+        effectiveMode = resolveEffectiveCompactMode({
+          requestedMode: args.mode,
+          provider,
+          hasInstructions: Boolean(args.instructions),
+          hasNativeContext: Boolean(nativeCtx),
+          providerSupportsNativeCompact,
+        });
+
+        if (effectiveMode === 'native') {
+          if (!nativeCtx) {
+            fail(
+              'CONVERSATION_CONTEXT_UNAVAILABLE',
+              'Send a message before compacting this conversation.',
+            );
+          }
+        } else {
+          const { turns, recovery } = this.collectActiveContextAndRecovery(conversation.id);
+          const contentTurns = turns.filter((t) => t.user_text.trim() || t.assistant_text.trim());
+          if (contentTurns.length === 0 && !nativeCtx) {
+            fail(
+              'CONVERSATION_CONTEXT_UNAVAILABLE',
+              'Send a message before compacting this conversation.',
+            );
+          }
+          const stamp = this.handoffStamp(conversation, args.instructions);
+          await this.enrichRecovery(conversation, recovery);
+          if (this.handoffStamp(this.get(conversation.id), args.instructions) !== stamp)
+            fail('VERSION_CONFLICT', 'Conversation changed while gathering recovery context.');
+          const transcriptText = microcompactTranscriptTurns(contentTurns);
+          const prompt = buildCcCompactPrompt({
+            ...(args.instructions ? { instructions: args.instructions } : {}),
+            transcriptText,
+            isNativeResume: Boolean(nativeCtx),
+          });
+          ccCompactOptions = {
+            requestedMode: args.mode,
+            ...(args.instructions ? { instructions: args.instructions } : {}),
+            prompt,
+            recovery,
+            forceNewContext: !nativeCtx,
+          };
+        }
+      } else {
+        const prevRow = this.db
+          .prepare('SELECT compact_mode FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
+          .get(args.id, args.conversation_id, args.idempotency_key);
+        if (prevRow?.compact_mode === 'crossnode_cc') {
+          effectiveMode = 'crossnode_cc';
+        }
       }
-      const { instructions, ...compactArgs } = args;
+
+      const { instructions, mode: requestedMode, ...compactArgs } = args;
+      const markRecorded = () => { recorded = true; };
+      if (effectiveMode === 'crossnode_cc') {
+        return await this.sendIntent(
+          {
+            ...compactArgs,
+            ...(ccCompactOptions?.forceNewContext ? { new_context: true } : {}),
+            text: instructions ? `CC 结构化压缩：${instructions}` : 'CC 9 段结构化压缩',
+          },
+          'system',
+          markRecorded,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          ccCompactOptions ?? {
+            requestedMode,
+            ...(instructions ? { instructions } : {}),
+            prompt: '',
+            recovery: {
+              recent_files: [],
+              git_status_summary: null,
+              pending_tasks: [],
+              active_skills: [],
+            },
+            forceNewContext: false,
+          },
+        );
+      }
+
       return await this.sendIntent(
         { ...compactArgs, text: instructions ? `压缩上下文：${instructions}` : '压缩上下文' },
         'system',
-        () => {
-          recorded = true;
-        },
+        markRecorded,
         undefined,
         'compact',
         undefined,
@@ -3759,6 +5008,8 @@ export class Conversations {
     } catch (error) {
       if (!recorded) markRequestRejected(error);
       throw error;
+    } finally {
+      if (recorded) onCommitted?.();
     }
   }
   private async sendIntent(
@@ -3780,10 +5031,38 @@ export class Conversations {
     control?: 'compact',
     queueInputId?: string,
     compactInstructions?: string,
+    ccCompactOptions?: {
+      requestedMode: CompactMode;
+      instructions?: string;
+      prompt: string;
+      recovery: PostCompactRecoveryInfo;
+      forceNewContext: boolean;
+    },
     assertCurrent?: () => void,
   ): Promise<{ conversation: Conversation; turn: ConversationTurn }> {
     const args: Send = conversationProcedures['conversations.send'].parse(input),
-      requestHash = plan?.requestHash ?? hash(canonical(control ? { args, control, ...(compactInstructions ? { compactInstructions } : {}) } : args));
+      requestHash =
+        plan?.requestHash ??
+        hash(
+          canonical(
+            ccCompactOptions
+              ? {
+                  conversation_id: args.conversation_id,
+                  id: args.id,
+                  expected_revision: args.expected_revision,
+                  idempotency_key: args.idempotency_key,
+                  control: 'compact',
+                  compact_mode: 'crossnode_cc',
+                  requested_mode: ccCompactOptions.requestedMode,
+                  ...(ccCompactOptions.instructions
+                    ? { compactInstructions: ccCompactOptions.instructions }
+                    : {}),
+                }
+              : control
+                ? { args, control, ...(compactInstructions ? { compactInstructions } : {}) }
+                : args,
+          ),
+        );
     const old = this.db
       .prepare('SELECT * FROM conversation_turns WHERE id=? OR (conversation_id=? AND key=?)')
       .get(args.id, args.conversation_id, args.idempotency_key);
@@ -3808,6 +5087,10 @@ export class Conversations {
       (!plan && this.branchMutations.has(conversation.id))
     )
       fail('BUSY', 'This conversation already has a turn in progress.');
+    // Checked before any turn row exists: a rejected send must not leave a context-reset turn
+    // behind that blanks the context and speed readings.
+    if (this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id))
+      fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
     const profile = conversation.agent_profile;
     if (!profile || profile.archived_at)
       fail('AGENT_PROFILE_ARCHIVED', 'The conversation Agent is no longer available.');
@@ -3837,13 +5120,39 @@ export class Conversations {
         fail('SESSION_RECOVERY_PENDING', '上次运行已中断，等待你发送下一条消息后续接原上下文。');
       conversation = await this.recoverInterruptedContext(conversation, host);
     }
+    const pendingHandoffRow =
+      !plan && !control && !ccCompactOptions && !args.new_context
+        ? this.pendingHandoffAnchor(conversation.id)
+        : null;
     const inherited = plan?.parentSession ? this.session(plan.parentSession) : null;
     let parent = plan
       ? (inherited ?? null)
-      : conversation.last_session_id
-        ? this.sessions.get(conversation.last_session_id)
-        : null;
-    if (control === 'compact' && (!parent?.native_session_id || !resumable.has(parent.status)))
+      : pendingHandoffRow
+        ? null
+        : conversation.last_session_id
+          ? this.sessions.get(conversation.last_session_id)
+          : null;
+    let decoupledParentHandoffXml: string | null = null;
+    if (
+      !plan &&
+      !control &&
+      !ccCompactOptions &&
+      !args.new_context &&
+      parent &&
+      !this.sessionMatchesConversationProfile(parent, conversation.id)
+    ) {
+      const autoPrepared = this.ruleHandoff({
+        conversation_id: conversation.id,
+        handoff_mode: 'cc_compact',
+      });
+      decoupledParentHandoffXml = buildCrossnodeHandoffXml({
+        kind: 'agent_handoff',
+        handoff_mode: 'cc_compact',
+        handoff_summary: autoPrepared.handoff_summary,
+      });
+      parent = null;
+    }
+    if ((control === 'compact' || ccCompactOptions) && (!parent?.native_session_id || !resumable.has(parent.status)))
       parent = this.latestNativeContext(conversation.id);
     let resume: string | undefined;
     // Resume and attachment scope need only branch metadata, not prior replies or tool output.
@@ -3854,7 +5163,7 @@ export class Conversations {
     let forkSession = plan?.forkSession;
     let forkBoundary = plan?.forkBoundary;
     let materializedFork = plan?.materializedFork;
-    if (!args.new_context && !forkSession && !materializedFork) {
+    if (!args.new_context && !pendingHandoffRow && !forkSession && !materializedFork) {
       const materialized = this.forks.materialized(conversation.id);
       const forkPath =
         !plan && (conversation.native_fork_pending || materialized)
@@ -4012,7 +5321,7 @@ export class Conversations {
       profile.provider,
       conversation.settings,
     );
-    const nativeDshPlan = profile.provider === 'dsh' && settings.work_mode === 'plan' &&
+    const nativeDshPlan = !ccCompactOptions && profile.provider === 'dsh' && settings.work_mode === 'plan' &&
       await this.ports.nativePlanSupported?.(profile) === true;
     // Check before recording the turn, so an unusable extension set is a plain rejection
     // rather than a failed message. The launch resolves the same assignment again.
@@ -4090,27 +5399,55 @@ export class Conversations {
           args.text,
           'preparing',
           forkSession ?? materializedFork?.source_session_id ?? resume ?? null,
-          args.new_context ? 1 : 0,
+          args.new_context || pendingHandoffRow ? 1 : 0,
           now,
           now,
           JSON.stringify(attachments),
         );
       this.branchStore.append(conversation.id, args.id);
       const chatSidecarOf = this.row(conversation.id).sidecar_of;
-      launchPrompt =
-        this.ports.prepareTurnPrompt?.({
+      const basePreparedPrompt =
+        ccCompactOptions?.prompt ||
+        (this.ports.prepareTurnPrompt?.({
           conversation_id: conversation.id,
           turn_id: args.id,
           text: args.text,
           sidecar_of: chatSidecarOf == null ? null : String(chatSidecarOf),
           is_resume: Boolean(resume || forkSession || materializedFork),
           ...(control ? { control } : {}),
-        }) ?? null;
+        }) ??
+          null);
+      if (pendingHandoffRow && !ccCompactOptions && !control) {
+        const handoffXml = this.buildHandoffXmlFromAnchorRow(pendingHandoffRow, conversation);
+        const bodyText = basePreparedPrompt || args.text || 'Please inspect the attached files.';
+        launchPrompt = handoffXml ? `${handoffXml}\n\n${bodyText}` : basePreparedPrompt;
+      } else if (decoupledParentHandoffXml && !ccCompactOptions && !control) {
+        const bodyText = basePreparedPrompt || args.text || 'Please inspect the attached files.';
+        launchPrompt = `${decoupledParentHandoffXml}\n\n${bodyText}`;
+      } else {
+        launchPrompt = basePreparedPrompt;
+      }
       this.db
         .prepare('UPDATE conversation_turns SET settings_json=? WHERE id=?')
         .run(JSON.stringify(settings), args.id);
-      if (control)
-        this.db.prepare('UPDATE conversation_turns SET kind=? WHERE id=?').run(control, args.id);
+      if (control) {
+        this.db
+          .prepare('UPDATE conversation_turns SET kind=?,compact_mode=? WHERE id=?')
+          .run(control, 'native', args.id);
+      } else if (ccCompactOptions) {
+        this.db
+          .prepare('UPDATE conversation_turns SET kind=?,compact_mode=?,handoff_json=? WHERE id=?')
+          .run(
+            'compact',
+            'crossnode_cc',
+            JSON.stringify({
+              recovery: ccCompactOptions.recovery,
+              custom_instructions: ccCompactOptions.instructions ?? null,
+              requested_mode: ccCompactOptions.requestedMode,
+            }),
+            args.id,
+          );
+      }
       this.db
         .prepare('UPDATE conversation_turns SET context_json=? WHERE id=?')
         .run(
@@ -4121,7 +5458,9 @@ export class Conversations {
                 ? { materialized_fork: materializedFork }
                 : resume
                   ? { resume_from: resume }
-                  : { new_context: true },
+                  : pendingHandoffRow
+                    ? { new_context: true, handoff_from_turn_id: String(pendingHandoffRow.id) }
+                    : { new_context: true },
           ),
           args.id,
         );
@@ -4165,13 +5504,14 @@ export class Conversations {
     try {
       await this.ports.validate(profile);
       if (pending.cancelled) fail('CANCELLED', 'The message was cancelled before execution.');
+      const isReadOnlyCompact = Boolean(control || ccCompactOptions);
       const scope = {
         ...settings.authorization,
         ...(profile.provider === 'claude' &&
         settings.native_controls &&
         settings.native_controls.permission_mode !== 'crossnode_read_only' &&
         settings.work_mode !== 'plan' &&
-        !control
+        !isReadOnlyCompact
           ? {
               native_permissions: {
                 provider: 'claude',
@@ -4179,7 +5519,7 @@ export class Conversations {
               },
             }
           : {}),
-        ...(control || settings.work_mode === 'plan' && !nativeDshPlan
+        ...(isReadOnlyCompact || (settings.work_mode === 'plan' && !nativeDshPlan)
           ? permissionAuthorization('read_only', [])
           : {}),
         artifact_ids: [...contextArtifactIds],
@@ -4207,6 +5547,12 @@ export class Conversations {
       const titleRow = this.row(conversation.id);
       const requestThreadTitle = profile.provider === 'codex' && origin === 'user' && !args.native_goal &&
         titleRow.title_source === 'default' && titleRow.sidecar_of == null;
+      // Claude's restricted bridge is selected by omitting native controls. The
+      // crossnode_read_only placeholder is rejected by native permission validation.
+      const launchControls = ccCompactOptions
+        ? profile.provider === 'claude' ? undefined : defaultNativeControls(profile.provider, 'read_only')
+        : effectiveControls;
+      const launchWorkMode = ccCompactOptions ? 'default' : settings.work_mode;
       const session = this.ports.launch(
         {
           id: args.id,
@@ -4214,12 +5560,13 @@ export class Conversations {
           grant_id: grant.id,
           agent_profile_id: profile.id,
           expected_profile_revision: current.revision,
-          prompt: launchPrompt || args.text || 'Please inspect the attached files.',
-          ...(settings.work_mode ? { work_mode: settings.work_mode } : {}),
-          ...(effectiveControls ? { native_controls: effectiveControls } : {}),
-          ...(nativeDshPlan ? {dsh_native_plan:true} : {}),
-          ...(controlIntent ? {dsh_control_intent:controlIntent} : {}),
-          ...(controlRequested ? {dsh_control_requested:controlRequested} : {}),
+          prompt: withInterleavedCommentary(launchPrompt || args.text || 'Please inspect the attached files.',
+            !isReadOnlyCompact && (this.ports.progressCommentary?.() ?? false)),
+          ...(launchWorkMode ? { work_mode: launchWorkMode } : {}),
+          ...(launchControls ? { native_controls: launchControls } : {}),
+          ...(!ccCompactOptions && nativeDshPlan ? {dsh_native_plan:true} : {}),
+          ...(!ccCompactOptions && controlIntent ? {dsh_control_intent:controlIntent} : {}),
+          ...(!ccCompactOptions && controlRequested ? {dsh_control_requested:controlRequested} : {}),
           ...(args.native_goal ? { native_goal: args.native_goal } : {}),
           ...(args.native_goal_id ? { native_goal_id: args.native_goal_id } : {}),
           ...(args.native_goal_action ? {native_goal_action:args.native_goal_action} : {}),
@@ -4637,6 +5984,7 @@ export class Conversations {
         entry = {
           conversationId: String(row.conversation_id),
           provider: provider as AgentProvider,
+          isCcCompact: row.kind === 'compact' && row.compact_mode === 'crossnode_cc',
           projection: parse<ConversationOutputProjection | null>(row.projection_json, null),
           lastSavedText: String(row.assistant_text ?? ''),
           lastSavedTruncated: !!row.output_truncated,
@@ -4754,6 +6102,9 @@ export class Conversations {
       this.usageLimitContinue.observeTurnStarted(String(row.conversation_id));
     if (kind === 'session.failed')
       this.usageLimitContinue.observeTurnFailed(String(row.conversation_id), sessionId);
+    if (kind === 'session.succeeded' && row.kind === 'compact' && row.compact_mode === 'crossnode_cc') {
+      this.finalizeCcCompactTurn(sessionId);
+    }
     if (kind === 'session.succeeded' || kind === 'session.failed')
       this.background.capture(sessionId);
     if (kind === 'session.succeeded')
@@ -4939,8 +6290,11 @@ export class Conversations {
     if (!entry.dirty || !entry.projection) return;
     entry.dirty = false;
     const encoded = JSON.stringify(entry.projection);
+    const visibleText = entry.isCcCompact
+      ? formatCcCompactSummary(stripStreamingNextStepsSuffix(entry.projection.text))
+      : stripStreamingNextStepsSuffix(entry.projection.text);
     if (
-      entry.projection.text !== entry.lastSavedText ||
+      visibleText !== entry.lastSavedText ||
       entry.projection.truncated !== entry.lastSavedTruncated ||
       encoded !== entry.lastSavedJson
     ) {
@@ -4948,13 +6302,13 @@ export class Conversations {
         (this.updateTurnOutputStmt ??= this.db.prepare(
           'UPDATE conversation_turns SET assistant_text=?,projection_json=?,output_truncated=?,updated_at=? WHERE id=?',
         )).run(
-          entry.projection.text,
+          visibleText,
           encoded,
           entry.projection.truncated ? 1 : 0,
           now,
           sessionId,
         );
-        entry.lastSavedText = entry.projection.text;
+        entry.lastSavedText = visibleText;
         entry.lastSavedTruncated = entry.projection.truncated;
         entry.lastSavedJson = encoded;
       } catch {
@@ -4985,36 +6339,41 @@ export class Conversations {
     )).get(row.id)?.provider;
     if (!provider) return false;
     const previous = parse<ConversationOutputProjection | null>(row.projection_json, null);
-    const projected = projectConversationOutput(provider as AgentProvider, previous, {
+    const rawProjected = projectConversationOutput(provider as AgentProvider, previous, {
       ...payload,
       kind,
     });
-    const encoded = JSON.stringify(projected);
+    const isCcCompact = row.kind === 'compact' && row.compact_mode === 'crossnode_cc';
+    const visibleText = isCcCompact
+      ? formatCcCompactSummary(extractNextStepsFromText(rawProjected.text).text)
+      : kind.startsWith('session.') ? extractNextStepsFromText(rawProjected.text).text
+      : stripStreamingNextStepsSuffix(rawProjected.text);
+    const encoded = JSON.stringify(rawProjected);
     if (
-      projected.text !== row.assistant_text ||
-      projected.truncated !== !!row.output_truncated ||
+      visibleText !== row.assistant_text ||
+      rawProjected.truncated !== !!row.output_truncated ||
       encoded !== row.projection_json
     ) {
       (this.updateTurnOutputStmt ??= this.db.prepare(
         'UPDATE conversation_turns SET assistant_text=?,projection_json=?,output_truncated=?,updated_at=? WHERE id=?',
       )).run(
-        projected.text,
+        visibleText,
         encoded,
-        projected.truncated ? 1 : 0,
+        rawProjected.truncated ? 1 : 0,
         new Date().toISOString(),
         row.id,
       );
       const entry = this.liveProjections.get(String(row.id));
       if (entry) {
-        entry.projection = projected;
-        entry.lastSavedText = projected.text;
-        entry.lastSavedTruncated = projected.truncated;
+        entry.projection = rawProjected;
+        entry.lastSavedText = visibleText;
+        entry.lastSavedTruncated = rawProjected.truncated;
         entry.lastSavedJson = encoded;
         entry.dirty = false;
         entry.lastFlushedAt = Date.now();
       }
     }
-    return projected.text.length > 0;
+    return visibleText.length > 0;
   }
   stopPending() {
     this.flushAllLiveProjections();

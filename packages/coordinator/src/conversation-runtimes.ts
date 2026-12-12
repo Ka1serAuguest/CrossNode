@@ -42,6 +42,7 @@ import { RuntimeBundleVersion, snapshotFromBundleFiles, type RuntimeBundleSnapsh
 import { providerCapabilitiesFor, providerSupportsPlatform } from './provider-capabilities.ts';
 import type { NativeForkSpec } from '../../agent-host/src/native-fork.ts';
 import { catalogProfileSchema, modelCatalogSchema } from '../../agent-host/src/model-catalog.ts';
+import { catalogProfileRuntimeFields } from '../../agent-host/src/runtime-settings.ts';
 import type { CatalogProfile, ModelCatalog } from '../../agent-host/src/model-catalog.ts';
 import { resolveAgentExecutable } from '../../agent-host/src/quota-executable.ts';
 import { quotaReaderResultSchema, type QuotaReaderResult } from '../../agent-host/src/quota-reader-contract.ts';
@@ -424,6 +425,9 @@ async function runtimeCommandJson(
   add('executable', options.profile.executable);
   add('executable_args', options.profile.executable_args);
   add('mcp_config', mcpFile);
+  if (current.catalogVersionSupported) {
+    add('catalog_version_hash', options.host.catalogVersionHash?.(args.grant_id, args.work_mode, !!args.control));
+  }
   add('prompt', options.prompt);
   add('mode', args.work_mode);
   add('native_controls', args.native_controls);
@@ -523,6 +527,9 @@ interface Transport {
 }
 type NativeMcpReceipt=NativeMcpStatusResult|NativeMcpReconnectResult|NativeMcpReloadResult|NativeMcpOAuthResult;
 interface Entry {
+  catalogVersionSupported?: boolean;
+  writtenFileHashes?: Map<string, string>;
+  catalogSignalSent?: boolean;
   idleRetirement?: Promise<boolean>;
   observerConnected?: boolean;
   idleRetirementSupported?: boolean;
@@ -794,6 +801,16 @@ export class ConversationRuntimes {
     this.retiringOwners.set(convId,{record,done});
     try { await done; return true; }
     finally { this.retiringOwners.delete(convId); }
+  }
+  refreshToolCatalog(conversationId: string) {
+    const entry = this.entries.get(conversationId);
+    if (!entry?.alive || !entry.active || !entry.transport || !entry.catalogVersionSupported) return;
+    entry.catalogSignalSent = true;
+    void entry.transport.write('catalog-refresh-' + entry.lease, entry.active.id, true).catch(() => {});
+  }
+
+  hasResident(conversationId: string): boolean {
+    return this.entries.get(conversationId)?.alive === true;
   }
   nodeResidentCapacity(nodeId: string): number {
     if (nodeId === 'local') return this.capacity;
@@ -2983,10 +3000,11 @@ export class ConversationRuntimes {
       fail('CANCELLED', 'Runtime closed before this message was dispatched.');
     }
     const transport = current.transport;
+    // Durable v1 admission requires all three files with the original turn prefix.
+    const stable = current.catalogVersionSupported && !transport.durable;
+    const prefix = stable ? 'runtime-' + current.lease : args.id;
     current.interrupt = undefined;
-    const { swarm: _swarm, ...catalogRuntime } = profile.runtime as typeof profile.runtime & {
-      swarm?: unknown;
-    };
+    const catalogRuntime = catalogProfileRuntimeFields(profile.runtime);
     const catalogProfile = catalogProfileSchema.safeParse({ ...catalogRuntime, provider: profile.provider,
       node_id: args.node_id, executable: profile.executable, executable_args: profile.executable_args });
     const catalogKey = catalogProfile.success ? residentCatalogKey(catalogProfile.data) : undefined;
@@ -3050,19 +3068,21 @@ export class ConversationRuntimes {
       options.onPreparation?.('preparing_turn_files', 0);
       const tokenPath = path.join(host.config.state_dir, 'capabilities', args.grant_id + '.token');
       const token = await fs.readFile(tokenPath);
-      const mcpFile = current.directory + '/' + args.id + '.mcp.json';
+      const mcpFile = current.directory + '/' + prefix + '.mcp.json';
       try {
-        const files=[
-          {name:args.id+'.token',bytes:token},
-          {name:args.id+'.bridge.json',bytes:JSON.stringify({
+        const configs=[
+          {name:prefix+'.bridge.json',bytes:JSON.stringify({
             ...(transport.endpointFile ? { endpoint_file: transport.endpointFile } : { endpoint: transport.endpoint }),
-            token_file: current.directory + '/' + args.id + '.token',
+            token_file: current.directory + '/' + prefix + '.token',
           })},
-          {name:args.id+'.mcp.json',bytes:JSON.stringify({mcpServers:{crossnode:{
+          {name:prefix+'.mcp.json',bytes:JSON.stringify({mcpServers:{crossnode:{
             command:transport.mcpCommand,args:[transport.mcpScript],
-            env:{CROSSNODE_BRIDGE_CONFIG:current.directory+'/'+args.id+'.bridge.json'},
+            env:{CROSSNODE_BRIDGE_CONFIG:current.directory+'/'+prefix+'.bridge.json'},
           }}})},
         ];
+        const written = current.writtenFileHashes ??= new Map();
+        const changed = configs.filter(file => !stable || written.get(file.name) !== hash(file.bytes));
+        const files = [{name: args.id + '.token', bytes: token}, ...changed];
         const command={name:'runtime-command-'+current.lease+'.json',bytes:await runtimeCommandJson(options,current,mcpFile)};
         const prepared=()=>{
           if(options.signal.aborted||!current.alive)fail('CANCELLED','Runtime dispatch was cancelled.');
@@ -3090,6 +3110,7 @@ export class ConversationRuntimes {
             prepared();
             await transport.write(command.name,command.bytes,true,publish);
           }
+          if (stable) for (const file of changed) written.set(file.name, hash(file.bytes));
         } catch (error) {
           if (!transport.durable || !possiblyPublished || (error instanceof RemoteRuntimeFileError && error.phase === 'prepare') ||
               options.signal.aborted || options.confirmedStop()) throw error;
@@ -3153,8 +3174,7 @@ export class ConversationRuntimes {
       current.idleAt = Date.now();
       await Promise.allSettled([
         transport.remove(args.id + '.token'),
-        transport.remove(args.id + '.bridge.json'),
-        transport.remove(args.id + '.mcp.json'),
+        ...(!stable ? [transport.remove(args.id + '.bridge.json'), transport.remove(args.id + '.mcp.json')] : []),
         transport.remove('runtime-command-' + current.lease + '.json'),
       ]);
       await this.trimResidentCapacity(this.capacity);
@@ -3200,6 +3220,7 @@ export class ConversationRuntimes {
         if (frame.type === 'crossnode.runtime.ready') {
           entry.controlVersion =
             frame.protocol_version === 3 && frame.control_lease === entry.lease ? 3 : 2;
+          entry.catalogVersionSupported = entry.controlVersion === 3 && frame.catalog_version === true;
           entry.catalogSupported = entry.controlVersion === 3 && frame.model_catalog === true;
           entry.threadTitleSupported = entry.controlVersion === 3 && frame.codex_thread_title === true;
           entry.quotaSupported = entry.controlVersion === 3 && frame.quota_read === true;
@@ -4351,6 +4372,10 @@ export class ConversationRuntimes {
       let terminated = !entry.transport;
       let abandonedAfterNodeChange = false;
       try {
+        const cleanup = [...(entry.writtenFileHashes?.keys() ?? [])];
+        if (entry.catalogSignalSent) cleanup.push('catalog-refresh-' + entry.lease);
+        if (entry.transport && cleanup.length)
+          await Promise.allSettled(cleanup.map(name => entry.transport!.remove(name)));
         const stopped = await entry.transport?.close();
         terminated = true;
         // A detached/closed SSH channel is not process-exit evidence. Only the

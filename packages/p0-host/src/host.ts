@@ -15,8 +15,14 @@ import {
 } from '../../contracts/src/index.ts';
 import type { HostConfig, Grant, Mode } from '../../contracts/src/index.ts';
 import type { NativeAgentSource } from '../../contracts/src/native-subagents.ts';
-import { userInputRequestSchema, userAnswersSchema } from '../../contracts/src/user-input.ts';
+import {
+  askUserQuestionsSchema,
+  buildUserInputRequestFromAskTool,
+  userInputRequestSchema,
+  userAnswersSchema,
+} from '../../contracts/src/user-input.ts';
 import type { UserInputRequest } from '../../contracts/src/user-input.ts';
+import { normalizePlanUpdatePayload } from '../../contracts/src/plan.ts';
 import type { ElicitationResponse } from '../../contracts/src/elicitation.ts';
 import type { RegisterElicitationCompletion } from '../../contracts/src/elicitation-completion.ts';
 import { validateElicitationAnswer } from './elicitation-validation.ts';
@@ -151,7 +157,7 @@ export class Host {
     tool: string,
     args: Record<string, unknown>,
     result: unknown,
-    context: { request_id: string },
+    context: { request_id: string; source?: NativeAgentSource },
   ) => void | Promise<void>;
   /** Coordinator-owned policy; extensions can never authorize themselves. */
   scopedResourcePolicy?: (
@@ -166,6 +172,8 @@ export class Host {
   scopedTeamTool?: (grant: Grant, tool: string, args: Record<string, unknown>) => Promise<unknown>;
   /** Swarm collaboration is separately authorized from project tool modes. */
   scopedSwarmTool?: (grant: Grant, tool: string, args: Record<string, unknown>) => Promise<unknown>;
+  /** Coordinator-supplied provider identity for interactive user-question attribution. */
+  scopedSessionProvider?: (grant: Grant) => UserInputRequest['provider'] | null;
   /** Coordinator-provided capability hints used by MCP bridges to hide inapplicable tools. */
   scopedToolProfile?: (
     grant: Grant,
@@ -178,9 +186,53 @@ export class Host {
       | 'has_mcp_extensions'
       | 'swarm_role'
       | 'swarm_depth'
+      | 'swarm_auto_bootstrap'
+      | 'browser_enabled'
+      | 'has_open_browser_tabs'
       | 'memory_enabled'
     >
   >;
+  extensionSnapshotHash?: (sessionId: string) => string | undefined;
+
+  toolScope(grant: Grant): ToolScope {
+    const profile = this.scopedToolProfile?.(grant) ?? {};
+    return {
+      version: 1 as const,
+      permission_mode: grant.permission_mode ?? null,
+      modes: [...grant.modes],
+      command_execution_available: permissionCanUseNodeCommand(grant),
+      has_command_profiles: grant.command_profiles.length > 0,
+      team_role: profile.team_role ?? ('none' as const),
+      is_call_sidecar: profile.is_call_sidecar ?? false,
+      has_calls: profile.has_calls ?? false,
+      has_mcp_extensions: profile.has_mcp_extensions ?? false,
+      has_visual_origins: grant.visual_origins.length > 0,
+      has_artifacts: (grant.artifact_ids?.length ?? 0) > 0,
+      swarm_role: profile.swarm_role ?? grant.swarm?.role ?? ('none' as const),
+      swarm_depth:
+        profile.swarm_depth !== undefined
+          ? profile.swarm_depth
+          : (grant.swarm?.depth ?? null),
+      ...(profile.swarm_auto_bootstrap !== undefined
+        ? { swarm_auto_bootstrap: profile.swarm_auto_bootstrap }
+        : {}),
+      ...(profile.browser_enabled !== undefined ? { browser_enabled: profile.browser_enabled } : {}),
+      ...(profile.has_open_browser_tabs !== undefined ? { has_open_browser_tabs: profile.has_open_browser_tabs } : {}),
+      memory_enabled: profile.memory_enabled ?? true,
+    };
+  }
+
+  catalogVersionHash(grantId: string, mode: string | undefined, disableTools: boolean) {
+    const grant = this.config.grants.find(g => g.id === grantId);
+    if (!grant || !this.scopedToolProfile || !this.extensionSnapshotHash) return;
+    const snapshot = this.extensionSnapshotHash(grant.session_id);
+    if (!snapshot) return;
+    return hash(canonical({
+      workspace: grant.workspace_id, checkout: grant.checkout?.id ?? 'primary',
+      tool_scope: this.toolScope(grant), snapshot_hash: snapshot, mode: mode ?? 'default', disableTools,
+    }));
+  }
+
   /** Coordinator-provided display name for the open project, reflected in workspace_info. */
   projectName?: () => string | null;
   resolvedProjectName(): string {
@@ -468,26 +520,7 @@ export class Host {
   /** Shared by workspace_info and a turn's immutable tool discovery hint.
    * Informational only. Every call still passes the current grant checks. */
   toolScopeForGrant(grant: Grant): ToolScope {
-    const profile = this.scopedToolProfile?.(grant) ?? {};
-    return {
-      version: 1 as const,
-      permission_mode: grant.permission_mode ?? null,
-      modes: [...grant.modes],
-      command_execution_available: permissionCanUseNodeCommand(grant),
-      has_command_profiles: grant.command_profiles.length > 0,
-      team_role: profile.team_role ?? ('none' as const),
-      is_call_sidecar: profile.is_call_sidecar ?? false,
-      has_calls: profile.has_calls ?? false,
-      has_mcp_extensions: profile.has_mcp_extensions ?? false,
-      has_visual_origins: grant.visual_origins.length > 0,
-      has_artifacts: (grant.artifact_ids?.length ?? 0) > 0,
-      swarm_role: profile.swarm_role ?? grant.swarm?.role ?? ('none' as const),
-      swarm_depth:
-        profile.swarm_depth !== undefined
-          ? profile.swarm_depth
-          : (grant.swarm?.depth ?? null),
-      memory_enabled: profile.memory_enabled ?? true,
-    };
+    return this.toolScope(grant);
   }
 
   assertSessionAuthority(grantId: string, sessionId: string): void {
@@ -1291,19 +1324,20 @@ export class Host {
     const request = invokeSchema.parse(input);
     const args = toolSchemas[request.tool].parse(request.arguments) as Record<string, unknown>;
     const detail = args.response_detail === 'compact' ? 'compact' : 'full';
+    const receiptContext = request.source ? { ...context, source: request.source } : context;
     let result: unknown;
     try {
       result = await this.execute(grant, input, undefined, explicitCheckoutId);
     } catch (error) {
       try {
-        await this.onToolReceipt?.(grant, request.tool, args, { error: publicError(error) }, context);
+        await this.onToolReceipt?.(grant, request.tool, args, { error: publicError(error) }, receiptContext);
       } catch {
         /* UI observers cannot affect tool execution. */
       }
       throw error;
     }
     try {
-      await this.onToolReceipt?.(grant, request.tool, args, result, context);
+      await this.onToolReceipt?.(grant, request.tool, args, result, receiptContext);
     } catch {
       /* UI observers cannot affect tool execution. */
     }
@@ -1380,6 +1414,38 @@ export class Host {
       }
     }
     switch (request.tool) {
+      case 'plan_update': {
+        const normalized = normalizePlanUpdatePayload(args) ?? { items: [] };
+        const done = normalized.items.filter((item) => item.status === 'completed').length;
+        return this.evidence({
+          status: 'updated',
+          plan: normalized,
+          counts: {
+            total: normalized.items.length,
+            completed: done,
+            in_progress: normalized.items.filter((item) => item.status === 'in_progress').length,
+            pending: normalized.items.filter((item) => item.status === 'pending').length,
+            skipped: normalized.items.filter((item) => item.status === 'skipped').length,
+            failed: normalized.items.filter((item) => item.status === 'failed').length,
+          },
+        });
+      }
+      case 'ask_user_questions': {
+        if (isUnattendedSwarmWorker(grant)) {
+          fail(
+            'SCOPE_DENIED',
+            'Unattended Swarm workers cannot block on interactive user questions; post a blocker to the Swarm board instead.',
+          );
+        }
+        const askInput = askUserQuestionsSchema.parse(args);
+        const provider = this.scopedSessionProvider?.(grant) ?? 'claude';
+        const normalizedRequest = buildUserInputRequestFromAskTool(askInput, {
+          provider,
+          execution_node: this.config.node_id,
+          ...(request.source ? { source: request.source } : {}),
+        });
+        return this.evidence(this.createUserInput(grant, normalizedRequest, request.source));
+      }
       case 'agent_user_input': {
         const input = userInputRequestSchema.parse(args);
         return this.evidence(this.createUserInput(grant,input,request.source));
@@ -1434,6 +1500,7 @@ export class Host {
       case 'swarm_switch_model':
       case 'swarm_cancel_turn':
       case 'swarm_kill':
+      case 'swarm_schedule':
       case 'swarm_overview_update':
       case 'swarm_land_plan':
       case 'swarm_land_execute':

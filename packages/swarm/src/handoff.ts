@@ -144,6 +144,11 @@ export interface SwarmSelfHandoffInput {
   new_model: string | null;
   old_reasoning_effort?: string | null;
   new_reasoning_effort?: string | null;
+  old_agent_profile_id?: string | null;
+  new_agent_profile_id?: string | null;
+  old_provider?: string | null;
+  new_provider?: string | null;
+  cc_handoff_summary?: string | null;
   member_epoch: number;
   reason: string;
   original_brief: string;
@@ -979,6 +984,18 @@ export function buildSelfHandoffPack(input: SwarmSelfHandoffInput): SwarmSelfHan
       `new_reasoning_effort="${escapeXmlAttr(formatModelLabel(input.new_reasoning_effort))}"`,
     );
   }
+  if (input.old_agent_profile_id) {
+    identityAttrs.push(`old_agent_profile_id="${escapeXmlAttr(input.old_agent_profile_id)}"`);
+  }
+  if (input.new_agent_profile_id) {
+    identityAttrs.push(`new_agent_profile_id="${escapeXmlAttr(input.new_agent_profile_id)}"`);
+  }
+  if (input.old_provider) {
+    identityAttrs.push(`old_provider="${escapeXmlAttr(input.old_provider)}"`);
+  }
+  if (input.new_provider) {
+    identityAttrs.push(`new_provider="${escapeXmlAttr(input.new_provider)}"`);
+  }
   if (input.member_permission) {
     identityAttrs.push(`permission="${escapeXmlAttr(input.member_permission)}"`);
   }
@@ -1046,7 +1063,22 @@ export function buildSelfHandoffPack(input: SwarmSelfHandoffInput): SwarmSelfHan
   }
 
   const memoryIndexXml = formatPersistentMemoryIndexXml(input.memory_index);
-  const boundaryNoticeXml = `  <note context_continuity="handoff_reincarnated" member_name="${escapeXmlAttr(input.member_name)}" member_epoch="${memberEpoch}" reason="${escapeXmlAttr(input.reason)}">Continuing as ${escapeXmlText(input.member_name)} (epoch ${memberEpoch}) after model switch (${escapeXmlText(oldModelLabel)} -&gt; ${escapeXmlText(newModelLabel)}); prior history was not cloned, inspect files directly.</note>`;
+  const ccHandoffXml =
+    input.cc_handoff_summary && input.cc_handoff_summary.trim().length > 0
+      ? [
+          '  <cc_handoff_summary>',
+          `    ${escapeXmlText(input.cc_handoff_summary.trim())}`,
+          '  </cc_handoff_summary>',
+        ].join('\n')
+      : '';
+  const isCrossProfile =
+    Boolean(input.old_agent_profile_id) &&
+    Boolean(input.new_agent_profile_id) &&
+    input.old_agent_profile_id !== input.new_agent_profile_id;
+  const transitionLabel = isCrossProfile
+    ? `profile switch (${input.old_provider ?? 'prior'}/${oldModelLabel} -> ${input.new_provider ?? 'next'}/${newModelLabel})`
+    : `model switch (${oldModelLabel} -> ${newModelLabel})`;
+  const boundaryNoticeXml = `  <note context_continuity="handoff_reincarnated" member_name="${escapeXmlAttr(input.member_name)}" member_epoch="${memberEpoch}" reason="${escapeXmlAttr(input.reason)}">Continuing as ${escapeXmlText(input.member_name)} (epoch ${memberEpoch}) after ${escapeXmlText(transitionLabel)}; prior history was not cloned, inspect files directly.</note>`;
 
   const rootAttrs = [
     'context_continuity="handoff_reincarnated"',
@@ -1065,6 +1097,7 @@ export function buildSelfHandoffPack(input: SwarmSelfHandoffInput): SwarmSelfHan
     boardWindow.xml,
     ownPostsXml,
   ];
+  if (ccHandoffXml) sections.push(ccHandoffXml);
   if (memoryIndexXml) sections.push(memoryIndexXml);
   sections.push(boundaryNoticeXml, '</swarm_self_handoff_pack>');
   const text = sections.join('\n');

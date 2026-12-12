@@ -21,6 +21,9 @@ export interface ToolScope {
   has_artifacts: boolean;
   swarm_role?: SwarmToolRole;
   swarm_depth?: number | null;
+  swarm_auto_bootstrap?: boolean;
+  browser_enabled?: boolean;
+  has_open_browser_tabs?: boolean;
   memory_enabled?: boolean;
 }
 
@@ -85,12 +88,20 @@ const SWARM_WORKER_L1_TOOLS = new Set<string>([
   'swarm_switch_model',
   'swarm_cancel_turn',
   'swarm_kill',
+  'swarm_schedule',
 ]);
 
 const SWARM_COORDINATOR_ONLY_TOOLS = new Set<string>([
   'swarm_overview_update',
   'swarm_land_plan',
   'swarm_land_execute',
+]);
+
+/** Minimal Swarm entry tools exposed in ordinary conversations before lazy bootstrap triggers. */
+const SWARM_LAZY_BOOTSTRAP_TOOLS = new Set<string>([
+  'swarm_models',
+  'swarm_spawn',
+  'swarm_overview_update',
 ]);
 
 const MEMORY_READ_TOOLS = new Set<string>(['memory_list', 'memory_read']);
@@ -147,6 +158,8 @@ export function parseToolScope(value: unknown): ToolScope | null {
           record.swarm_depth === 2
         ? record.swarm_depth
         : null;
+  const swarmAutoBootstrap: boolean | undefined =
+    typeof record.swarm_auto_bootstrap === 'boolean' ? record.swarm_auto_bootstrap : undefined;
   const memoryEnabled: boolean | undefined =
     typeof record.memory_enabled === 'boolean' ? record.memory_enabled : undefined;
   return {
@@ -163,6 +176,9 @@ export function parseToolScope(value: unknown): ToolScope | null {
     has_artifacts: record.has_artifacts,
     ...(swarmRole !== undefined ? { swarm_role: swarmRole } : {}),
     ...(swarmDepth !== undefined ? { swarm_depth: swarmDepth } : {}),
+    ...(typeof record.browser_enabled === 'boolean' ? { browser_enabled: record.browser_enabled } : {}),
+    ...(typeof record.has_open_browser_tabs === 'boolean' ? { has_open_browser_tabs: record.has_open_browser_tabs } : {}),
+    ...(swarmAutoBootstrap !== undefined ? { swarm_auto_bootstrap: swarmAutoBootstrap } : {}),
     ...(memoryEnabled !== undefined ? { memory_enabled: memoryEnabled } : {}),
   };
 }
@@ -181,9 +197,18 @@ export function filterAgentToolNames(
   const swarmDepth = scope.swarm_depth ?? null;
   const isSwarmCoordinator =
     swarmRole === 'coordinator' && (swarmDepth === null || swarmDepth === 0);
+  const canLazyBootstrapSwarm =
+    swarmRole === 'none' &&
+    scope.swarm_auto_bootstrap === true &&
+    policy.mode !== 'plan' &&
+    !scope.is_call_sidecar &&
+    scope.team_role === 'none';
 
   return toolNames.filter((name) => {
     if (RUNTIME_CONTROL_TOOLS.has(name)) return false;
+
+    if (name === 'plan_update') return true;
+    if (name === 'ask_user_questions') return swarmRole !== 'worker' && !scope.is_call_sidecar;
 
     if (EDIT_TOOLS.has(name)) return canEdit;
     if (name === 'commands_start') return canStartProfile;
@@ -192,6 +217,10 @@ export function filterAgentToolNames(
       return canRunCommands || canStartProfile || scope.modes.includes('execute');
     }
 
+    if (name.startsWith('browser_')) {
+      if (scope.browser_enabled === false && !scope.has_open_browser_tabs) return false;
+      if (scope.has_open_browser_tabs === false && name !== 'browser_tabs' && name !== 'browser_open') return false;
+    }
     if (BROWSER_MUTATION_TOOLS.has(name)) return canExecute;
     if (name === 'visual_capture') return scope.has_visual_origins;
     if (name === 'artifacts_read') return scope.has_artifacts;
@@ -213,15 +242,16 @@ export function filterAgentToolNames(
       return true;
     }
 
-    if (SWARM_COORDINATOR_ONLY_TOOLS.has(name)) {
-      return isSwarmCoordinator;
-    }
-    if (SWARM_WORKER_L1_TOOLS.has(name)) {
+    if (
+      SWARM_COORDINATOR_ONLY_TOOLS.has(name) ||
+      SWARM_WORKER_L1_TOOLS.has(name) ||
+      SWARM_BASE_TOOLS.has(name)
+    ) {
       if (isSwarmCoordinator) return true;
-      return swarmRole === 'worker' && swarmDepth === 1;
-    }
-    if (SWARM_BASE_TOOLS.has(name)) {
-      return isSwarmCoordinator || swarmRole === 'worker';
+      if (canLazyBootstrapSwarm) return SWARM_LAZY_BOOTSTRAP_TOOLS.has(name);
+      if (SWARM_COORDINATOR_ONLY_TOOLS.has(name)) return false;
+      if (SWARM_WORKER_L1_TOOLS.has(name)) return swarmRole === 'worker' && swarmDepth === 1;
+      return swarmRole === 'worker';
     }
 
     const memoryEnabled = scope.memory_enabled !== false;
@@ -234,4 +264,18 @@ export function filterAgentToolNames(
 
     return true;
   });
+}
+
+const SWARM_DECLINE_RE =
+  /(?:不要|禁止|别|无需|don't|do not|without)\s*(?:启动|用|使用|use|start|spawn)?\s*(?:swarm|多模型|子代理|subagents?)/iu;
+
+/** Returns true when a user turn explicitly opts out of starting Swarm. */
+export function declinesSwarm(text: string): boolean {
+  return SWARM_DECLINE_RE.test(text);
+}
+
+/** Discovery hint only. Swarm service independently checks all authorization. */
+export function requestsSwarm(text: string): boolean {
+  if (SWARM_DECLINE_RE.test(text)) return false;
+  return /(?:^|[\s，、,])@[\p{L}\d_-]+|\bswarm\b|多(?:个)?(?:模型|代理|智能体|agent)|(?:启动|派|拉|调用|请|用|开).{0,8}子(?:代理|agent)|(?:并行|组队|跨模型|联合)协作|\b(?:multi[- ]?(?:model|agent)|sub[- ]?agents?|parallel agents?)\b/iu.test(text);
 }

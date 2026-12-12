@@ -459,7 +459,7 @@ export async function assertAntigravityMcpIsolation(options: {
   cwd: string;
   ownedServerNames: readonly string[];
 }): Promise<void> {
-  const candidates: Array<{ label: string; filePath: string }> = [
+  const baseCandidates: Array<{ label: string; filePath: string }> = [
     { label: 'global config', filePath: path.join(options.geminiDir, 'config', 'mcp_config.json') },
     { label: 'workspace .agents config', filePath: path.join(options.cwd, '.agents', 'mcp_config.json') },
     { label: 'workspace .gemini config', filePath: path.join(options.cwd, '.gemini', 'mcp_config.json') },
@@ -468,23 +468,37 @@ export async function assertAntigravityMcpIsolation(options: {
     { labelPrefix: 'global plugin', root: path.join(options.geminiDir, 'config', 'plugins') },
     { labelPrefix: 'workspace plugin', root: path.join(options.cwd, '.agents', 'plugins') },
   ];
-  for (const { labelPrefix, root } of pluginRoots) {
-    try {
-      const entries = await fs.readdir(root, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const pluginDir = path.join(root, entry.name);
-        for (const manifest of ['.mcp.json', 'mcp_config.json', 'mcp.json', 'plugin.json']) {
-          candidates.push({ label: `${labelPrefix} "${entry.name}"`, filePath: path.join(pluginDir, manifest) });
+  const pluginCandidateGroups = await Promise.all(
+    pluginRoots.map(async ({ labelPrefix, root }) => {
+      const group: Array<{ label: string; filePath: string }> = [];
+      try {
+        const entries = await fs.readdir(root, { withFileTypes: true });
+        entries.sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+          if (!entry.isDirectory()) continue;
+          const pluginDir = path.join(root, entry.name);
+          for (const manifest of ['.mcp.json', 'mcp_config.json', 'mcp.json', 'plugin.json']) {
+            group.push({
+              label: `${labelPrefix} "${entry.name}"`,
+              filePath: path.join(pluginDir, manifest),
+            });
+          }
         }
+      } catch {
+        // Missing or unreadable plugin directory is non-fatal.
       }
-    } catch {
-      // Missing or unreadable plugin directory is non-fatal.
-    }
-  }
+      return group;
+    }),
+  );
+  const candidates = [...baseCandidates, ...pluginCandidateGroups.flat()];
+  const inspected = await Promise.all(
+    candidates.map(async (candidate) => ({
+      candidate,
+      enabled: await inspectMcpConfigFile(candidate.filePath),
+    })),
+  );
 
-  for (const candidate of candidates) {
-    const enabled = await inspectMcpConfigFile(candidate.filePath);
+  for (const { candidate, enabled } of inspected) {
     if (!enabled.length) continue;
     const collisions = enabled.filter((name) => hasMcpNameOrPrefixCollision(name, options.ownedServerNames));
     if (collisions.length > 0) {

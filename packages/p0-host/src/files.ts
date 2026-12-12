@@ -2440,7 +2440,7 @@ export class Files {
   async writeBinary(
     input: string,
     bytes: Buffer,
-    options: { overwrite?: boolean } = {},
+    options: { overwrite?: boolean; beforeCommit?: () => void } = {},
   ): Promise<{
     path: string;
     bytes: number;
@@ -2515,6 +2515,7 @@ export class Files {
               'Target file already exists; set overwrite: true to replace it.',
             );
         }
+        options.beforeCommit?.();
         if (!options.overwrite) {
           try {
             await fs.link(temporary, finalTarget.path);

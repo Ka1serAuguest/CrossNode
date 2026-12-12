@@ -4,6 +4,7 @@ import { fail } from '../../contracts/src/index.ts';
 import { agentProfileSchema, antigravitySubagentPolicySchema, nativeConfigSchema } from './profile.ts';
 import type { AgentProfile } from './profile.ts';
 import { swarmRuntimeControlsSchema } from './swarm-controls.ts';
+import { autoCompactOptionSchema } from './inference-options.ts';
 
 /** Only these settings are compiled into an Agent launch; no arbitrary native flags. */
 export const runtimeSettingsSchema = z
@@ -14,6 +15,7 @@ export const runtimeSettingsSchema = z
       .regex(/^[A-Za-z0-9_-]{1,40}$/)
       .optional(),
     subagent_policy: antigravitySubagentPolicySchema.optional(),
+    auto_compact: autoCompactOptionSchema.optional(),
     max_turns: z.number().int().min(1).max(1000).optional(),
     environment_keys: z.array(z.string()).max(64).default([]),
     native_config: nativeConfigSchema.optional(),
@@ -45,6 +47,20 @@ export function runtimeSettings(profile: AgentProfile): RuntimeSettings {
     ...(profile.model_provider === undefined ? {} : { model_provider: profile.model_provider }),
     ...(profile.subagent_policy === undefined ? {} : { subagent_policy: profile.subagent_policy }),
   });
+}
+
+/**
+ * Strip session-only runtime controls (`swarm`, `auto_compact`) before validating a frozen
+ * session snapshot against strict `catalogProfileSchema` / `agentProfileSchema`.
+ */
+export function catalogProfileRuntimeFields(runtime: unknown): Record<string, unknown> {
+  if (!runtime || typeof runtime !== 'object' || Array.isArray(runtime)) return {};
+  const {
+    swarm: _swarm,
+    auto_compact: _autoCompact,
+    ...profileRuntime
+  } = runtime as Record<string, unknown>;
+  return profileRuntime;
 }
 
 /** Credential names are references on the runtime node, never values sent between nodes. */

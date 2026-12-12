@@ -2,8 +2,8 @@
  *
  * Ephemeral tabs are separate BrowserContexts (own cookies, storage and proxy credentials) of
  * one headless browser. A persistent profile is one `launchPersistentContext` whose tabs are
- * pages of that context, so callers must install guards with `page.route`, not `context.route`,
- * and must match popups by `popup.opener()`.
+ * pages of that context. Use per-page routes for leases and a deny-all context fallback
+ * for the first request of a popup.
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
@@ -11,6 +11,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { Browser, BrowserContext, BrowserType, Page } from 'playwright-core';
 import { CrossnodeError, fail } from '../../contracts/src/index.ts';
+import { guardUnobservedDownloads } from './browser-observer.ts';
 import type { BrowserNavigationMode } from './browser-network.ts';
 import type {
   SharedBrowserProxy,
@@ -188,6 +189,8 @@ export interface BrowserDaemonPoolOptions {
   /** Off by default: a proxy cannot separate tabs of one profile, so while both kinds are open
    * a public page could reach the project's local development origins. */
   allowMixedProfileNetwork?: boolean;
+  /** Off by default: callers must attach fail-closed download governance before enabling. */
+  acceptDownloads?: boolean;
   /** Test seam; defaults to playwright-core's chromium. */
   launcher?: Pick<BrowserType, 'launch' | 'launchPersistentContext'>;
 }
@@ -247,9 +250,10 @@ export class BrowserDaemonPool {
           proxy: { ...options.proxy, bypass: '<-loopback>' },
           viewport: options.viewport,
           colorScheme: options.colorScheme,
-          acceptDownloads: false,
+          acceptDownloads: Boolean(this.options.acceptDownloads),
           serviceWorkers: 'block',
         });
+        if (this.options.acceptDownloads) guardUnobservedDownloads(context);
         const owned = context;
         daemon.contexts.add(owned);
         owned.on('close', () => daemon.contexts.delete(owned));
@@ -500,37 +504,78 @@ export class BrowserDaemonPool {
     proxy: SharedBrowserProxy,
     options: PersistentPageOptions,
   ): Promise<PersistentEntry> {
-    const resolution = await this.executable(options.channel);
+    const initial = await this.executable(options.channel);
     this.assertOpen();
     options.signal?.throwIfAborted();
-    const network = proxy.registerContext({ mode: 'public_web', allowPublicWeb: false });
-    let context: BrowserContext;
+    // Some system browsers (e.g. policy-managed Edge/Chrome) ignore --proxy-server for
+    // persistent contexts. Require an authenticated denial from our own proxy before allowing
+    // any user navigation; if a system browser ignores it, fall back to managed Chromium.
+    let verified = false;
+    const network = proxy.registerContext({
+      mode: 'public_web', allowPublicWeb: false,
+      onBlocked: ({ target }) => { if (target === network.settings.server) verified = true; },
+    });
+    let context: BrowserContext | undefined;
     try {
       const launcher = await this.launcher();
-      this.assertOpen();
-      options.signal?.throwIfAborted();
-      context = await launcher.launchPersistentContext(directory, {
-        ...this.launchOptions(resolution),
-        proxy: network.settings,
-        viewport: options.viewport,
-        acceptDownloads: false,
-        serviceWorkers: 'block',
-      });
+      const launchAndVerify = async (resolution: BrowserExecutableResolution) => {
+        this.assertOpen();
+        options.signal?.throwIfAborted();
+        verified = false;
+        const candidate = await launcher.launchPersistentContext(directory, {
+          ...this.launchOptions(resolution),
+          proxy: network.settings,
+          viewport: options.viewport,
+          acceptDownloads: Boolean(this.options.acceptDownloads),
+          serviceWorkers: 'block',
+        });
+        context = candidate;
+        if (this.options.acceptDownloads) guardUnobservedDownloads(candidate);
+        const anchor = candidate.pages()[0] ?? await candidate.newPage();
+        await anchor.goto(network.settings.server, { timeout: 5000 }).catch(() => {});
+        return verified;
+      };
+      let ok = await launchAndVerify(initial);
+      if (
+        !ok &&
+        (initial.source === 'system' || initial.source === 'playwright_channel') &&
+        this.options.stateDir &&
+        !this.options.resolveExecutable &&
+        process.env.CROSSNODE_BROWSER_AUTO_DOWNLOAD !== '0'
+      ) {
+        await context?.close().catch(() => {});
+        context = undefined;
+        const managed = await ensureManagedChromium({
+          stateDir: this.options.stateDir,
+          preferredChannel: options.channel,
+          signal: this.shutdownSignal.signal,
+          skipSystemBrowsers: true,
+        });
+        if (managed.executablePath && managed.executablePath !== initial.executablePath) {
+          ok = await launchAndVerify(managed);
+        }
+      }
+      if (!ok || !context) {
+        fail('BROWSER_NETWORK_UNAVAILABLE',
+          'The browser did not apply the required profile proxy. Use a compatible Chromium runtime.');
+      }
     } catch (error) {
+      await context?.close().catch(() => {});
       network.unregister();
       throw this.launchError(error);
     }
+    const verifiedContext = context;
     const entry: PersistentEntry = {
       daemonId: 'profile_daemon_' + randomBytes(8).toString('hex'),
       profileId,
-      context,
+      context: verifiedContext,
       network,
-      anchor: context.pages()[0],
+      anchor: verifiedContext.pages()[0],
       leases: new Set(),
       mode: options.mode,
     };
     this.persistent.set(profileId, entry);
-    context.on('close', () => {
+    verifiedContext.on('close', () => {
       clearTimeout(entry.idleTimer);
       entry.leases.clear();
       entry.network.unregister();

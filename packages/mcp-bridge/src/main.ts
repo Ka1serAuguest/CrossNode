@@ -51,7 +51,7 @@ const descriptions: Record<string, string> = {
   team_cancel_job:
     'Supervisor only: request cancellation of a job in this team. Pass revision, supervisor_term, and idempotency_key.',
   swarm_status:
-    'Read the current Swarm metadata, Overview card, member roster states (with a sanitized last_error {code, message} per member), wake budget, and active loop-guard edges.',
+    'Read the current Swarm metadata, Overview card, member roster states (with a sanitized last_error {code, message} per member), active schedules, wake budget, and active loop-guard edges.',
   swarm_post:
     'Post a message to the Swarm board. Use mentions[] to wake recipients (only Coordinator may use mentions:["all"] or priority:"urgent"; ack/status_update do not wake). Preserve idempotency_key.',
   swarm_read_board:
@@ -68,6 +68,8 @@ const descriptions: Record<string, string> = {
     'Interrupt an active or queued turn (or clear a failed/rate-limited state) of a managed Swarm member so it stops and does not re-run the cancelled wake. Preserve idempotency_key.',
   swarm_kill:
     'Terminate an idle, stopped, or failed managed member (does not cascade to helpers). Worktrees with unlanded changes require worktree_action: keep_branch or force_discard. Preserve idempotency_key.',
+  swarm_schedule:
+    'Create, list, or cancel autonomous Swarm timers/cron wake-ups (action:"create"|"list"|"cancel"). For create, provide prompt, idempotency_key, optional target_name (default "coordinator"; depth-1 workers may only target themselves or "coordinator"), and exactly one of delay_seconds (5..86400), interval_seconds (15..86400), or 5-field cron.',
   swarm_overview_update:
     'Coordinator only: update the Swarm title, goal, structured workstreams, or recorded decisions on the shared Overview card. Preserve idempotency_key.',
   swarm_land_plan:
@@ -111,7 +113,7 @@ const descriptions: Record<string, string> = {
   browser_navigate:
     'Navigate a browser tab to a new URL (requires execute permission and idempotency_key).',
   browser_action:
-    'Perform a browser action (click, dblclick, hover, fill, type, select, press, check, uncheck, scroll, drag, upload, dialog, wait_for) targeting element ref (e.g. e4 from browser_snapshot), selector, or point {x,y}.',
+    'Perform a browser action (click, dblclick, hover, fill, type, select, press, check, uncheck, scroll, drag, upload, drop_files, dialog, wait_for) targeting element ref (e.g. e4 from browser_snapshot), selector, or point {x,y}. Supports hands-free file upload/drop (upload_mode:auto|input|file_chooser|drop|paste) and streaming output settle waits (wait_state:"stable", stable_ms, stop_selector).',
   browser_batch:
     'Execute 1-15 browser actions sequentially in one atomic call (e.g. fill + click + wait_for) and return the final snapshot. Stops on first error by default.',
   browser_eval:
@@ -119,7 +121,7 @@ const descriptions: Record<string, string> = {
   browser_emulate:
     'Change browser viewport preset (desktop/laptop/tablet/mobile), custom width/height, DPR, mobile touch mode, or color_scheme (light/dark/system).',
   browser_screenshot:
-    'Capture the browser viewport, full_page, or a single element (ref/selector) as a PNG/JPEG image block (auto-compressed <= 1 MiB) with metadata.',
+    'Capture the browser viewport, full_page, or a single element (ref/selector) as a PNG/JPEG image block (auto-compressed <= 1 MiB) with metadata. Pass annotate_refs:true to overlay Set-of-Mark element ref badges (e1, e2, ...).',
   artifacts_read:
     'Read a granted immutable artifact in bounded base64 byte slices.',
   artifacts_save:
@@ -144,13 +146,13 @@ const descriptions: Record<string, string> = {
   workspace_info:
     'Inspect the execution workspace and node (project_name, workspace_root, checkout, permission_mode, and node_command). Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
   files_list:
-    'List files in the workspace (or non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx") and include_ignored:true.',
+    'List files in the workspace (or non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx"), sort_by:"mtime" (newest first), and include_ignored:true.',
   files_read:
     'Read text files (UTF-8/UTF-16/GB18030) and whole-file hashes concurrently. Pass paths[] (optional shared range) or items:[{path,range?,if_none_match?}] with optional continue_on_error:true. Streams line ranges for files >2 MiB and supports external paths under ask/auto/full_access. Keep whole-file hash for edits.',
   files_stat:
     'Batch stat up to 50 paths on the execution node, returning exists, kind, size, mtime_ms, and sha256 hash (files <=2 MiB when include_hash:true) with per-item errors.',
   files_search:
-    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access). Supports regex:true, glob (e.g. "*.ts"), context_lines (0-5), case_sensitive:false, include_ignored:true, and next_cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
+    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access). Supports output_mode ("content"|"files_with_matches"|"count"), regex:true, glob (e.g. "*.ts"), context_lines (0-20), case_sensitive:false, include_ignored:true, and next_cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
   changes_preview:
     'Preview UTF-8 edits/deletions (up to 30 files) without writing. Each entry takes expected_hash (null to create) plus content, replacements:[{old_text,new_text,replace_all?}], or delete:true. Supports external paths under ask/auto/full_access.',
   changes_apply:
@@ -158,15 +160,19 @@ const descriptions: Record<string, string> = {
   changes_restore:
     'Restore a completed changes_apply operation if current file hashes still match. External absolute path writes outside the workspace pause for one-time owner approval under ask/auto (direct under full_access).',
   commands_start:
-    'Run an authorized command profile on the execution node. Pass wait_ms (e.g. 5000-30000) for short commands, or wait_ms:0 for background processes then poll commands_status(wait_ms:30000) with returned op_... data.id; read output via commands_output.',
+    'Run an authorized command profile on the execution node. Pass wait_ms (up to 600000 ms for builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id; read output via commands_output.',
   commands_exec:
-    'Run an executable and args on the execution node (absolute path or bare PATH/PATHEXT name; scripts require node_command.default_shell; supports cwd; refused in read_only). Pass wait_ms (e.g. 5000-30000) for short commands, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id. Preserve idempotency_key.',
+    'Run an executable and args on the execution node (absolute path or bare PATH/PATHEXT name; scripts require node_command.default_shell; supports cwd; refused in read_only). Pass wait_ms (up to 600000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id. Preserve idempotency_key.',
   commands_cancel: 'Cancel an owned live command operation.',
   operations_get:
     'Read a compact operation receipt for this session or authorized branch history (response_detail:full for full result; changes_get for diffs; commands_output for logs).',
   operations_lookup:
     "Look up this session's operation by idempotency_key after an unconfirmed response (read-only; never replays).",
   events_list: "Read this session's operation events using an increasing cursor.",
+  plan_update:
+    'Update the live task plan checklist displayed in the right-hand Plan panel. Always pass the complete steps[] list (each step with title and status: pending|in_progress|done|skipped|failed, at most one in_progress) plus optional explanation.',
+  ask_user_questions:
+    'Pause the current turn and present 1–6 structured clarification questions to the user in a multi-step wizard (radio/checkbox options + optional custom input). Always pass a unique idempotency_key; never call in unattended Swarm worker turns.',
 };
 
 try {
@@ -187,19 +193,14 @@ try {
   const definitions:Tool[]=[];
   for (const name of toolNames) {
     if (['agent_native_approval', 'agent_user_input', 'agent_user_input_cancel'].includes(name)) continue; // Runtime control channels, never model tools.
-    definitions.push({name,
-        description: descriptions[name],
-        // The model-facing contract is explicit. The Host retains optional fields
-        // for legacy Owner/internal callers and returns recovery for older Agents.
-        inputSchema: toJsonSchemaCompat(agentToolSchemas[name],{strictUnions:true,pipeStrategy:'input'}) as Tool['inputSchema'],
-        annotations: {
-          readOnlyHint: !([
+    const readOnly = !([
             'changes_apply',
             'changes_restore',
             'artifacts_save',
             'commands_start',
             'commands_exec',
             'commands_cancel',
+            'browser_release',
             'browser_action',
             'browser_batch',
             'browser_eval',
@@ -218,8 +219,17 @@ try {
             'team_cancel_job',
             ...SWARM_MUTATING_TOOL_NAMES,
             ...HISTORY_MEMORY_MUTATING_TOOL_NAMES,
-          ] as readonly string[]).includes(name),
-          openWorldHint: name.startsWith('commands_') || name === 'mcp_call' || name === 'skills_install' || ['browser_open','browser_navigate','browser_action','browser_batch','browser_eval','browser_emulate'].includes(name),
+          ] as readonly string[]).includes(name);
+    definitions.push({name,
+        description: descriptions[name],
+        // The model-facing contract is explicit. The Host retains optional fields
+        // for legacy Owner/internal callers and returns recovery for older Agents.
+        inputSchema: toJsonSchemaCompat(agentToolSchemas[name],{strictUnions:true,pipeStrategy:'input'}) as Tool['inputSchema'],
+        annotations: {
+          readOnlyHint: readOnly,
+          ...(readOnly ? { destructiveHint: false, idempotentHint: true } : {}),
+          openWorldHint: name.startsWith('commands_') || name.startsWith('browser_') ||
+            name === 'visual_capture' || name === 'mcp_call' || name === 'skills_install',
         },
       });
   }
@@ -239,7 +249,7 @@ try {
         }
         const allowed=discovered.allowedBuiltinTools?new Set(discovered.allowedBuiltinTools):null;
         const builtins=allowed?definitions.filter(tool=>allowed.has(tool.name)):definitions;
-        return {tools:[...builtins,...discovered.tools]};
+        return {tools:formatTools([...builtins,...discovered.tools])};
       }
       if(discovered.allowedBuiltinTools!==undefined){
         const allowed=new Set(discovered.allowedBuiltinTools);
@@ -254,7 +264,7 @@ try {
       if(antigravityAlwaysLoad){
         throw new CrossnodeError('TOOL_CATALOG_UNAVAILABLE','Authorized tool scope is unavailable; retry tools/list.');
       }
-      return {tools:[...definitions,...discovered.tools]};
+      return {tools:formatTools([...definitions,...discovered.tools])};
     }catch(error){
       if(error instanceof CrossnodeError&&error.code==='TOOL_CATALOG_UNAVAILABLE')throw error;
       // Never reuse a stale cached scope in localGate mode (active turn may have changed).

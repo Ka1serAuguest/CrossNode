@@ -38,7 +38,16 @@ export type Conversation = Omit<StoredConversation, 'native_fork_pending' | 'for
   fork_parent_id?: string | null;
   fork_root_id?: string | null;
 };
-export type { ConversationTurn, ConversationTurnSwarmMeta } from '../../coordinator/src/conversations.ts';
+export type {
+  CcCompactSection,
+  ConversationAgentEndpointSummary,
+  ConversationAgentHandoffMeta,
+  ConversationHandoffSummary,
+  ConversationPreparedHandoff,
+  ConversationTurn,
+  ConversationTurnSwarmMeta,
+  PostCompactRecoveryInfo,
+} from '../../coordinator/src/conversations.ts';
 import type { TrashItem, TrashClearResult } from '../../coordinator/src/trash-contracts.ts';
 import type { Tasks } from '../../coordinator/src/tasks.ts';
 import type { TeamConversations } from '../../coordinator/src/team-conversations.ts';
@@ -112,6 +121,7 @@ import type { Verifications } from '../../coordinator/src/verifications.ts';
 import type { SquadStore } from '../../squads/src/store.ts';
 import type { FeedbackStore } from '../../squads/src/feedback.ts';
 import type { SquadService } from '../../coordinator/src/squad-service.ts';
+import type { SwarmUrgentDeliveryReceipt } from '../../coordinator/src/swarm-service.ts';
 import type {
   SwarmMemberMessageResult,
   SwarmMemberSessionsResult,
@@ -119,13 +129,21 @@ import type {
 import type {
   InspectSwarmMemberEvidenceResult,
   SwarmAbortLandingResult,
+  SwarmBoardMessage,
   SwarmConfirmHeldLandingResult,
+  SwarmDeliveryReceipt,
   SwarmLandExecuteResult,
   SwarmLandPlanResult,
+  SwarmMemberRecord,
   SwarmPendingModelSwitch,
+  SwarmProfileBadgeSummary,
+  SwarmProvider,
   SwarmReadBoardResult,
   SwarmRecord,
+  SwarmScheduleRecord,
+  SwarmSendDelivery,
   SwarmSnapshot,
+  SwarmTimelineRun,
 } from '../../swarm/src/index.ts';
 import type {
   HistoryDocumentResult,
@@ -146,6 +164,10 @@ import type {
   MemoryStatusChangeResult,
   MemoryUpsertResult,
 } from '../../coordinator/src/memory-store.ts';
+export type {
+  SwarmProfileBadgeSummary,
+  SwarmTimelineRun,
+};
 export type {
   HistoryDocumentResult,
   HistorySearchHit,
@@ -300,6 +322,8 @@ type KnownResults = {
   'conversations.usage_limit_continue.cancel': ConversationUsageLimitContinueState | null;
   'conversations.usage_limit_continue.resume_now': Awaited<ReturnType<Conversations['send']>>;
   'conversations.compact': Awaited<ReturnType<Conversations['compact']>>;
+  'conversations.prepare_handoff': Awaited<ReturnType<Conversations['prepareHandoff']>>;
+  'conversations.switch_agent': Awaited<ReturnType<Conversations['switchAgent']>>;
   'conversations.goal.get': ConversationGoal | null;
   'conversations.goal.set': ConversationGoal;
   'conversations.goal.update': ConversationGoal;
@@ -454,6 +478,8 @@ type KnownResults = {
     notify_approvals: boolean;
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
+    interleaved_progress_commentary: boolean;
+    swarm_auto_bootstrap: 'on_user_request' | 'always' | 'manual_only';
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;
@@ -466,6 +492,8 @@ type KnownResults = {
     notify_approvals: boolean;
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
+    interleaved_progress_commentary: boolean;
+    swarm_auto_bootstrap: 'on_user_request' | 'always' | 'manual_only';
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;
@@ -520,6 +548,11 @@ type KnownResults = {
   'workspaces.merge': Awaited<ReturnType<Workspaces['merge']>>;
   'task_browsers.list': ReturnType<TaskBrowsers['list']>;
   'task_browsers.configure': ReturnType<TaskBrowsers['configure']>;
+  'task_browsers.web_ai_recipes.list': ReturnType<TaskBrowsers['listWebAiRecipes']>;
+  'task_browsers.web_ai_recipes.upsert': ReturnType<TaskBrowsers['upsertWebAiRecipe']>;
+  'task_browsers.web_ai_profile.status': ReturnType<TaskBrowsers['webAiProfileStatus']>;
+  'task_browsers.web_ai_profile.reset': Awaited<ReturnType<TaskBrowsers['resetWebAiProfile']>>;
+  'task_browsers.confirm_send': ReturnType<TaskBrowsers['confirmSend']>;
   'task_browsers.open': Awaited<ReturnType<TaskBrowsers['open']>>;
   'task_browsers.open_file': Awaited<ReturnType<TaskBrowsers['openFile']>>;
   'task_browsers.prewarm': Awaited<ReturnType<TaskBrowsers['prewarm']>>;
@@ -657,12 +690,17 @@ type KnownResults = {
   'files.external_capabilities': Awaited<ReturnType<typeof externalCapabilities>>;
   'files.open_external': Awaited<ReturnType<typeof openProjectFileExternally>>;
   'swarm.start': SwarmSnapshot;
-  'swarm.send': SwarmSnapshot;
+  'swarm.send': SwarmSnapshot & { delivery?: SwarmSendDelivery };
   'swarm.snapshot': SwarmSnapshot;
   'swarm.list': { swarms: SwarmRecord[] };
   'swarm.pause': SwarmSnapshot;
   'swarm.resume': SwarmSnapshot;
   'swarm.refill_budget': SwarmSnapshot;
+  'swarm.set_budget_mode': SwarmSnapshot;
+  'swarm.schedule.cancel': {
+    schedule: SwarmScheduleRecord;
+    snapshot: SwarmSnapshot;
+  };
   'swarm.reconcile_unknown': SwarmSnapshot;
   'swarm.landing_confirm': SwarmConfirmHeldLandingResult & { snapshot: SwarmSnapshot };
   'swarm.landing_abort': SwarmAbortLandingResult & { snapshot: SwarmSnapshot };
@@ -694,8 +732,31 @@ type KnownResults = {
   };
   'swarm.member_switch_model': {
     target_name: string;
+    agent_profile_id: string;
+    provider: SwarmProvider;
+    node_id: string;
     model: string | null;
     reasoning_effort: string | null;
+    previous_agent_profile_id: string;
+    previous_provider: SwarmProvider;
+    decoupled_from_host: boolean;
+    applied: 'immediate' | 'deferred';
+    pending_model_switch?: SwarmPendingModelSwitch | null;
+    context_continuity: 'handoff_reincarnated' | 'native_session_resumed' | 'deferred';
+    member_epoch?: number;
+    reason?: string;
+    snapshot: SwarmSnapshot;
+  };
+  'swarm.member_switch_profile': {
+    target_name: string;
+    agent_profile_id: string;
+    provider: SwarmProvider;
+    node_id: string;
+    model: string | null;
+    reasoning_effort: string | null;
+    previous_agent_profile_id: string;
+    previous_provider: SwarmProvider;
+    decoupled_from_host: boolean;
     applied: 'immediate' | 'deferred';
     pending_model_switch?: SwarmPendingModelSwitch | null;
     context_continuity: 'handoff_reincarnated' | 'native_session_resumed' | 'deferred';

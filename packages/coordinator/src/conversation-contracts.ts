@@ -75,6 +75,13 @@ export const conversationCallItemSchema = z
   });
 export type ConversationCallItemInput = z.infer<typeof conversationCallItemSchema>;
 
+export const compactModeSchema = z.enum(['auto', 'native', 'crossnode_cc']);
+export type CompactMode = z.infer<typeof compactModeSchema>;
+export const conversationHandoffModeSchema = z.enum(['cc_compact', 'replay_recent', 'clean']);
+export type ConversationHandoffMode = z.infer<typeof conversationHandoffModeSchema>;
+export const handoffCompactStrategySchema = z.enum(['llm', 'deterministic']);
+export type HandoffCompactStrategy = z.infer<typeof handoffCompactStrategySchema>;
+
 const title = z
   .string()
   .trim()
@@ -125,7 +132,42 @@ export const conversationProcedures = {
   'conversations.goal.get': z.object({conversation_id:id}).strict(),
   'conversations.goal.set': z.object({conversation_id:id,id,expected_revision:z.number().int().positive(),objective:z.string().trim().min(1).max(20000),max_rounds:z.number().int().min(1).max(1000).nullable().default(null)}).strict(),
   'conversations.goal.update': z.object({conversation_id:id,goal_id:id,expected_revision:z.number().int().positive(),action:z.enum(['pause','resume','stop']),interrupt:z.boolean().default(true)}).strict(),
-  'conversations.compact': z.object({ conversation_id: id, id, expected_revision: z.number().int().positive(), idempotency_key: id, instructions: z.string().trim().min(1).max(4000).optional() }).strict(),
+  'conversations.compact': z
+    .object({
+      conversation_id: id,
+      id,
+      expected_revision: z.number().int().positive(),
+      idempotency_key: id,
+      mode: compactModeSchema.default('auto'),
+      instructions: z.string().trim().min(1).max(4000).optional(),
+    })
+    .strict(),
+  'conversations.prepare_handoff': z
+    .object({
+      conversation_id: id,
+      handoff_mode: conversationHandoffModeSchema.default('cc_compact'),
+      compact_strategy: handoffCompactStrategySchema.optional(),
+      instructions: z.string().trim().min(1).max(4000).optional(),
+      prepare_id: id.optional(),
+      cancel_prepare_id: id.optional(),
+    })
+    .strict(),
+  'conversations.switch_agent': z
+    .object({
+      conversation_id: id,
+      id,
+      expected_revision: z.number().int().positive(),
+      idempotency_key: id,
+      target_agent_profile_id: id,
+      model: z.string().trim().min(1).max(200).nullable().optional(),
+      reasoning_effort: z.string().trim().min(1).max(64).nullable().optional(),
+      handoff_mode: conversationHandoffModeSchema.default('cc_compact'),
+      compact_strategy: handoffCompactStrategySchema.optional(),
+      instructions: z.string().trim().min(1).max(4000).optional(),
+      custom_summary: z.string().trim().min(1).max(40000).optional(),
+      prepare_id: id.optional(),
+    })
+    .strict(),
   'conversations.create': z
     .object({
       id,

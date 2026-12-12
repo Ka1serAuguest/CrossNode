@@ -73,6 +73,7 @@ export interface SwarmWatchdogTickInput {
   watchdog_state: SwarmWatchdogState | null;
   last_board_activity_ms: number | null;
   now_ms: number;
+  has_active_schedules?: boolean;
   thresholds?: SwarmWatchdogThresholds;
 }
 
@@ -455,6 +456,8 @@ export function evaluateSwarmWatchdogTick(
     addHealthyReason('all_workstreams_terminal');
   } else if (hasMemberAwaitingOwnerAttention) {
     addHealthyReason('member_awaiting_owner_attention');
+  } else if (input.has_active_schedules) {
+    addHealthyReason('awaiting_scheduled_wakeup');
   } else {
     const hasBusyOrReconnecting = activeProbes.some(
       (probe) =>

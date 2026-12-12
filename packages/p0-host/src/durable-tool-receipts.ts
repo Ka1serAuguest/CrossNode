@@ -5,6 +5,22 @@ import { createHash } from 'node:crypto';
 import { TOOL_RESULT_CHUNK_BYTES } from '../../contracts/src/tool-result-transport.ts';
 import type { ToolReceiptManifest } from '../../contracts/src/tool-result-transport.ts';
 
+// Explicit, closed allowlist: new tools and every mutation keep FULL SQLite claims.
+const transientReads = new Set([
+  'files_read', 'files_search', 'files_list', 'files_stat', 'git_status', 'git_diff', 'rules_read',
+  'workspace_info', 'extensions_list', 'skills_read', 'history_search', 'history_read', 'memory_list',
+  'memory_read', 'operations_get', 'operations_lookup', 'events_list', 'commands_status', 'commands_output',
+  'browser_tabs', 'browser_snapshot', 'browser_screenshot', 'images_read', 'video_frames', 'documents_read',
+  'artifacts_read', 'plan_update',
+]);
+const maxReadBytes = 64 * 1024 * 1024;
+interface ReadReceipt {
+  requestHash: string;
+  bytes?: Buffer;
+  manifest?: ToolReceiptManifest;
+  touched: number;
+}
+
 export interface ToolTransportResponse {
   status: number;
   body: { ok: true; result: unknown } | { ok: false; error: ReturnType<typeof publicError> };
@@ -17,6 +33,31 @@ export class DurableToolReceipts {
   private db: DatabaseSync;
   private running = new Map<string, Promise<ToolTransportResponse>>();
   private savepointSerial = 0;
+  private reads = new Map<string, ReadReceipt>();
+  private readBytes = 0;
+
+  private cachedRead(key: string, requestHash: string) {
+    const cached = this.reads.get(key);
+    if (!cached) return;
+    if (cached.requestHash !== requestHash)
+      fail('IDEMPOTENCY_CONFLICT', 'This transport identity already belongs to another tool request or scope.');
+    cached.touched = Date.now();
+    return cached;
+  }
+
+  // Never evict in-flight reads. Under pressure, spill to the original durable path
+  // so active chunk transfers and their retry identities remain intact.
+  private canCacheRead() {
+    if (this.reads.size < 512 && this.readBytes < maxReadBytes) return true;
+    const cutoff = Date.now() - 120_000;
+    for (const [key, entry] of this.reads) {
+      if (entry.bytes && entry.touched < cutoff) {
+        this.readBytes -= entry.bytes.length;
+        this.reads.delete(key);
+      }
+    }
+    return this.reads.size < 512 && this.readBytes < maxReadBytes;
+  }
 
   constructor(db: DatabaseSync) {
     this.db = db;
@@ -72,6 +113,12 @@ export class DurableToolReceipts {
   } {
     if (!/^[a-f0-9-]{36}$/.test(requestId))
       fail('INVALID_REQUEST', 'A valid tool transport request identity is required.');
+    const cached = this.cachedRead(grantId + '/' + requestId, hash(canonical({ scope: scopeHash, input })));
+    if (cached) {
+      if (!cached.manifest || !cached.bytes)
+        fail('TOOL_RESULT_UNCONFIRMED', 'The original tool result is not yet confirmed.');
+      return { manifest: cached.manifest, storageKind: 'inline', legacyBytes: cached.bytes };
+    }
     const previous = this.db
       .prepare(
         'SELECT request_hash,state,response_size,response_sha256,storage_kind FROM tool_transport_receipts WHERE grant_id=? AND request_id=?',
@@ -178,6 +225,13 @@ export class DurableToolReceipts {
       fail('INVALID_REQUEST', 'A valid tool transport request identity is required.');
     const requestHash = hash(canonical({ scope: scopeHash, input }));
     const key = grantId + '/' + requestId;
+    const cached = this.cachedRead(key, requestHash);
+    if (cached) {
+      if (cached.bytes) return JSON.parse(cached.bytes.toString('utf8'));
+      const live = this.running.get(key);
+      if (live) return live;
+      fail('TOOL_RESULT_UNCONFIRMED', 'The original tool result is not yet confirmed.');
+    }
     const previous = this.db.prepare('SELECT request_hash,state,response_json,storage_kind FROM tool_transport_receipts WHERE grant_id=? AND request_id=?')
       .get(grantId, requestId);
     if (previous) {
@@ -189,11 +243,15 @@ export class DurableToolReceipts {
       if (live) return live;
       fail('TOOL_RESULT_UNCONFIRMED', 'The original tool request was accepted before the Host restarted. Reconcile its original operation; it has not been replayed.');
     }
+    const tool = (input as { tool?: unknown } | null)?.tool;
+    const transient = typeof tool === 'string' && transientReads.has(tool) && this.canCacheRead();
+    if (transient) this.reads.set(key, { requestHash, touched: Date.now() });
     const now = new Date().toISOString();
     // FULL-synchronous SQLite claim is committed before execution. A crash
     // between the effect and receipt intentionally remains unconfirmed.
-    this.db.prepare("INSERT INTO tool_transport_receipts(grant_id,request_id,request_hash,state,created_at,updated_at) VALUES(?,?,?,'running',?,?)")
+    const claim = () => this.db.prepare("INSERT INTO tool_transport_receipts(grant_id,request_id,request_hash,state,created_at,updated_at) VALUES(?,?,?,'running',?,?)")
       .run(grantId, requestId, requestHash, now, now);
+    if (!transient) claim();
     const pending = Promise.resolve().then(async () => {
       let response: ToolTransportResponse;
       try { response = { status: 200, body: { ok: true, result: await execute() } }; }
@@ -206,6 +264,18 @@ export class DurableToolReceipts {
       const serialized = JSON.stringify(response);
       const bytes = Buffer.from(serialized, 'utf8');
       const responseSha256 = createHash('sha256').update(bytes).digest('hex');
+      if (transient) {
+        if (this.readBytes + bytes.length <= maxReadBytes) {
+          this.readBytes += bytes.length;
+          this.reads.set(key, { requestHash, bytes, touched: Date.now(), manifest: {
+            version: 1, request_id: requestId, receipt_sha256: responseSha256,
+            total_bytes: bytes.length, chunk_bytes: TOOL_RESULT_CHUNK_BYTES,
+          } });
+          return response;
+        }
+        this.reads.delete(key);
+        claim();
+      }
       const completedAt = new Date().toISOString();
       if (bytes.length <= TOOL_RESULT_CHUNK_BYTES) {
         this.db
@@ -236,6 +306,9 @@ export class DurableToolReceipts {
     });
     this.running.set(key, pending);
     try { return await pending; }
-    finally { this.running.delete(key); }
+    finally {
+      this.running.delete(key);
+      if (transient && !this.reads.get(key)?.bytes) this.reads.delete(key);
+    }
   }
 }

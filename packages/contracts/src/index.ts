@@ -7,7 +7,7 @@ import {
   nativePermissionAuthoritySchema,
 } from './permissions.ts';
 import { PUBLIC_WEB_SERVICE_ID } from './browser-target.ts';
-import { userInputRequestSchema } from './user-input.ts';
+import { askUserQuestionsSchema, userInputRequestSchema } from './user-input.ts';
 export * from './elicitation.ts';
 import { browserRecovery } from './browser-recovery.ts';
 import {
@@ -50,6 +50,8 @@ export const toolNames = [
   'agent_native_approval',
   'agent_user_input',
   'agent_user_input_cancel',
+  'plan_update',
+  'ask_user_questions',
   'workspace_info',
   'files_list',
   'files_read',
@@ -114,10 +116,10 @@ export type Mode = 'read' | 'edit' | 'execute';
 const fileChange = z
   .object({
     path: z.string().min(1).max(4096),
-    expected_hash: z
+    expected_hash: z.preprocess((value) => value === '' ? null : value, z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/)
-      .nullable(),
+      .nullable()),
     content: z.string().max(2 * 1024 * 1024),
   })
   .strict();
@@ -169,6 +171,14 @@ const browserPointSchema = z
     y: z.number().min(0).max(10000),
   })
   .strict();
+export const browserUploadModeSchema = z.enum([
+  'auto',
+  'input',
+  'file_chooser',
+  'drop',
+  'paste',
+]);
+export type BrowserUploadMode = z.infer<typeof browserUploadModeSchema>;
 export const browserActionKindSchema = z.enum([
   'click',
   'dblclick',
@@ -182,6 +192,7 @@ export const browserActionKindSchema = z.enum([
   'scroll',
   'drag',
   'upload',
+  'drop_files',
   'dialog',
   'wait_for',
 ]);
@@ -201,12 +212,17 @@ export const browserActionStepFields = {
   modifiers: z.array(browserKeyModifierSchema).max(4).optional(),
   delta_x: z.number().min(-10000).max(10000).optional(),
   delta_y: z.number().min(-10000).max(10000).optional(),
-  paths: z.array(z.string().min(1).max(4096)).max(20).optional(),
+  paths: z.preprocess((value) => value === '' ? [] : value, z.array(z.string().min(1).max(4096)).max(20)).optional(),
+  upload_mode: browserUploadModeSchema.optional(),
   accept: z.boolean().optional(),
   wait_text: z.string().min(1).max(500).optional(),
   wait_url: z.string().min(1).max(500).optional(),
-  wait_state: z.enum(['visible', 'hidden', 'attached', 'detached', 'network_idle']).optional(),
-  timeout_ms: z.number().int().min(100).max(15000).optional(),
+  wait_state: z
+    .enum(['visible', 'hidden', 'attached', 'detached', 'network_idle', 'stable'])
+    .optional(),
+  stable_ms: z.number().int().min(100).max(30000).optional(),
+  stop_selector: z.string().min(1).max(500).optional(),
+  timeout_ms: z.number().int().min(100).max(120000).optional(),
 } as const;
 export const browserBatchStepSchema = z.object(browserActionStepFields).strict();
 const readRangeSchema = z
@@ -244,9 +260,29 @@ const changeArgs = z
   })
   .strict();
 
+export const planUpdateStepSchema = z
+  .object({
+    title: z.string().trim().min(1).max(2000).optional(),
+    content: z.string().trim().min(1).max(2000).optional(),
+    status: z.enum(['pending', 'in_progress', 'done', 'completed', 'skipped', 'failed']),
+    detail: z.string().trim().max(2000).optional(),
+    active_form: z.string().trim().max(2000).optional(),
+  })
+  .strict()
+  .refine((step) => Boolean(step.title || step.content), 'Each step requires a non-empty title.');
+
+export const planUpdateInputSchema = z
+  .object({
+    steps: z.array(planUpdateStepSchema).max(100),
+    explanation: z.string().trim().max(2000).optional(),
+  })
+  .strict();
+
 export const toolSchemas = {
   agent_user_input: userInputRequestSchema,
   agent_user_input_cancel: z.object({ operation_id: id }).strict(),
+  plan_update: planUpdateInputSchema,
+  ask_user_questions: askUserQuestionsSchema,
   agent_native_approval: z
     .object({
       idempotency_key: z.string().min(1).max(200),
@@ -323,7 +359,7 @@ export const toolSchemas = {
       summary: z.string().trim().min(1).max(8000),
       interjection_id: id.optional(),
       operation_ids: z.array(id).max(100).default([]),
-      risks: z.array(z.string().max(1000)).max(50).default([]),
+      risks: z.preprocess((value) => value === '' ? [] : value, z.array(z.string().max(1000)).max(50)).default([]),
       idempotency_key: id,
     })
     .strict(),
@@ -495,6 +531,7 @@ export const toolSchemas = {
       selector: z.string().min(1).max(500).optional(),
       format: z.enum(['auto', 'png', 'jpeg']).optional(),
       quality: z.number().int().min(20).max(100).optional(),
+      annotate_refs: z.boolean().optional(),
     })
     .strict(),
   artifacts_read: z
@@ -645,7 +682,7 @@ export const toolSchemas = {
   commands_exec: z
     .object({
       executable: z.string().min(1).max(32768).describe('Absolute executable path or bare program name resolved using PATH on the authorized execution node. Relative paths are not accepted. Shell scripts require an explicit shell.'),
-      args: z.array(z.string().max(100000)).max(200).default([]),
+      args: z.preprocess((value) => value === '' ? [] : value, z.array(z.string().max(100000)).max(200)).default([]),
       cwd: z.string().min(1).max(32768).optional(),
       timeout_ms: z.number().int().min(100).max(86400000).nullable().default(120000),
       max_output_bytes: z.number().int().min(1024).max(1048576).default(262144),

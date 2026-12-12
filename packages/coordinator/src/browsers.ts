@@ -22,6 +22,7 @@ import type {
 } from './browser-live.ts';
 import {
   browserOpenFailureMessage,
+  sanitizeBrowserDisplayUrl,
   type BrowserPopupNotice,
   type NewWindowRequest,
 } from './browser-diagnostics.ts';
@@ -35,13 +36,18 @@ import {
   captureSmartScreenshot,
   executeBrowserEval,
   executeBrowserStep,
+  getRecipeFallbackGuidance,
+  inspectSendSubmission,
   VIEWPORT_PRESETS,
   type BrowserActionStepInput,
   type BrowserBatchStepOutcome,
   type BrowserEmulateInput,
   type BrowserEvalInput,
   type BrowserScreenshotOptions,
+  type WebAiRecipeFallbackGuidance,
 } from './browser-actions.ts';
+import type { BrowserAttention, WebAiRecipe } from '../../contracts/src/browser-target.ts';
+import { webAiRecipe } from './browser-web-ai-hub.ts';
 import { SharedBrowserProxy, type SharedProxyRegistration } from './browser-shared-proxy.ts';
 import { BrowserDaemonPool, BrowserProfileStore, type BrowserProfileRecord } from './browser-daemon.ts';
 import { diagnoseBrowserLaunchFailure } from './browser-runtime-installer.ts';
@@ -243,6 +249,7 @@ export class Browsers {
   private sharedProxyPromise?: Promise<SharedBrowserProxy>;
   private sharedProxy?: SharedBrowserProxy;
   private daemonPool?: BrowserDaemonPool;
+  private guardedProfiles = new WeakSet<BrowserContext>();
   artifacts: Artifacts;
   db: DatabaseSync;
   constructor(artifacts: Artifacts, db: DatabaseSync, stateDir?: string) {
@@ -288,6 +295,7 @@ export class Browsers {
         profiles: this.profiles,
         proxy,
         stateDir: this.stateDir,
+        acceptDownloads: true,
       });
     }
     return { proxy, pool: this.daemonPool };
@@ -535,6 +543,7 @@ export class Browsers {
         });
         current();
         const context = await browser.newContext({
+          proxy: network.settings(),
           viewport: { width: options.width, height: options.height },
           acceptDownloads: false,
           serviceWorkers: 'block',
@@ -1078,7 +1087,13 @@ export class Browsers {
       if (claimed) {
         claimed.claimedSurface = surface;
       } else if (persistentContext) {
-        // Persistent contexts share one BrowserContext across tabs; install per-page HTTP, WebSocket, and popup guards.
+        // Page routes take precedence, but never see the first request of a popup.
+        // Deny requests without a managed page route, once per shared profile.
+        if (!this.guardedProfiles.has(context)) {
+          await context.route('**/*', route => route.abort());
+          this.guardedProfiles.add(context);
+          current();
+        }
         await page.route('**/*', async (route) => {
           const url = new URL(route.request().url());
           let allowed = url.origin === origin;
@@ -1112,7 +1127,7 @@ export class Browsers {
         page.on('popup', (popup) => {
           const rawHref = popup.url();
           void popup.close().catch(() => {});
-          this.event(surface, 'popup.blocked', { url: rawHref.slice(0, 500) });
+          this.event(surface, 'popup.blocked', { url: sanitizeBrowserDisplayUrl(rawHref) });
         });
       } else {
         await this.installContextGuards(context, page, mode, origin, () => surface, current);
@@ -1172,6 +1187,7 @@ export class Browsers {
       current();
       timing?.mark('goto');
       await surface.interaction.markInitialCommitted();
+      if (!surface.observer.getPendingDialog()) await surface.interaction.checkVerification().catch(() => {});
       current();
       timing?.mark('commit');
       if (p.initial_snapshot !== false) {
@@ -1222,17 +1238,62 @@ export class Browsers {
       await browserClosing?.catch(() => {});
     }
   }
+  resolveWebAiRecipe(
+    host: Host,
+    url: string,
+    needsHumanAttention?: boolean,
+  ): WebAiRecipe | undefined {
+    return webAiRecipe(url, {
+      db: this.db,
+      projectId: host.config.workspace.id,
+      workspaceRoot: host.files?.root,
+      ...(needsHumanAttention !== undefined ? { needsHumanAttention } : {}),
+    });
+  }
+  private resolveSomAnnotateDefault(host: Host, browserId: string): boolean {
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT s.som_annotate_default FROM task_browser_tabs t
+           JOIN task_browser_settings s
+             ON s.project_id=t.project_id AND s.kind=t.kind AND s.target_id=t.target_id
+           WHERE t.browser_id=? AND t.project_id=?`,
+        )
+        .get(browserId, host.config.workspace.id) as { som_annotate_default?: number } | undefined;
+      return Boolean(row?.som_annotate_default);
+    } catch {
+      return false;
+    }
+  }
+  resolveSendConfirmation(
+    host: Host,
+    id: string,
+    confirmationId: string,
+    decision: 'approve' | 'reject',
+  ) {
+    return this.get(host, id).interaction.resolveSendConfirmation(confirmationId, decision);
+  }
+  async closeProfile(profileId: string): Promise<void> {
+    await this.daemonPool?.closeProfile(profileId);
+  }
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     const parsed = snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
     surface.interaction.observe(actor);
     const observed = surface.interaction.state();
-    const maxText = parsed.max_text_chars ?? (parsed.detail === 'compact' ? 6000 : 60000);
-    const maxElements = parsed.max_elements ?? (parsed.detail === 'compact' ? 30 : 100);
+    const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
+    const pageUrl = surface.page.url();
+    const initialRecipe = this.resolveWebAiRecipe(host, pageUrl, Boolean(observed.attention));
+    const isWebAi = Boolean(initialRecipe);
+    const defaultMaxText = effectiveDetail === 'full' ? 60000 : isWebAi ? 2800 : 4000;
+    const defaultMaxElements = effectiveDetail === 'full' ? 100 : isWebAi ? 24 : 25;
+    const maxText = parsed.max_text_chars ?? defaultMaxText;
+    const maxElements = parsed.max_elements ?? defaultMaxElements;
     const docEpoch = observed.doc_epoch ?? surface.interaction.getDocEpoch();
     const buildDialogSnapshot = (pendingDialog: NonNullable<ReturnType<BrowserObserver['getPendingDialog']>>) => {
       const diagnostics: BrowserDiagnosticsSummary = surface.observer.snapshot(parsed.diag_after);
       const currentState = surface.interaction.state();
+      const recipe = this.resolveWebAiRecipe(host, surface.page.url(), Boolean(currentState.attention));
       return {
         browser_id: id,
         project_id: host.config.workspace.id,
@@ -1245,7 +1306,9 @@ export class Browsers {
         viewport_epoch: observed.viewport_epoch,
         page_changed: observed.page_revision !== currentState.page_revision,
         control: currentState,
-        detail: parsed.detail,
+        ...(currentState.attention ? { attention: currentState.attention } : {}),
+        ...(recipe ? { web_ai_recipe: recipe } : {}),
+        detail: effectiveDetail,
         ...(parsed.selector === undefined ? {} : { selector: parsed.selector }),
         tree: `[pending ${pendingDialog.type} dialog] ${pendingDialog.message}`,
         tree_truncated: false,
@@ -1271,7 +1334,7 @@ export class Browsers {
     });
     const captureRace = surface.ax
       .capture(surface.page, docEpoch, {
-        detail: parsed.detail,
+        detail: effectiveDetail,
         selector: parsed.selector,
         max_text_chars: maxText,
         max_elements: maxElements,
@@ -1295,6 +1358,8 @@ export class Browsers {
     const axSnap: BrowserAxSnapshotResult = outcome.snap;
     const diagnostics: BrowserDiagnosticsSummary = surface.observer.snapshot(parsed.diag_after);
     const currentState = surface.interaction.state();
+    const recipe = this.resolveWebAiRecipe(host, axSnap.url, Boolean(currentState.attention));
+    const trimmed = axSnap.text_truncated || axSnap.tree_truncated || axSnap.elements_truncated;
     return {
       browser_id: id,
       project_id: host.config.workspace.id,
@@ -1307,7 +1372,9 @@ export class Browsers {
       viewport_epoch: observed.viewport_epoch,
       page_changed: observed.page_revision !== currentState.page_revision,
       control: currentState,
-      detail: parsed.detail,
+      ...(currentState.attention ? { attention: currentState.attention } : {}),
+      ...(recipe ? { web_ai_recipe: recipe } : {}),
+      detail: effectiveDetail,
       ...(parsed.selector === undefined ? {} : { selector: parsed.selector }),
       tree: axSnap.tree,
       tree_truncated: axSnap.tree_truncated,
@@ -1320,6 +1387,11 @@ export class Browsers {
       text_truncated: axSnap.text_truncated,
       elements: axSnap.elements,
       elements_truncated: axSnap.elements_truncated,
+      ...(trimmed
+        ? {
+            truncation_hint: `Snapshot trimmed for ${isWebAi ? 'web_ai_hub' : effectiveDetail} context budget (max_text_chars=${maxText}, max_elements=${maxElements}). Pass diff:true, selector, detail:"full", or explicit limits to inspect more.`,
+          }
+        : {}),
       diagnostics,
       pending_dialog: diagnostics.pending_dialog,
       ...(parsed.events_after === undefined
@@ -1345,7 +1417,10 @@ export class Browsers {
         );
       }
     });
-    return this.snapshot(host, id, options);
+    return this.snapshot(host, id, {
+      ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+      ...options,
+    });
   }
   /** Observe a rejected action for the next model decision; never replay a mutation. */
   async withPreflightRecovery<T>(
@@ -1357,8 +1432,9 @@ export class Browsers {
   ): Promise<T> {
     try { return await work(); }
     catch (error) {
+      const recipeFallback = error instanceof CrossnodeError ? getRecipeFallbackGuidance(error) : undefined;
       if (!(error instanceof CrossnodeError) ||
-          !['BROWSER_PAGE_CHANGED', 'BROWSER_SNAPSHOT_REQUIRED'].includes(error.code) ||
+          (!['BROWSER_PAGE_CHANGED', 'BROWSER_SNAPSHOT_REQUIRED'].includes(error.code) && !recipeFallback) ||
           requestErrorOutcome(error) !== 'rejected') throw error;
       try {
         authorize();
@@ -1368,6 +1444,7 @@ export class Browsers {
           expected_revision: actor?.expected_revision ?? null,
           current_revision: state.page_revision,
           next_action: state.mode === 'agent' ? 'read_snapshot' : 'wait_for_owner',
+          ...(recipeFallback ? { snapshot: { recipe_fallback_guidance: recipeFallback } } : {}),
         };
         if (state.mode === 'agent') {
           try {
@@ -1379,7 +1456,9 @@ export class Browsers {
             recovery.current_revision = current.page_revision;
             recovery.next_action = current.mode !== 'agent' ? 'wait_for_owner'
               : snapshot.page_changed ? 'read_snapshot' : 'review_snapshot';
-            recovery.snapshot = snapshot;
+            recovery.snapshot = recipeFallback
+              ? { ...snapshot, recipe_fallback_guidance: recipeFallback }
+              : snapshot;
           } catch {
             // Failed reads must not replace the known no-effect operation outcome.
           }
@@ -1401,17 +1480,72 @@ export class Browsers {
   ) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
-    const runWork = async () => {
-      await executeBrowserStep(
-        {
-          page: surface.page,
-          ax: surface.ax,
-          observer: surface.observer,
-          docEpoch: () => surface.interaction.getDocEpoch(),
-          uploadRoot: host.config.workspace.root,
+    const result: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> & {
+      downloads?: import('./browser-observer.ts').BrowserDownloadEntry[];
+      blocked_for_confirmation?: boolean;
+      action_executed?: boolean;
+      attention?: BrowserAttention;
+    } = {};
+    let blockedAttention: Extract<BrowserAttention, { reason: 'send_confirmation_required' }> | undefined;
+    const resolveDownloadFiles = actor ? actor.resolveDownloadFiles : async () => host.files;
+    const runWork = async (epoch = surface.interaction.state().control_epoch) => {
+      const recipe = this.resolveWebAiRecipe(host, surface.page.url());
+      if (actor) {
+        if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(p.action)) {
+          surface.interaction.clearApprovedSend();
+        }
+        const currentDocEpoch = surface.interaction.getDocEpoch();
+        if (recipe?.send_confirmation_required) {
+          const inspection = await inspectSendSubmission(
+            surface.page,
+            surface.ax,
+            currentDocEpoch,
+            p,
+            recipe,
+          );
+          if (inspection.isSend && !surface.interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+            blockedAttention = surface.interaction.requestSendConfirmation({
+              site: recipe.site,
+              url: surface.page.url(),
+              action: p.action,
+              summary: inspection.summary,
+              prompt_preview: inspection.promptPreview,
+              doc_epoch: currentDocEpoch,
+              target_selector: p.selector,
+              target_ref: p.ref,
+            });
+            result.blocked_for_confirmation = true;
+            result.action_executed = false;
+            result.attention = blockedAttention;
+            return;
+          }
+        }
+      }
+      const captured = await surface.observer.withDownloadCapture(
+        resolveDownloadFiles,
+        () => {
+          surface.interaction.assertAutomation(epoch);
+          actor?.before_action?.();
         },
-        p,
+        async () =>
+          executeBrowserStep(
+            {
+              page: surface.page,
+              ax: surface.ax,
+              observer: surface.observer,
+              docEpoch: () => surface.interaction.getDocEpoch(),
+              files: host.files,
+              resolveUploadFiles: actor?.resolveUploadFiles,
+              beforeUpload: actor?.before_action,
+              onUpload: progress => surface.interaction.setUpload(progress),
+              assertControl: () => surface.interaction.assertAutomation(epoch),
+              ...(recipe ? { webAiRecipe: recipe } : {}),
+            },
+            p,
+          ),
       );
+      Object.assign(result, captured.value);
+      if (captured.downloads.length > 0) result.downloads = captured.downloads;
       this.event(surface, 'action.' + p.action, {
         ...(p.ref ? { ref: p.ref } : {}),
         ...(p.selector ? { selector: p.selector } : {}),
@@ -1424,8 +1558,45 @@ export class Browsers {
     } else {
       await surface.interaction.runAction(actor, runWork);
     }
+    const postOptions: BrowserSnapshotOptions = {
+      ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+      ...(p.wait_state === 'stable' ? { diff: true } : {}),
+      ...options,
+    };
+    if (blockedAttention) {
+      const current = surface.interaction.state();
+      const recipe = this.resolveWebAiRecipe(host, surface.page.url(), true);
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        url: surface.page.url(),
+        navigation_mode: surface.navigation_mode,
+        title: current.title,
+        snapshot_id: 0,
+        ...result,
+        ...(recipe ? { web_ai_recipe: recipe } : {}),
+        page_revision: current.page_revision,
+        doc_epoch: current.doc_epoch,
+        viewport_epoch: current.viewport_epoch,
+        page_changed: false,
+        control: current,
+        detail: postOptions.detail ?? 'compact',
+        tree: '',
+        tree_truncated: false,
+        diff_applied: false,
+        text: '',
+        truncated: false,
+        text_truncated: false,
+        elements: [],
+        elements_truncated: false,
+        diagnostics: surface.observer.snapshot(options.diag_after),
+        pending_dialog: surface.observer.getPendingDialog(),
+        execution_node_id: host.config.node_id,
+      };
+    }
     try {
-      return await this.snapshot(host, id, options);
+      const snapshot = await this.snapshot(host, id, postOptions);
+      return { ...snapshot, ...result };
     } catch (error) {
       const current = surface.interaction.state();
       return {
@@ -1435,6 +1606,7 @@ export class Browsers {
         navigation_mode: surface.navigation_mode,
         title: current.title,
         snapshot_id: 0,
+        ...result,
         action_succeeded: true,
         snapshot_error: error instanceof Error ? error.message : String(error),
         page_revision: current.page_revision,
@@ -1469,7 +1641,11 @@ export class Browsers {
     const stopOnError = input.stop_on_error !== false;
     const outcomes: BrowserBatchStepOutcome[] = [];
     let halted = false;
-    const batchDeadline = Date.now() + 60_000;
+    let blockedAttention: Extract<BrowserAttention, { reason: 'send_confirmation_required' }> | undefined;
+    let lastRecipeFallbackGuidance: WebAiRecipeFallbackGuidance | undefined;
+    const batchDeadline = Date.now() + (input.steps.some(step => step.wait_state === 'stable' || (step.timeout_ms ?? 0) > 60_000) ? 120_000 : 60_000);
+    const resolveDownloadFiles = actor ? actor.resolveDownloadFiles : async () => host.files;
+    const batchDownloads: import('./browser-observer.ts').BrowserDownloadEntry[] = [];
     await surface.interaction.runAction(actor, async (controlEpoch) => {
       const initialDocEpoch = surface.interaction.getDocEpoch();
       for (let index = 0; index < input.steps.length; index++) {
@@ -1477,10 +1653,12 @@ export class Browsers {
         const started = Date.now();
         try {
           if (Date.now() > batchDeadline) {
-            fail('TIMEOUT', 'browser_batch exceeded overall 60s execution deadline.');
+            fail('TIMEOUT', 'browser_batch exceeded its execution deadline.');
           }
           // Re-check owner takeover and session authorization before EVERY step.
-          surface.interaction.assertAgentControl(actor, controlEpoch);
+          if (index && step.action !== 'dialog') await surface.interaction.checkVerification();
+          // runAction already fenced the caller's initial revision, then advanced it.
+          surface.interaction.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
           // If a previous step caused a full document navigation, fence stale selector/point targeting.
           const currentDocEpoch = surface.interaction.getDocEpoch();
           if (
@@ -1494,20 +1672,75 @@ export class Browsers {
               'The page navigated mid-batch; take a fresh snapshot before targeting elements by selector or coordinates.',
             );
           }
-          await executeBrowserStep(
-            {
-              page: surface.page,
-              ax: surface.ax,
-              observer: surface.observer,
-              docEpoch: () => surface.interaction.getDocEpoch(),
-              uploadRoot: host.config.workspace.root,
+          const recipe = this.resolveWebAiRecipe(host, surface.page.url());
+          if (actor) {
+            if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(step.action)) {
+              surface.interaction.clearApprovedSend();
+            }
+            if (recipe?.send_confirmation_required) {
+              const inspection = await inspectSendSubmission(
+                surface.page,
+                surface.ax,
+                currentDocEpoch,
+                step,
+                recipe,
+              );
+              if (inspection.isSend && !surface.interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+                blockedAttention = surface.interaction.requestSendConfirmation({
+                  site: recipe.site,
+                  url: surface.page.url(),
+                  action: step.action,
+                  summary: inspection.summary,
+                  prompt_preview: inspection.promptPreview,
+                  doc_epoch: currentDocEpoch,
+                  target_selector: step.selector,
+                  target_ref: step.ref,
+                });
+                outcomes.push({
+                  index,
+                  action: step.action,
+                  status: 'failed',
+                  duration_ms: Date.now() - started,
+                  error: {
+                    code: 'SEND_CONFIRMATION_REQUIRED',
+                    message: 'Paused before sending on high-risk site; waiting for owner confirmation.',
+                  },
+                });
+                halted = true;
+                break;
+              }
+            }
+          }
+          const captured = await surface.observer.withDownloadCapture(
+            resolveDownloadFiles,
+            () => {
+              surface.interaction.assertAutomation(controlEpoch);
+              actor?.before_action?.();
             },
-            step,
+            async () =>
+              executeBrowserStep(
+                {
+                  page: surface.page,
+                  ax: surface.ax,
+                  observer: surface.observer,
+                  docEpoch: () => surface.interaction.getDocEpoch(),
+                  files: host.files,
+                  resolveUploadFiles: actor?.resolveUploadFiles,
+                  beforeUpload: actor?.before_action,
+                  onUpload: progress => surface.interaction.setUpload(progress),
+                  assertControl: () => surface.interaction.assertAutomation(controlEpoch),
+                  ...(recipe ? { webAiRecipe: recipe } : {}),
+                },
+                { ...step, timeout_ms: Math.min(step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5000), Math.max(1, batchDeadline - Date.now())) },
+              ),
           );
+          const result = captured.value;
+          if (captured.downloads.length > 0) batchDownloads.push(...captured.downloads);
           outcomes.push({
             index,
             action: step.action,
             status: 'succeeded',
+            ...result,
             duration_ms: Date.now() - started,
           });
           this.event(surface, 'action.' + step.action, {
@@ -1519,12 +1752,15 @@ export class Browsers {
         } catch (error) {
           const code = error instanceof CrossnodeError ? error.code : 'BROWSER_EFFECT_UNKNOWN';
           const message = error instanceof Error ? error.message : String(error);
+          const fallbackGuidance = getRecipeFallbackGuidance(error);
+          if (fallbackGuidance) lastRecipeFallbackGuidance = fallbackGuidance;
           outcomes.push({
             index,
             action: step.action,
             status: 'failed',
             duration_ms: Date.now() - started,
             error: { code, message },
+            ...(fallbackGuidance ? { recipe_fallback_guidance: fallbackGuidance } : {}),
           });
           const mustHalt =
             stopOnError ||
@@ -1540,7 +1776,12 @@ export class Browsers {
         }
       }
     });
-    const snapshot = await this.snapshot(host, id, options).catch(() => null);
+    const batchSnapshotOpts: BrowserSnapshotOptions = {
+      ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+      ...(input.steps.some(step => step.wait_state === 'stable') ? { diff: true } : {}),
+      ...options,
+    };
+    const snapshot = await this.snapshot(host, id, batchSnapshotOpts).catch(() => null);
     return {
       ...(snapshot ?? {
         browser_id: id,
@@ -1550,6 +1791,17 @@ export class Browsers {
         doc_epoch: surface.interaction.getDocEpoch(),
         control: surface.interaction.state(),
       }),
+      ...(blockedAttention
+        ? {
+            blocked_for_confirmation: true,
+            action_executed: outcomes.some((o) => o.status === 'succeeded'),
+            attention: blockedAttention,
+          }
+        : {}),
+      ...(batchDownloads.length > 0 ? { downloads: batchDownloads } : {}),
+      ...(lastRecipeFallbackGuidance
+        ? { recipe_fallback_guidance: lastRecipeFallbackGuidance }
+        : {}),
       batch: {
         total_steps: input.steps.length,
         executed_steps: outcomes.length,
@@ -1568,6 +1820,12 @@ export class Browsers {
   ) {
     const surface = this.get(host, id);
     const result = await surface.interaction.runAction(actor, async () => {
+      if (actor && this.resolveWebAiRecipe(host, surface.page.url())?.send_confirmation_required) {
+        fail(
+          'SCOPE_DENIED',
+          'browser_eval is disabled on send-confirmation-guarded Web AI sites; use browser_snapshot and browser_action.',
+        );
+      }
       return executeBrowserEval(surface.page, input, surface.observer);
     });
     const state = surface.interaction.state();
@@ -1746,6 +2004,7 @@ export class Browsers {
     created_at: string;
     mime_type: 'image/png' | 'image/jpeg';
     compressed?: boolean;
+    annotate_refs?: boolean;
     viewport: { width: number; height: number };
     url: string;
     page_revision: number;
@@ -1758,8 +2017,16 @@ export class Browsers {
     surface.interaction.observe(actor);
     const observed = surface.interaction.state();
     const MAX_BYTES = 1024 * 1024;
+    const effectiveAnnotateRefs =
+      options.annotate_refs !== undefined
+        ? Boolean(options.annotate_refs)
+        : this.resolveSomAnnotateDefault(host, id);
+    const effectiveOptions: BrowserScreenshotOptions =
+      effectiveAnnotateRefs !== options.annotate_refs
+        ? { ...options, annotate_refs: effectiveAnnotateRefs }
+        : options;
     const useSmart =
-      Boolean(options.full_page || options.ref || options.selector || options.format || options.quality);
+      Boolean(effectiveOptions.annotate_refs || effectiveOptions.full_page || effectiveOptions.ref || effectiveOptions.selector || effectiveOptions.format || effectiveOptions.quality);
     let bytes: Buffer;
     let mimeType: 'image/png' | 'image/jpeg' = 'image/png';
     let compressed = false;
@@ -1769,7 +2036,7 @@ export class Browsers {
         surface.page,
         surface.ax,
         docEpoch,
-        options,
+        effectiveOptions,
         MAX_BYTES,
       );
       bytes = captured.bytes;
@@ -1796,6 +2063,7 @@ export class Browsers {
       ...artifact,
       mime_type: mimeType,
       compressed,
+      annotate_refs: effectiveAnnotateRefs,
       viewport: { width: observed.width, height: observed.height },
       url: surface.page.url(),
       page_revision: observed.page_revision,

@@ -1,9 +1,21 @@
-import { realpathSync, statSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
+import { Files } from '../../p0-host/src/files.ts';
+import { maxAttachmentBytes } from './artifacts.ts';
+import type { BrowserUploadProgress, WebAiRecipe } from '../../contracts/src/browser-target.ts';
 import path from 'node:path';
 import type { CDPSession, ElementHandle, Locator, Page } from 'playwright-core';
 import { CrossnodeError, fail } from '../../contracts/src/index.ts';
+import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { BrowserAxTracker } from './browser-ax.ts';
 import type { BrowserObserver } from './browser-observer.ts';
+import {
+  buildWebAiRecipeFallbackGuidance,
+  matchWebAiRecipeField,
+  splitTopLevelSelectorList,
+  type WebAiRecipeFallbackGuidance,
+  type WebAiRecipeSelectorField,
+} from './browser-web-ai-hub.ts';
+export type { WebAiRecipeFallbackGuidance };
 
 export type BrowserActionKind =
   | 'click'
@@ -18,6 +30,7 @@ export type BrowserActionKind =
   | 'scroll'
   | 'drag'
   | 'upload'
+  | 'drop_files'
   | 'dialog'
   | 'wait_for';
 
@@ -39,10 +52,13 @@ export interface BrowserActionStepInput {
   delta_x?: number;
   delta_y?: number;
   paths?: string[];
+  upload_mode?: 'auto' | 'input' | 'file_chooser' | 'drop' | 'paste';
+  stable_ms?: number;
+  stop_selector?: string;
   accept?: boolean;
   wait_text?: string;
   wait_url?: string;
-  wait_state?: 'visible' | 'hidden' | 'attached' | 'detached' | 'network_idle';
+  wait_state?: 'visible' | 'hidden' | 'attached' | 'detached' | 'network_idle' | 'stable';
   timeout_ms?: number;
 }
 
@@ -53,6 +69,13 @@ export interface BrowserActionExecutionContext {
   docEpoch: () => number;
   /** Optional workspace root restricting `upload` paths to project files. */
   uploadRoot?: string;
+  files?: Files;
+  resolveUploadFiles?: () => Promise<Files>;
+  beforeUpload?: () => void;
+  onUpload?: (progress: BrowserUploadProgress) => void;
+  assertControl?: () => void;
+  /** Active Web AI Hub recipe when operating on a recognized Web AI Hub page. */
+  webAiRecipe?: WebAiRecipe;
 }
 
 export interface BrowserBatchStepOutcome {
@@ -60,7 +83,10 @@ export interface BrowserBatchStepOutcome {
   action: BrowserActionKind;
   status: 'succeeded' | 'failed';
   duration_ms: number;
+  final_text?: string;
+  final_text_truncated?: boolean;
   error?: { code: string; message: string };
+  recipe_fallback_guidance?: WebAiRecipeFallbackGuidance;
 }
 
 export interface BrowserEvalInput {
@@ -77,6 +103,7 @@ export interface BrowserEvalResult {
 
 export interface BrowserScreenshotOptions {
   full_page?: boolean;
+  annotate_refs?: boolean;
   ref?: string;
   selector?: string;
   format?: 'auto' | 'png' | 'jpeg';
@@ -115,6 +142,161 @@ type ResolvedTarget =
   | { kind: 'locator'; locator: Locator }
   | { kind: 'point'; point: { x: number; y: number } };
 
+const recipeFallbackMap = new WeakMap<object, WebAiRecipeFallbackGuidance>();
+
+function attachRecipeFallbackGuidance(
+  error: CrossnodeError,
+  guidance: WebAiRecipeFallbackGuidance,
+): void {
+  recipeFallbackMap.set(error, guidance);
+  Object.defineProperty(error, 'recipe_fallback_guidance', {
+    value: guidance,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+export function getRecipeFallbackGuidance(error: unknown): WebAiRecipeFallbackGuidance | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  return (
+    recipeFallbackMap.get(error) ??
+    ((error as { recipe_fallback_guidance?: WebAiRecipeFallbackGuidance }).recipe_fallback_guidance)
+  );
+}
+
+function failWithRecipeFallback(
+  recipe: WebAiRecipe,
+  attemptedSelector: string,
+  matchedField: WebAiRecipeSelectorField | null,
+  reason: 'no_matching_element' | 'only_hidden_elements',
+  code = 'ELEMENT_NOT_ACTIONABLE',
+): never {
+  const guidance = buildWebAiRecipeFallbackGuidance({
+    recipe,
+    attemptedSelector,
+    matchedField,
+    reason,
+  });
+  const detail =
+    reason === 'only_hidden_elements'
+      ? `Matched elements on ${recipe.site} are all hidden/non-actionable`
+      : `No visible element matched selector on ${recipe.site}`;
+  const fieldTag = matchedField ? ` (recipe.${matchedField})` : '';
+  const error = new CrossnodeError(
+    code,
+    `${detail}${fieldTag}: "${attemptedSelector.slice(0, 160)}". ` +
+      `Call browser_snapshot and target the element by ref (e.g. ref: "e4") instead of retrying CSS selectors, ` +
+      `or ask the owner to update the selector in Center Stage -> Web AI Hub Recipe Editor.`,
+  );
+  markRequestRejected(error);
+  attachRecipeFallbackGuidance(error, guidance);
+  throw error;
+}
+
+async function isLocatorVisible(loc: Locator): Promise<boolean> {
+  if (typeof loc.isVisible !== 'function') return true;
+  try {
+    return await loc.isVisible();
+  } catch {
+    return false;
+  }
+}
+
+async function hasVisibleSelectorMatch(page: Page, selector: string): Promise<boolean> {
+  for (const candidate of splitTopLevelSelectorList(selector)) {
+    const loc = page.locator(candidate);
+    if (typeof loc.count !== 'function') {
+      if (await isLocatorVisible(typeof loc.first === 'function' ? loc.first() : loc)) return true;
+      continue;
+    }
+    let count = 0;
+    try {
+      count = await loc.count();
+    } catch {
+      continue;
+    }
+    if (count <= 0) continue;
+    if (count === 1 || typeof loc.nth !== 'function') {
+      if (await isLocatorVisible(typeof loc.first === 'function' ? loc.first() : loc)) return true;
+      continue;
+    }
+    const maxProbe = Math.min(count, 8);
+    for (let i = 0; i < maxProbe; i++) {
+      if (await isLocatorVisible(loc.nth(i))) return true;
+    }
+  }
+  return false;
+}
+
+async function resolveVisibleWebAiLocator(
+  page: Page,
+  selector: string,
+  field: WebAiRecipeSelectorField | null,
+): Promise<{ locator: Locator | null; totalAttached: number }> {
+  const candidates = splitTopLevelSelectorList(selector);
+  if (candidates.length === 0) {
+    fail('INVALID_REQUEST', 'Invalid element selector.');
+  }
+  let totalAttached = 0;
+  let fallbackFileInput: Locator | null = null;
+  for (const candidate of candidates) {
+    const candLoc = page.locator(candidate);
+    if (typeof candLoc.count !== 'function') {
+      const target = typeof candLoc.first === 'function' ? candLoc.first() : candLoc;
+      if (await isLocatorVisible(target)) {
+        return { locator: target, totalAttached: totalAttached + 1 };
+      }
+      continue;
+    }
+    let candCount: number;
+    try {
+      candCount = await candLoc.count();
+    } catch {
+      fail('INVALID_REQUEST', 'Invalid element selector.');
+    }
+    if (candCount <= 0) continue;
+    totalAttached += candCount;
+    if (
+      field === 'upload' &&
+      !fallbackFileInput &&
+      /input\s*\[\s*type\s*=\s*["']?file["']?\s*\]/i.test(candidate)
+    ) {
+      fallbackFileInput =
+        candCount === 1 || typeof candLoc.first !== 'function' ? candLoc : candLoc.first();
+    }
+    if (candCount === 1) {
+      if (await isLocatorVisible(candLoc)) {
+        return { locator: candLoc, totalAttached };
+      }
+      continue;
+    }
+    if (typeof candLoc.nth === 'function') {
+      if (field === 'response') {
+        for (let i = candCount - 1; i >= 0; i--) {
+          const nth = candLoc.nth(i);
+          if (await isLocatorVisible(nth)) {
+            return { locator: nth, totalAttached };
+          }
+        }
+      } else {
+        const maxProbe = Math.min(candCount, 12);
+        for (let i = 0; i < maxProbe; i++) {
+          const nth = candLoc.nth(i);
+          if (await isLocatorVisible(nth)) {
+            return { locator: nth, totalAttached };
+          }
+        }
+      }
+    } else if (typeof candLoc.first === 'function' && (await isLocatorVisible(candLoc.first()))) {
+      return { locator: candLoc.first(), totalAttached };
+    }
+  }
+  if (fallbackFileInput) {
+    return { locator: fallbackFileInput, totalAttached };
+  }
+  return { locator: null, totalAttached };
+}
+
 async function resolveTarget(
   ctx: BrowserActionExecutionContext,
   spec: { ref?: string; selector?: string; point?: { x: number; y: number } },
@@ -134,12 +316,32 @@ async function resolveTarget(
     );
   }
   if (spec.selector) {
+    const matchedRecipe = ctx.webAiRecipe ? matchWebAiRecipeField(ctx.webAiRecipe, spec.selector) : null;
+    if (matchedRecipe && ctx.webAiRecipe) {
+      const { locator: visibleLoc, totalAttached } = await resolveVisibleWebAiLocator(
+        ctx.page,
+        spec.selector,
+        matchedRecipe.field,
+      );
+      if (visibleLoc) {
+        return { kind: 'locator', locator: visibleLoc };
+      }
+      failWithRecipeFallback(
+        ctx.webAiRecipe,
+        spec.selector,
+        matchedRecipe.field,
+        totalAttached > 0 ? 'only_hidden_elements' : 'no_matching_element',
+      );
+    }
     const locator = ctx.page.locator(spec.selector);
     let count: number;
     try {
       count = await locator.count();
     } catch {
       fail('INVALID_REQUEST', 'Invalid element selector.');
+    }
+    if (count === 0 && ctx.webAiRecipe) {
+      failWithRecipeFallback(ctx.webAiRecipe, spec.selector, null, 'no_matching_element');
     }
     if (count !== 1) {
       fail('INVALID_REQUEST', 'Use a selector matching exactly one element.');
@@ -189,8 +391,14 @@ function classifyActionFailure(error: unknown, dispatched: boolean): never {
   const message = error instanceof Error ? error.message : String(error);
   const performedAction = /performing\s+\S+\s+action/i.test(message);
   if (!dispatched || !performedAction) {
+    if (/not attached|detached/i.test(message)) {
+      fail('ELEMENT_NOT_ACTIONABLE', `${message.slice(0, 320)} Take a fresh browser_snapshot to refresh element refs.`);
+    }
+    if (/intercepts pointer events|obscured|covered/i.test(message)) {
+      fail('ELEMENT_NOT_ACTIONABLE', `${message.slice(0, 320)} Scroll the target clear of sticky headers or dismiss covering overlays first.`);
+    }
     if (
-      /not attached|detached|Element is not visible|outside of the viewport|not enabled|disabled|Element is not an <input>|Element is not a <select>|Cannot select option|not a checkbox|not a radio/i.test(
+      /Element is not visible|outside of the viewport|not enabled|disabled|Element is not an <input>|Element is not a <select>|Cannot select option|not a checkbox|not a radio/i.test(
         message,
       )
     ) {
@@ -211,54 +419,277 @@ function classifyActionFailure(error: unknown, dispatched: boolean): never {
 
 const SECRET_UPLOAD_BASENAME_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa))|\.(?:pem|key|p12|pfx)$/i;
 
-function isOutsideRoot(root: string, candidate: string): boolean {
-  const rel = path.relative(root, candidate);
-  return rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+async function resolveUploadPaths(ctx: BrowserActionExecutionContext, paths: string[] = []) {
+  const files = ctx.resolveUploadFiles ? await ctx.resolveUploadFiles()
+    : ctx.files ?? (ctx.uploadRoot && await Files.open(ctx.uploadRoot));
+  if (!files) fail('SCOPE_DENIED', 'File uploads require a workspace.');
+  const result: string[] = [];
+  for (const raw of paths) {
+    const relative = path.isAbsolute(raw) ? path.relative(files.root, raw) : raw;
+    if (SECRET_UPLOAD_BASENAME_RE.test(path.basename(relative.replaceAll('\\', '/'))))
+      fail('SCOPE_DENIED', 'Uploading secret credential or .env files is blocked.');
+    // Reuse the P0 exclusion, root identity, junction, hardlink and traversal checks.
+    const filename = await files.resolve(relative);
+    const stats = await lstat(filename);
+    if (!stats.isFile() || stats.nlink !== 1)
+      fail('INVALID_REQUEST', 'Uploads require regular workspace files.');
+    if (stats.size > maxAttachmentBytes) fail('OUTPUT_LIMIT', 'File exceeds the attachment size limit.');
+    result.push(filename);
+  }
+  return result;
 }
 
-function resolveUploadPaths(paths: string[] | undefined, uploadRoot?: string): string[] {
-  if (!paths || paths.length === 0) return [];
-  const lexicalRoot = uploadRoot ? path.resolve(uploadRoot) : undefined;
-  let realRoot = lexicalRoot;
-  if (lexicalRoot) {
-    try {
-      realRoot = realpathSync(lexicalRoot);
-    } catch {
-      realRoot = lexicalRoot;
-    }
+async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActionStepInput, timeout: number) {
+  const epoch = ctx.docEpoch();
+  const assertCurrent = () => {
+    ctx.assertControl?.();
+    ctx.beforeUpload?.();
+    if (ctx.docEpoch() !== epoch) fail('BROWSER_PAGE_CHANGED', 'Upload target changed while preparing the files.');
+  };
+  const paths = await resolveUploadPaths(ctx, step.paths);
+  const recheckPaths = async () => {
+    assertCurrent();
+    const checked = await resolveUploadPaths(ctx, step.paths);
+    assertCurrent();
+    if (checked.some((file, index) => file !== paths[index]))
+      fail('SCOPE_DENIED', 'The upload workspace changed during the action.');
+    return checked;
+  };
+  const progress = (state: BrowserUploadProgress['state']) =>
+    ctx.onUpload?.({ state, files: paths.map(p => path.basename(p)), total: paths.length });
+  const mode = step.action === 'drop_files' && (!step.upload_mode || step.upload_mode === 'auto')
+    ? 'drop' : step.upload_mode ?? 'auto';
+  if (!paths.length && (step.action === 'drop_files' || mode === 'drop' || mode === 'paste'))
+    fail('INVALID_REQUEST', 'Provide at least one path to drop or paste.');
+  const target = await resolveTarget(ctx, step.ref || step.selector || step.point ? step : {
+    selector: mode === 'drop' || mode === 'paste' ? 'body' : 'input[type=file]',
+  }, true);
+  let handle: ElementHandle<Element> | null;
+  if (target.kind === 'point') {
+    const hit = await ctx.page.evaluateHandle(({ x, y }) => document.elementFromPoint(x, y), target.point);
+    handle = hit.asElement();
+    if (!handle) await hit.dispose();
+  } else {
+    handle = target.kind === 'element' ? target.handle : await target.locator.elementHandle({ timeout });
   }
-  return paths.map((raw) => {
-    const resolved = path.isAbsolute(raw)
-      ? path.resolve(raw)
-      : lexicalRoot
-        ? path.resolve(lexicalRoot, raw)
-        : path.resolve(raw);
-    if (lexicalRoot && isOutsideRoot(lexicalRoot, resolved)) {
-      fail('SCOPE_DENIED', 'Browser file upload paths must stay inside the workspace root.');
+  if (!handle) fail('ELEMENT_NOT_ACTIONABLE', 'Missing upload target.');
+  progress('uploading');
+  try {
+    assertCurrent();
+    if (mode === 'auto' || mode === 'input') {
+      const input = await handle.evaluateHandle(el => {
+        if (el.matches('input[type=file]')) return el;
+        const label = el.closest('label');
+        if (label?.control?.matches('input[type=file]')) return label.control;
+        const matches = el.querySelectorAll('input[type=file]');
+        if (matches.length === 1) return matches[0]!;
+        if (el.matches('button, [role=button], label')) {
+          const siblings = el.parentElement?.querySelectorAll('input[type=file]');
+          if (siblings?.length === 1 && el.parentElement !== document.body) return siblings[0]!;
+        }
+        return null;
+      });
+      try {
+        const field = input.asElement();
+        if (field) {
+          await field.setInputFiles(await recheckPaths(), { timeout });
+          progress('done');
+          return;
+        }
+      } finally {
+        await input.dispose().catch(() => {});
+      }
+      if (mode === 'input') fail('ELEMENT_NOT_ACTIONABLE', 'No unique input[type=file] at target.');
     }
-    let stats;
-    try {
-      stats = statSync(resolved);
-    } catch {
-      fail('NOT_FOUND', `Upload file does not exist: ${path.basename(resolved)}`);
+    const chooser = mode === 'file_chooser' || (mode === 'auto' &&
+      await handle.evaluate(el => Boolean(el.closest('button,[role=button],label,input[type=button]'))));
+    if (chooser) {
+      assertCurrent();
+      // Attach before clicking. Never retry an ambiguous click by sending a second drop.
+      const [picker] = await Promise.all([
+        ctx.page.waitForEvent('filechooser', { timeout }),
+        handle.click({ timeout }),
+      ]);
+      await picker.setFiles(await recheckPaths(), { timeout });
+    } else {
+      if (!paths.length) fail('INVALID_REQUEST', 'Provide paths for a drop zone.');
+      const paste = mode === 'paste' || (mode === 'auto' && await handle.evaluate(el =>
+        (el instanceof HTMLElement && el.isContentEditable) || el.matches('textarea, input[type=text]')));
+      // Let Chromium read the authorized paths as native File blobs. No base64 expansion,
+      // clipboard access, or temporary DOM insertion, including for large videos.
+      const staging = await handle.evaluateHandle(el => {
+        const input = el.ownerDocument.createElement('input');
+        input.type = 'file';
+        input.multiple = true;
+        return input;
+      });
+      try {
+        await staging.setInputFiles(await recheckPaths(), { timeout });
+        assertCurrent();
+        await handle.evaluate((el, { input, paste, count }) => {
+          if (!el.isConnected || input.files?.length !== count) throw Error('Upload target detached.');
+          const data = new DataTransfer();
+          const types: Record<string, string> = {
+            jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+            gif: 'image/gif', avif: 'image/avif', svg: 'image/svg+xml', heic: 'image/heic',
+            pdf: 'application/pdf', md: 'text/markdown', txt: 'text/plain', csv: 'text/csv',
+            json: 'application/json', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+            mp3: 'audio/mpeg', wav: 'audio/wav', zip: 'application/zip',
+            docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+          };
+          for (const file of Array.from(input.files)) {
+            data.items.add(new File([file], file.name, {
+              type: types[file.name.split('.').pop()!.toLowerCase()] || file.type || 'application/octet-stream',
+              lastModified: file.lastModified,
+            }));
+          }
+          const init = { bubbles: true, cancelable: true, composed: true };
+          if (paste) {
+            el.dispatchEvent(new ClipboardEvent('paste', { ...init, clipboardData: data }));
+          } else {
+            const rect = el.getBoundingClientRect();
+            for (const type of ['dragenter', 'dragover', 'drop']) {
+              el.dispatchEvent(new DragEvent(type, {
+                ...init, dataTransfer: data, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+              }));
+            }
+          }
+        }, { input: staging, paste, count: paths.length });
+      } finally {
+        await staging.dispose().catch(() => {});
+      }
     }
-    if (!stats.isFile()) {
-      fail('INVALID_REQUEST', `Upload path must be a regular file, not a directory: ${path.basename(resolved)}`);
+    progress('done');
+  } catch (error) {
+    progress('error');
+    throw error;
+  } finally {
+    await handle.dispose().catch(() => {});
+  }
+}
+
+async function waitForStable(ctx: BrowserActionExecutionContext, step: BrowserActionStepInput, timeout: number) {
+  const deadline = Date.now() + timeout;
+  const stableMs = step.stable_ms ?? 1500;
+  const element = step.ref ? (await ctx.ax.resolveRef(ctx.page, step.ref, ctx.docEpoch())).element : null;
+  if (step.ref && !element) fail('ELEMENT_NOT_ACTIONABLE', 'No text target for this ref.');
+  const matchedRecipe =
+    !element && step.selector && ctx.webAiRecipe
+      ? matchWebAiRecipeField(ctx.webAiRecipe, step.selector)
+      : null;
+  const staticTarget =
+    element ?? (matchedRecipe ? null : ctx.page.locator(step.selector ?? 'body').last());
+  let previous = '';
+  let changed = Date.now();
+  let wasStreaming = false;
+  let sawTarget = Boolean(staticTarget);
+  try {
+    while (Date.now() < deadline) {
+      ctx.assertControl?.();
+      if (ctx.observer.getPendingDialog()) fail('BROWSER_DIALOG_PENDING', 'Resolve the dialog before waiting.');
+      const visible = step.stop_selector
+        ? await hasVisibleSelectorMatch(ctx.page, step.stop_selector)
+        : false;
+      let activeTarget: ElementHandle<Element> | Locator | null = staticTarget;
+      if (!activeTarget && step.selector) {
+        const resolved = await resolveVisibleWebAiLocator(
+          ctx.page,
+          step.selector,
+          matchedRecipe?.field ?? 'response',
+        );
+        activeTarget = resolved.locator;
+        if (activeTarget) sawTarget = true;
+      }
+      // A long locator auto-wait would keep an owner takeover queued until timeout.
+      let value = '';
+      if (activeTarget) {
+        try {
+          value = await activeTarget.innerText({ timeout: Math.max(1, Math.min(250, deadline - Date.now())) });
+        } catch (error) {
+          if (error instanceof Error && error.name === 'TimeoutError') {
+            previous = '';
+            continue;
+          }
+          throw error;
+        }
+      }
+      const now = Date.now();
+      if (value !== previous || visible) changed = now;
+      previous = value;
+      if (value.trim() && (!step.wait_text || value.includes(step.wait_text)) &&
+          !visible && (wasStreaming || now - changed >= stableMs)) {
+        ctx.assertControl?.();
+        const final_text = truncateUtf8(value, MAX_EVAL_JSON_BYTES);
+        return { final_text, final_text_truncated: final_text !== value };
+      }
+      wasStreaming ||= visible;
+      await new Promise(resolve => setTimeout(resolve, Math.min(100, stableMs, Math.max(1, deadline - now))));
     }
-    let realPath = resolved;
-    try {
-      realPath = realpathSync(resolved);
-    } catch {
-      fail('NOT_FOUND', `Upload file cannot be resolved: ${path.basename(resolved)}`);
+    if (ctx.webAiRecipe && step.selector && !sawTarget) {
+      return failWithRecipeFallback(
+        ctx.webAiRecipe,
+        step.selector,
+        matchedRecipe?.field ?? null,
+        'no_matching_element',
+        'TIMEOUT',
+      );
     }
-    if (realRoot && isOutsideRoot(realRoot, realPath)) {
-      fail('SCOPE_DENIED', 'Browser file upload symlinks cannot escape the workspace root.');
+    return fail('TIMEOUT', 'The text did not stabilize before timeout.');
+  } finally {
+    await element?.dispose().catch(() => {});
+  }
+}
+
+async function writeText(ctx: BrowserActionExecutionContext, step: BrowserActionStepInput, timeout: number) {
+  const value = (step.value ?? '').replace(/\r\n?/g, '\n');
+  const target = await resolveTarget(ctx, step, false);
+  if (target.kind === 'point') fail('INVALID_REQUEST', 'Expected a text field.');
+  const field: ElementHandle<Element> = target.kind === 'element' ? target.handle : await target.locator.elementHandle({ timeout });
+  try {
+    const editable = await field.evaluate(el => el instanceof HTMLElement && el.isContentEditable);
+    if (!editable) {
+      if (step.action === 'fill') return await field.fill(value, { timeout });
+      await field.click({ timeout });
+      if (step.clear) await field.fill('', { timeout });
+      if (value.includes('\n')) await ctx.page.keyboard.insertText(value);
+      else if (value) await ctx.page.keyboard.type(value);
+      return;
     }
-    if (SECRET_UPLOAD_BASENAME_RE.test(path.basename(realPath)) || SECRET_UPLOAD_BASENAME_RE.test(path.basename(resolved))) {
-      fail('SCOPE_DENIED', 'Uploading secret credential or .env files is blocked.');
-    }
-    return realPath;
-  });
+    // Preserve the editor's model and event handlers. Native text insertion delivers
+    // beforeinput/input to the editing host without generating an Enter keydown.
+    await field.focus();
+    const replace = step.action === 'fill' || step.clear === true;
+    await field.evaluate((el, replace) => {
+      if (!(el instanceof HTMLElement) || !el.isContentEditable) throw Error('Editor detached.');
+      const selection = el.ownerDocument.getSelection();
+      const range = el.ownerDocument.createRange();
+      range.selectNodeContents(el);
+      if (!replace) range.collapse(false);
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+    }, replace);
+    ctx.assertControl?.();
+    if (value.includes('\n')) {
+      // Chromium splits <p> into paragraphs on literal LF, which serializes as two
+      // newlines. Insert soft breaks through the native editing pipeline instead.
+      const inserted = await field.evaluate((el, text) => {
+        const doc = el.ownerDocument;
+        const lines = text.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+          if (!el.contains(doc.getSelection()?.anchorNode ?? null)) return false;
+          if (i && !doc.execCommand('insertLineBreak')) return false;
+          if (lines[i] && !doc.execCommand('insertText', false, lines[i])) return false;
+        }
+        return true;
+      }, value);
+      if (!inserted) fail('BROWSER_EFFECT_UNKNOWN', 'The editor interrupted multiline insertion. Check the text before retrying.');
+    } else if (value) await ctx.page.keyboard.insertText(value);
+    else if (replace) await field.fill('', { timeout });
+  } finally {
+    await field.dispose().catch(() => {});
+  }
 }
 
 async function withModifiers<T>(
@@ -315,8 +746,8 @@ async function raceWithDialog(
 export async function executeBrowserStep(
   ctx: BrowserActionExecutionContext,
   step: BrowserActionStepInput,
-): Promise<void> {
-  const timeout = step.timeout_ms ?? 5000;
+): Promise<void | { final_text: string; final_text_truncated: boolean }> {
+  const timeout = step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5000);
   let dispatched = false;
   let handleToDispose: ElementHandle<Element> | undefined;
 
@@ -335,6 +766,7 @@ export async function executeBrowserStep(
     }
 
     if (step.action === 'wait_for') {
+      if (step.wait_state === 'stable') return await waitForStable(ctx, step, timeout);
       if (step.wait_state === 'network_idle') {
         await ctx.page.waitForLoadState('networkidle', { timeout });
         return;
@@ -352,8 +784,38 @@ export async function executeBrowserStep(
         return;
       }
       if (step.selector) {
+        const desiredState =
+          (step.wait_state as 'visible' | 'hidden' | 'attached' | 'detached' | undefined) ?? 'visible';
+        const matchedRecipe =
+          desiredState === 'visible' && ctx.webAiRecipe
+            ? matchWebAiRecipeField(ctx.webAiRecipe, step.selector)
+            : null;
+        if (matchedRecipe && ctx.webAiRecipe) {
+          const deadline = Date.now() + timeout;
+          let lastAttached = 0;
+          while (Date.now() < deadline) {
+            ctx.assertControl?.();
+            const resolved = await resolveVisibleWebAiLocator(
+              ctx.page,
+              step.selector,
+              matchedRecipe.field,
+            );
+            lastAttached = resolved.totalAttached;
+            if (resolved.locator) return;
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.min(100, Math.max(1, deadline - Date.now()))),
+            );
+          }
+          failWithRecipeFallback(
+            ctx.webAiRecipe,
+            step.selector,
+            matchedRecipe.field,
+            lastAttached > 0 ? 'only_hidden_elements' : 'no_matching_element',
+            'TIMEOUT',
+          );
+        }
         await ctx.page.locator(step.selector).first().waitFor({
-          state: (step.wait_state as 'visible' | 'hidden' | 'attached' | 'detached' | undefined) ?? 'visible',
+          state: desiredState,
           timeout,
         });
         return;
@@ -415,17 +877,9 @@ export async function executeBrowserStep(
       return;
     }
 
-    if (step.action === 'upload') {
-      const resolvedPaths = resolveUploadPaths(step.paths, ctx.uploadRoot);
-      const target = await resolveTarget(ctx, step, false);
-      if (target.kind === 'element') {
-        handleToDispose = target.handle;
-        dispatched = true;
-        await raceWithDialog(ctx.observer, () => target.handle.setInputFiles(resolvedPaths, { timeout }), timeout);
-      } else if (target.kind === 'locator') {
-        dispatched = true;
-        await raceWithDialog(ctx.observer, () => target.locator.setInputFiles(resolvedPaths, { timeout }), timeout);
-      }
+    if (step.action === 'upload' || step.action === 'drop_files') {
+      dispatched = true;
+      await uploadFiles(ctx, step, timeout);
       return;
     }
 
@@ -452,9 +906,11 @@ export async function executeBrowserStep(
         );
       } else if (target.kind === 'element') {
         handleToDispose = target.handle;
+        await target.handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(ctx.observer, () => target.handle.click(clickOpts), timeout);
       } else {
+        await target.locator.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(ctx.observer, () => target.locator.click(clickOpts), timeout);
       }
@@ -468,6 +924,7 @@ export async function executeBrowserStep(
         await raceWithDialog(ctx.observer, () => ctx.page.mouse.move(target.point.x, target.point.y), timeout);
       } else if (target.kind === 'element') {
         handleToDispose = target.handle;
+        await target.handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(
           ctx.observer,
@@ -475,6 +932,7 @@ export async function executeBrowserStep(
           timeout,
         );
       } else {
+        await target.locator.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(
           ctx.observer,
@@ -485,52 +943,17 @@ export async function executeBrowserStep(
       return;
     }
 
-    if (step.action === 'fill') {
-      const target = await resolveTarget(ctx, step, false);
-      const text = step.value ?? '';
-      if (target.kind === 'element') {
-        handleToDispose = target.handle;
-        dispatched = true;
-        await raceWithDialog(ctx.observer, () => target.handle.fill(text, { timeout }), timeout);
-      } else if (target.kind === 'locator') {
-        dispatched = true;
-        await raceWithDialog(ctx.observer, () => target.locator.fill(text, { timeout }), timeout);
-      }
-      return;
-    }
-
-    if (step.action === 'type') {
-      const text = step.value ?? '';
-      if (step.ref || step.selector) {
-        const target = await resolveTarget(ctx, step, false);
-        if (target.kind === 'element') {
-          handleToDispose = target.handle;
-          dispatched = true;
-          await raceWithDialog(
-            ctx.observer,
-            async () => {
-              await target.handle.click({ timeout });
-              if (step.clear) await target.handle.fill('', { timeout });
-              if (text) await ctx.page.keyboard.type(text);
-            },
-            timeout,
-          );
-        } else if (target.kind === 'locator') {
-          dispatched = true;
-          await raceWithDialog(
-            ctx.observer,
-            async () => {
-              await target.locator.click({ timeout });
-              if (step.clear) await target.locator.fill('', { timeout });
-              if (text) await ctx.page.keyboard.type(text);
-            },
-            timeout,
-          );
+    if (step.action === 'fill' || step.action === 'type') {
+      dispatched = true;
+      await raceWithDialog(ctx.observer, async () => {
+        if (step.action === 'type' && !step.ref && !step.selector) {
+          const value = (step.value ?? '').replace(/\r\n?/g, '\n');
+          if (value.includes('\n')) await ctx.page.keyboard.insertText(value);
+          else if (value) await ctx.page.keyboard.type(value);
+        } else {
+          await writeText(ctx, step, timeout);
         }
-      } else {
-        dispatched = true;
-        if (text) await raceWithDialog(ctx.observer, () => ctx.page.keyboard.type(text), timeout);
-      }
+      }, timeout);
       return;
     }
 
@@ -725,6 +1148,7 @@ export async function executeBrowserEval(
     const raw = await Promise.race([
       page.evaluate(
         async ({ expr, awaitResult }) => {
+          // eslint-disable-next-line no-new-func -- fallback evaluator when a mocked page lacks CDP Runtime.evaluate
           const fn = new Function(`"use strict"; return (${expr});`);
           let result = fn();
           if (awaitResult && result && typeof (result as PromiseLike<unknown>).then === 'function') {
@@ -808,7 +1232,31 @@ export async function captureSmartScreenshot(
     return page.screenshot({ ...opts, fullPage });
   };
 
+  let overlay: ElementHandle<HTMLDivElement> | undefined;
   try {
+    if (options.annotate_refs) {
+      if (elementHandle) await elementHandle.scrollIntoViewIfNeeded();
+      if (locator) await locator.scrollIntoViewIfNeeded();
+      const snapshot = await ax.capture(page, docEpoch, { detail: 'compact', max_elements: 160, preserveDiffBase: true });
+      const marks = snapshot.refs.flatMap(({ ref, bbox }) =>
+        bbox && bbox.width > 0 && bbox.height > 0 ? [{ ref, x: bbox.x, y: bbox.y }] : []);
+      overlay = await page.evaluateHandle(marks => {
+        const layer = document.createElement('div');
+        layer.setAttribute('aria-hidden', 'true');
+        layer.style.cssText = 'all:initial;position:absolute;left:0;top:0;pointer-events:none;z-index:2147483647';
+        const shadow = layer.attachShadow({ mode: 'closed' });
+        for (const mark of marks) {
+          const badge = document.createElement('span');
+          badge.textContent = mark.ref;
+          badge.style.cssText = 'position:absolute;background:#111;color:#fff700;border:1px solid white;border-radius:3px;padding:1px 3px;font:bold 12px/14px monospace';
+          badge.style.left = Math.max(0, mark.x + scrollX) + 'px';
+          badge.style.top = Math.max(0, mark.y + scrollY) + 'px';
+          shadow.append(badge);
+        }
+        document.documentElement.append(layer);
+        return layer;
+      }, marks);
+    }
     if (format === 'jpeg') {
       const q = options.quality ?? 85;
       const bytes = await take('jpeg', q);
@@ -844,6 +1292,213 @@ export async function captureSmartScreenshot(
     }
     return fail('OUTPUT_LIMIT', 'Browser screenshot exceeds 1 MiB even after progressive JPEG compression.');
   } finally {
+    if (overlay) {
+      await overlay.evaluate(el => el.remove()).catch(() => {});
+      await overlay.dispose().catch(() => {});
+    }
     if (elementHandle) await elementHandle.dispose().catch(() => {});
   }
+}
+
+export interface SendSubmissionInspection {
+  isSend: boolean;
+  summary: string;
+  promptPreview: string;
+}
+
+const SEND_LABEL_RE = /\b(?:send|submit|ask|run|execute|generate)\b|发送|提交|运行|执行|生成/i;
+
+async function readEditorPromptPreview(page: Page, editorSelector: string): Promise<string> {
+  if (typeof page.evaluate !== 'function') return '';
+  try {
+    const preview = await page.evaluate((selector: string) => {
+      try {
+        const nodes = Array.from(document.querySelectorAll(selector));
+        for (const node of nodes) {
+          const el = node as HTMLElement & { value?: string };
+          const text = typeof el.value === 'string' ? el.value : (el.innerText ?? el.textContent ?? '');
+          const trimmed = text.trim();
+          if (trimmed) return trimmed.slice(0, 400);
+        }
+      } catch {
+        // Ignore invalid selector or detached frame.
+      }
+      return '';
+    }, editorSelector);
+    return typeof preview === 'string' ? preview.trim().slice(0, 400) : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Inspects whether a browser action submits/sends a prompt on a guarded Web AI Hub site
+ * (e.g. clicking the send button or pressing Enter/Ctrl+Enter/Meta+Enter without Shift).
+ */
+export async function inspectSendSubmission(
+  page: Page,
+  ax: BrowserAxTracker,
+  docEpoch: number,
+  step: BrowserActionStepInput,
+  recipe: Pick<WebAiRecipe, 'site' | 'editor' | 'send'>,
+): Promise<SendSubmissionInspection> {
+  if (step.action !== 'press' && step.action !== 'click' && step.action !== 'dblclick') {
+    return { isSend: false, summary: '', promptPreview: '' };
+  }
+
+  let isSend = false;
+  let summary = '';
+
+  if (step.action === 'press') {
+    const key = (step.value ?? 'Enter').trim() || 'Enter';
+    const normalized = key.toLowerCase();
+    const mods = new Set(step.modifiers ?? []);
+    const isEnter =
+      normalized === 'enter' ||
+      normalized === 'numpadenter' ||
+      normalized.endsWith('+enter') ||
+      normalized.endsWith('+numpadenter');
+    const isShiftEnter = mods.has('Shift') || normalized.includes('shift+');
+    if (isEnter && !isShiftEnter) {
+      isSend = true;
+      const chord = mods.size ? [...mods, key].join('+') : key || 'Enter';
+      summary = `Press ${chord} to submit on ${recipe.site}`;
+    }
+  } else {
+    let targetLabel = '';
+    const inspectElement = async (
+      runCheck: () => Promise<{ matched: boolean; label: string }>,
+    ) => {
+      try {
+        const res = await runCheck();
+        if (res.matched) isSend = true;
+        if (res.label) targetLabel = res.label;
+      } catch {
+        // Fallback to heuristic checks below.
+      }
+    };
+
+    if (step.ref) {
+      try {
+        const resolved = await ax.resolveRef(page, step.ref, docEpoch);
+        try {
+          const role = (resolved.entry.role ?? '').toLowerCase();
+          const name = (resolved.entry.name ?? '').trim();
+          if (name) targetLabel = name;
+          if ((role === 'button' || role === 'link' || role === 'menuitem') && SEND_LABEL_RE.test(name)) {
+            isSend = true;
+          }
+          if (!isSend && resolved.element && typeof resolved.element.evaluate === 'function') {
+            await inspectElement(() =>
+              resolved.element!.evaluate(
+                (el, sendSel) => {
+                  const safeMatches = (node: Element, sel: string) => {
+                    try { return node.matches(sel) || Boolean(node.closest(sel)); } catch { return false; }
+                  };
+                  const btn = el.closest('button, [role="button"], input[type="submit"]') ?? el;
+                  const typeAttr = (btn.getAttribute('type') ?? '').toLowerCase();
+                  const label = [
+                    btn.getAttribute('aria-label'),
+                    btn.getAttribute('title'),
+                    btn.getAttribute('data-testid'),
+                    btn.textContent,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                    .trim();
+                  const isSubmit =
+                    (btn.tagName === 'BUTTON' || btn.tagName === 'INPUT') && typeAttr === 'submit';
+                  const matched =
+                    safeMatches(el, sendSel) ||
+                    isSubmit ||
+                    /\b(?:send|submit|ask|run|execute|generate)\b|发送|提交|运行|执行|生成/i.test(label);
+                  return { matched, label: label.slice(0, 80) };
+                },
+                recipe.send,
+              ),
+            );
+          }
+        } finally {
+          await resolved.element?.dispose().catch(() => {});
+        }
+      } catch {
+        // Stale or unresolved ref will be handled normally by executeBrowserStep.
+      }
+    } else if (step.selector) {
+      const sel = step.selector.trim();
+      if (sel === recipe.send.trim() || SEND_LABEL_RE.test(sel) || /type\s*=\s*["']?submit/i.test(sel)) {
+        isSend = true;
+        targetLabel = sel.slice(0, 80);
+      }
+      if (!isSend && typeof page.locator === 'function') {
+        await inspectElement(async () => {
+          const loc = page.locator(sel).first();
+          return loc.evaluate((el, sendSel) => {
+            const safeMatches = (node: Element, s: string) => {
+              try { return node.matches(s) || Boolean(node.closest(s)); } catch { return false; }
+            };
+            const btn = el.closest('button, [role="button"], input[type="submit"]') ?? el;
+            const typeAttr = (btn.getAttribute('type') ?? '').toLowerCase();
+            const label = [
+              btn.getAttribute('aria-label'),
+              btn.getAttribute('title'),
+              btn.getAttribute('data-testid'),
+              btn.textContent,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            const isSubmit =
+              (btn.tagName === 'BUTTON' || btn.tagName === 'INPUT') && typeAttr === 'submit';
+            const matched =
+              safeMatches(el, sendSel) ||
+              isSubmit ||
+              (Boolean(el.closest('button, [role="button"], input[type="submit"]')) &&
+                /\b(?:send|submit|ask|run|execute|generate)\b|发送|提交|运行|执行|生成/i.test(label));
+            return { matched, label: label.slice(0, 80) };
+          }, recipe.send);
+        });
+      }
+    } else if (step.point && typeof page.evaluate === 'function') {
+      await inspectElement(() =>
+        page.evaluate(
+          ({ x, y, sendSel }) => {
+            const el = document.elementFromPoint(x, y);
+            if (!el) return { matched: false, label: '' };
+            const safeMatches = (node: Element, s: string) => {
+              try { return node.matches(s) || Boolean(node.closest(s)); } catch { return false; }
+            };
+            const btn = el.closest('button, [role="button"], input[type="submit"]');
+            if (!btn) return { matched: safeMatches(el, sendSel), label: '' };
+            const typeAttr = (btn.getAttribute('type') ?? '').toLowerCase();
+            const label = [
+              btn.getAttribute('aria-label'),
+              btn.getAttribute('title'),
+              btn.getAttribute('data-testid'),
+              btn.textContent,
+            ]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
+            const isSubmit =
+              (btn.tagName === 'BUTTON' || btn.tagName === 'INPUT') && typeAttr === 'submit';
+            const matched =
+              safeMatches(el, sendSel) ||
+              isSubmit ||
+              /\b(?:send|submit|ask|run|execute|generate)\b|发送|提交|运行|执行|生成/i.test(label);
+            return { matched, label: label.slice(0, 80) };
+          },
+          { x: step.point!.x, y: step.point!.y, sendSel: recipe.send },
+        ),
+      );
+    }
+
+    if (isSend) {
+      summary = `Click ${targetLabel ? `"${targetLabel}"` : 'send control'} on ${recipe.site}`;
+    }
+  }
+
+  if (!isSend) return { isSend: false, summary: '', promptPreview: '' };
+  const promptPreview = await readEditorPromptPreview(page, recipe.editor);
+  return { isSend: true, summary, promptPreview };
 }

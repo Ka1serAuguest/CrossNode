@@ -3,6 +3,18 @@ import type { DatabaseSync } from 'node:sqlite';
 import { fail } from '../../contracts/src/index.ts';
 import { modelIdentifierSchema } from '../../contracts/src/model-identifier.ts';
 import { antigravitySubagentPolicySchema } from './profile.ts';
+export const autoCompactOptionSchema = z
+  .object({
+    mode: z.enum(['default', 'off', 'window']),
+    window_tokens: z.number().int().min(16_000).max(2_000_000).nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (value) => value.mode !== 'window' || (typeof value.window_tokens === 'number' && value.window_tokens >= 16_000),
+    'window_tokens (>= 16000) is required when auto_compact.mode is window.',
+  );
+export type AutoCompactOption = z.infer<typeof autoCompactOptionSchema>;
+
 export const inferenceOptionsSchema = z
   .object({
     model: modelIdentifierSchema.nullable().optional(),
@@ -17,6 +29,7 @@ export const inferenceOptionsSchema = z
       .nullable()
       .optional(),
     subagent_policy: antigravitySubagentPolicySchema.nullable().optional(),
+    auto_compact: autoCompactOptionSchema.nullable().optional(),
   })
   .strict();
 export type InferenceOptions = z.infer<typeof inferenceOptionsSchema>;
@@ -57,7 +70,7 @@ export class InferenceOptionsStore {
 /** Inference choices may vary between turns; executable, node and tool policy stay pinned. */
 export function inferenceIndependentBinding(snapshot: any) {
   if (!snapshot) return null;
-  const { reasoning_effort, model_provider, subagent_policy, ...runtime } = snapshot.runtime ?? {};
+  const { reasoning_effort, model_provider, subagent_policy, auto_compact, ...runtime } = snapshot.runtime ?? {};
   return JSON.parse(
     JSON.stringify({
       profile_id: snapshot.profile_id,

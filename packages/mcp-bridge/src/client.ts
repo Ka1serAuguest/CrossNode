@@ -55,28 +55,81 @@ function responsePayload(bytes: Buffer) {
 export class BridgeClient {
   config: BridgeConfig;
   private transport: BridgeTransportOptions;
+  private endpointCache: { path: string; mtimeMs: number; size: number; origin: string } | null = null;
+  private tokenCache: { path: string; mtimeMs: number; size: number; token: string } | null = null;
   constructor(config: unknown, transport: BridgeTransportOptions = {}) {
     this.config = bridgeConfigSchema.parse(config);
     this.transport = transport;
   }
+  invalidateCache() {
+    this.endpointCache = null;
+    this.tokenCache = null;
+  }
+  private async readToken(): Promise<{ token: string; fromCache: boolean }> {
+    const tokenPath = this.config.token_file;
+    try {
+      const info = await fs.stat(tokenPath);
+      if (
+        this.tokenCache &&
+        this.tokenCache.path === tokenPath &&
+        this.tokenCache.mtimeMs === info.mtimeMs &&
+        this.tokenCache.size === info.size
+      ) {
+        return { token: this.tokenCache.token, fromCache: true };
+      }
+      const token = (await fs.readFile(tokenPath, 'utf8')).trim();
+      if (token.length < 32) {
+        this.tokenCache = null;
+        fail('AUTH_REQUIRED', 'Capability file is missing or invalid.');
+      }
+      this.tokenCache = { path: tokenPath, mtimeMs: info.mtimeMs, size: info.size, token };
+      return { token, fromCache: false };
+    } catch (error) {
+      this.tokenCache = null;
+      throw error;
+    }
+  }
   async endpoint() {
     let endpoint = this.config.endpoint;
     if (endpoint === undefined) {
-      const parsed = JSON.parse(await fs.readFile(this.config.endpoint_file!, 'utf8')) as {
-        endpoint?: unknown;
-        revoked?: unknown;
-      };
-      if (parsed?.revoked === true) {
-        fail(
-          'GRANT_REVOKED',
-          'The Crossnode Host restarted and did not restore tool authorization for this detached turn. Stop calling tools and finish with what has already been observed.',
-        );
+      const endpointPath = this.config.endpoint_file!;
+      try {
+        const info = await fs.stat(endpointPath);
+        if (
+          this.endpointCache &&
+          this.endpointCache.path === endpointPath &&
+          this.endpointCache.mtimeMs === info.mtimeMs &&
+          this.endpointCache.size === info.size
+        ) {
+          return this.endpointCache.origin;
+        }
+        const parsed = JSON.parse(await fs.readFile(endpointPath, 'utf8')) as {
+          endpoint?: unknown;
+          revoked?: unknown;
+        };
+        if (parsed?.revoked === true) {
+          this.endpointCache = null;
+          fail(
+            'GRANT_REVOKED',
+            'The Crossnode Host restarted and did not restore tool authorization for this detached turn. Stop calling tools and finish with what has already been observed.',
+          );
+        }
+        if (typeof parsed?.endpoint !== 'string') {
+          this.endpointCache = null;
+          fail('INVALID_CONFIG', 'Bridge endpoint file does not contain a valid endpoint.');
+        }
+        endpoint = parsed.endpoint;
+        const validated = this.validateLoopbackOrigin(endpoint);
+        this.endpointCache = { path: endpointPath, mtimeMs: info.mtimeMs, size: info.size, origin: validated };
+        return validated;
+      } catch (error) {
+        this.endpointCache = null;
+        throw error;
       }
-      if (typeof parsed?.endpoint !== 'string') {
-        fail('INVALID_CONFIG', 'Bridge endpoint file does not contain a valid endpoint.');
-      }
-      endpoint = parsed.endpoint;
     }
+    return this.validateLoopbackOrigin(endpoint);
+  }
+  private validateLoopbackOrigin(endpoint: string): string {
     const url = new URL(endpoint);
     if (
       url.protocol !== 'http:' ||
@@ -122,6 +175,7 @@ export class BridgeClient {
       ![
         'agent_native_approval',
         'agent_user_input',
+        'ask_user_questions',
         'changes_apply',
         'changes_restore',
         'commands_start',
@@ -136,18 +190,20 @@ export class BridgeClient {
       ].includes(tool) ||
       !(
         operation?.status === 'awaiting_approval' ||
-        (tool === 'agent_user_input' && ['accepted', 'running'].includes(operation?.status ?? ''))
+        ((tool === 'agent_user_input' || tool === 'ask_user_questions') &&
+          ['accepted', 'running'].includes(operation?.status ?? ''))
       ) ||
       !operation?.id
     )
       return result;
     // Transport waiting windows are not business deadlines. Keep this same MCP
     // call pending without asking the model to retry or create another intent.
-    let delay = tool === 'agent_user_input' ? 250 : 800;
+    const isUserQuestionTool = tool === 'agent_user_input' || tool === 'ask_user_questions';
+    let delay = isUserQuestionTool ? 250 : 800;
     try {
       while (true) {
         await this.delay(delay, options.signal);
-        delay = Math.min(tool === 'agent_user_input' ? 1000 : 3000, Math.round(delay * 1.4));
+        delay = Math.min(isUserQuestionTool ? 1000 : 3000, Math.round(delay * 1.4));
         const browser =
           tool === 'browser_action' || tool === 'browser_batch' || tool === 'browser_eval' || tool === 'browser_emulate' || tool === 'browser_navigate' || tool === 'browser_open';
         try {
@@ -181,7 +237,7 @@ export class BridgeClient {
             : result;
       }
     } catch (error) {
-      if (tool === 'agent_user_input' && options.signal?.aborted) {
+      if (isUserQuestionTool && options.signal?.aborted) {
         // A cancelled native request must stop accepting answers even when the
         // provider keeps the rest of its current turn alive.
         // Cancellation must also finish if the Windows transport is still
@@ -213,34 +269,38 @@ export class BridgeClient {
   }
   private async request(tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal, source?: NativeAgentSource) {
     if (signal?.aborted) throw new CrossnodeError('CANCELLED', 'This tool call was cancelled.');
-    const token = (await fs.readFile(this.config.token_file, 'utf8')).trim();
-    if (token.length < 32) fail('AUTH_REQUIRED', 'Capability file is missing or invalid.');
+    let tokenRead = await this.readToken();
+    let token = tokenRead.token;
+    let retriedCachedAuth = false;
     const requestId = this.transport.durable ? randomUUID() : undefined;
     const body = JSON.stringify({ protocol_version: PROTOCOL_VERSION, tool, arguments: args, ...(source ? {source} : {}) });
-    // `commands_status(wait_ms=30000)` is a bounded long poll, not a 15s
-    // business timeout. Leave transport headroom for the host response while
+    // `commands_exec`/`commands_start`/`commands_status` with `wait_ms` (up to 600s) is a bounded
+    // long poll, not a short business timeout. Leave transport headroom for the host response while
     // keeping every other tool on its purpose-specific deadline.
     const waitMs =
       ['commands_status', 'commands_exec', 'commands_start'].includes(tool) &&
       typeof args.wait_ms === 'number'
-        ? Math.max(0, Math.min(30_000, Math.trunc(args.wait_ms)))
+        ? Math.max(0, Math.min(600_000, Math.trunc(args.wait_ms)))
         : 0;
     const timeoutMs =
       waitMs > 0
-        ? waitMs + 5_000
+        ? waitMs + 15_000
         : tool === 'mcp_call'
           ? 130_000
           : tool === 'team_cancel_job'
             ? 30_000
             : tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read'
               ? 60_000
-              : tool === 'visual_capture'
-              ? 45_000
-              : tool === 'browser_open'
-                ? 90_000
-                : tool === 'browser_navigate' || tool === 'browser_action' || tool === 'browser_batch' || tool === 'browser_eval' || tool === 'browser_emulate'
-                  ? 90_000
-                  : 15_000;
+              : tool === 'visual_capture' || tool === 'browser_screenshot'
+                ? 45_000
+                : tool === 'browser_action' || tool === 'browser_batch'
+                  ? 135_000
+                  : tool === 'browser_open' ||
+                      tool === 'browser_navigate' ||
+                      tool === 'browser_eval' ||
+                      tool === 'browser_emulate'
+                    ? 90_000
+                    : 15_000;
     let attempt = 0, confirmedBytes = 0, reportedBytes = 0;
     let manifest: ToolReceiptManifest | undefined;
     const confirmed: Buffer[] = [];
@@ -294,6 +354,7 @@ export class BridgeClient {
           },
         });
       } catch (error) {
+        this.invalidateCache();
         if (signal?.aborted) throw new CrossnodeError('CANCELLED', 'This tool call was cancelled.');
         if (error instanceof CrossnodeError) throw error;
         if (this.transport.durable && !(error instanceof RangeError) &&
@@ -308,6 +369,17 @@ export class BridgeClient {
       }
       const {response, bytes} = result;
       if (!response.ok) {
+        if ((response.status === 401 || response.status === 403) && tokenRead.fromCache && !retriedCachedAuth) {
+          this.invalidateCache();
+          const refreshed = await this.readToken().catch(() => null);
+          if (refreshed && refreshed.token !== token) {
+            retriedCachedAuth = true;
+            tokenRead = refreshed;
+            token = refreshed.token;
+            continue;
+          }
+        }
+        if (response.status === 401 || response.status === 403) this.invalidateCache();
         const rejected = responsePayload(bytes);
         throw new CrossnodeError(rejected.error?.code ?? 'REMOTE_ERROR', rejected.error?.message ?? 'Host rejected the request.');
       }

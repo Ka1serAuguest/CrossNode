@@ -300,8 +300,12 @@ export function antigravitySwarmPolicyContext(
   const roleLine = isCoordinator
     ? 'Triage each turn before acting (user-explicit instructions always take precedence): for lightweight/non-Swarm follow-ups (quick Q&A, read-only or external-path exploration, small single-file edits), solve directly in `@coordinator` (optionally using lightweight `invoke_subagent` when permitted) without spawning Swarm workers or rewriting the Swarm Overview; for formal Swarm work (multi-module implementation, parallel disjoint edits, cross-vendor slots, or structured multi-track design/verification), act as a hands-on Swarm lead (combine orchestration and direct implementation — avoid both pure hands-off delegation and solo bottlenecks): update the Overview tasks via `swarm_overview_update`, handle small/tightly coupled edits, shared contracts, core wiring, integration, and verification directly (and optionally own one core track while workers run in parallel), and use `swarm_spawn` (omitting `authorized_slot_id` for same-provider helper workers, or passing `authorized_slot_id` for cross-vendor slots) for >=2 genuinely independent tracks. Coordinate all Swarm members exclusively through Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`, `swarm_status`, etc.).'
     : swarm.depth < 2
-      ? 'Do not use native Antigravity subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `run_workflow`, `schedule`, `swarm`). Use Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`) for any helper delegation or coordination and report status/blockers to `@coordinator` on the Swarm board.'
+      ? 'Do not use native Antigravity subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `run_workflow`, `schedule`, `swarm`). Use Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`, `swarm_schedule`) for any helper delegation, autonomous timers/wakeups, or coordination and report status/blockers to `@coordinator` on the Swarm board.'
       : 'Do not use native Antigravity subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `run_workflow`, `schedule`, `swarm`). Complete your assigned slice directly using batched parallel Crossnode MCP tools and report status/blockers to `@coordinator` on the Swarm board.';
+  const scheduleLine =
+    isCoordinator || swarm.depth < 2
+      ? ' Native `schedule` is replaced by Crossnode MCP `swarm_schedule` (`action:"create"|"list"|"cancel"`, with `delay_seconds`, `interval_seconds`, or `cron` and `target_name`) to set autonomous scheduled tasks and wake Swarm members.'
+      : '';
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never call `ask_question` or wait for interactive user approval; post blockers to `@coordinator` on the Swarm board.'
     : '';
@@ -320,6 +324,7 @@ export function antigravitySwarmPolicyContext(
     '\n' +
     constraintLine +
     roleLine +
+    scheduleLine +
     unattendedLine +
     worktreeLine
   );
@@ -336,10 +341,14 @@ export function minimaxSwarmPolicyContext(
       ? subagentPolicy
       : 'balanced';
   const roleLine = isCoordinator
-    ? 'Coordinate Swarm members through Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`, `swarm_status`, etc.). Combine orchestration and direct implementation; keep shared contracts, core wiring, integration, and verification serialized while fanning out >=2 independent tracks to Swarm workers.'
+    ? 'Coordinate Swarm members through Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`, `swarm_status`, `swarm_schedule`, etc.). Combine orchestration and direct implementation; keep shared contracts, core wiring, integration, and verification serialized while fanning out >=2 independent tracks to Swarm workers.'
     : swarm.depth < 2
-      ? 'Do not use native MiniMax subagents in Crossnode Swarm mode. Use Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`) for any helper delegation or coordination and report status/blockers to `@coordinator` on the Swarm board.'
+      ? 'Do not use native MiniMax subagents in Crossnode Swarm mode. Use Crossnode MCP Swarm tools (`swarm_spawn`, `swarm_post`, `swarm_schedule`) for any helper delegation, autonomous timers/wakeups, or coordination and report status/blockers to `@coordinator` on the Swarm board.'
       : 'Do not use native MiniMax subagents in Crossnode Swarm mode. Complete your assigned slice directly using batched parallel Crossnode MCP tools and report status/blockers to `@coordinator` on the Swarm board.';
+  const scheduleLine =
+    isCoordinator || swarm.depth < 2
+      ? ' Native `schedule` is replaced by Crossnode MCP `swarm_schedule` (`action:"create"|"list"|"cancel"`, with `delay_seconds`, `interval_seconds`, or `cron` and `target_name`) to set autonomous scheduled tasks and wake Swarm members.'
+      : '';
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never prompt for interactive user approval or questions; post blockers to `@coordinator` on the Swarm board.'
     : '';
@@ -357,6 +366,7 @@ export function minimaxSwarmPolicyContext(
     }) +
     '\n' +
     roleLine +
+    scheduleLine +
     unattendedLine +
     worktreeLine
   );

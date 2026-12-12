@@ -77,6 +77,12 @@ export class UpdateCoordinator {
     if (this.gated) reject('UPDATE_IN_PROGRESS', 'Crossnode is preparing an update. This request was not started; keep the draft and retry after restart.');
   }
   prepare(target: UpdateTarget): Promise<UpdatePrepareResult> {
+    if (process.env.CROSSNODE_SANDBOX === '1') {
+      reject('UPDATE_DISABLED_IN_SANDBOX', 'Automatic updates are disabled in sandbox mode.');
+    }
+    if (process.env.CROSSNODE_DISABLE_AUTO_UPDATE === '1') {
+      reject('UPDATE_DISABLED_CUSTOM_BUILD', 'Automatic updates are disabled for custom fork builds.');
+    }
     if (this.closed) reject('UPDATE_HOST_CLOSING', 'Desktop Host is closing.');
     if (this.cancelling) reject('UPDATE_IN_PROGRESS', 'Previous update preparation is still being released.');
     if (!/^[0-9A-Za-z][0-9A-Za-z.+_-]{0,79}$/.test(target.version) || target.schema_version !== UPDATE_SCHEMA_VERSION)

@@ -1,5 +1,7 @@
 import type {NativeAgentSource} from './native-subagents.ts';
 import type {Plan} from './plan.ts';
+import type {NextStepSuggestion} from './next-steps.ts';
+export type {NextStepSuggestion} from './next-steps.ts';
 
 /** Owner-visible assistant text. Tool receipts and private reasoning are not message bodies. */
 export interface AssistantOutputMessage {
@@ -53,8 +55,10 @@ export interface AssistantOutput {
   images?: AssistantOutputImage[];
   /** Immutable per-turn snapshots of local Markdown images so later overwrites never mutate earlier turns. */
   reply_images?: ReplyImageSnapshot[];
-  /** Materialized latest execution plan for this turn (Claude/Codex/Antigravity). */
+  /** Materialized latest execution plan for this turn (native providers + universal plan_update). */
   plan?: Plan;
+  /** Optional clickable next-step suggestions stripped from the trailing controlled marker. */
+  next_steps?: NextStepSuggestion[];
   final_message_id: string | null;
   status: 'streaming' | 'completed' | 'interrupted' | 'unknown';
   truncated: boolean;

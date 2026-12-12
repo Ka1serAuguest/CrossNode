@@ -1,3 +1,4 @@
+import { extractNextStepsFromText, stripStreamingNextStepsSuffix } from '../../contracts/src/next-steps.ts';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { Buffer } from 'node:buffer';
 import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
@@ -10,9 +11,9 @@ type Provider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax' | 'zcode'
 // Claude 9 merges a per-block text snapshot into its stream instead of duplicating it.
 // Claude 10 preserves text when a later per-block snapshot carries only non-text blocks.
 // Version 11 (Claude, Codex, Antigravity) materializes execution plans in assistant_output.plan;
-// DSH has no checklist plans and stays on version 9 to avoid unnecessary cache invalidation.
-const DSH_CACHE_VERSION = 9;
-const PLAN_CACHE_VERSION = 11;
+// Version 12 materializes universal `plan_update` + native execution plans in `assistant_output.plan`
+// and stripped trailing suggestions in `assistant_output.next_steps` across all 7 providers.
+const PLAN_CACHE_VERSION = 12;
 const PAGE_SIZE = 4096;
 const LEGACY_CHARACTERS = 200_000;
 const active = new Set(['accepted', 'preparing', 'running', 'starting', 'queued', 'cancelling']);
@@ -39,9 +40,12 @@ function legacyPrefix(text: string): string {
 export function legacyAssistantOutput(text: string, status: string, truncated = false): AssistantOutput {
   const running = active.has(status);
   const partial = ['failed', 'cancelled', 'unknown'].includes(status);
+  const extracted = extractNextStepsFromText(text);
+  text = running ? stripStreamingNextStepsSuffix(text) : extracted.text;
   const limited = legacyPrefix(text);
   return {
     version: 1,
+    ...(status === 'succeeded' && extracted.nextSteps.length ? { next_steps: extracted.nextSteps } : {}),
     messages: limited ? [{ id: 'legacy', text: limited, channel: 'unclassified',
       status: running ? 'streaming' : partial ? 'partial' : 'complete', basis: 'legacy' }] : [],
     final_message_id: null,
@@ -91,7 +95,7 @@ export class AssistantOutputStore {
     const provider = (this.provider ??= this.db.prepare('SELECT provider FROM agent_sessions WHERE id=?')).get(sessionId)?.provider;
     if (provider !== 'claude' && provider !== 'codex' && provider !== 'dsh' && provider !== 'antigravity' && provider !== 'minimax' && provider !== 'zcode' && provider !== 'grok')
       return legacyAssistantOutput(legacyText, status, truncated);
-    const cacheVersion = provider === 'dsh' ? DSH_CACHE_VERSION : PLAN_CACHE_VERSION;
+    const cacheVersion = PLAN_CACHE_VERSION;
     const cached = (this.cachedView ??= this.db.prepare('SELECT * FROM assistant_output_views WHERE session_id=?')).get(sessionId);
     let cursor = 0;
     let projection: AssistantOutputProjection | undefined;
@@ -198,6 +202,7 @@ export class AssistantOutputStore {
       if (projected?.images?.length) fallback.images = projected.images;
       if (projected?.reply_images?.length) fallback.reply_images = projected.reply_images;
       if (projected?.plan) fallback.plan = projected.plan;
+      if (projected?.next_steps?.length) fallback.next_steps = projected.next_steps;
       if (rebuilding) fallback.rebuilding = true;
       // The unstructured legacy text can still contain an explicitly retracted
       // draft. Do not resurrect it when that draft was the only visible text,

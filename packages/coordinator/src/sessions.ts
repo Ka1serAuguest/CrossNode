@@ -1,3 +1,4 @@
+import { NextStepsStream } from '../../contracts/src/next-steps.ts';
 import {
   nativeControlsSchema,
   resolveNativeControls,
@@ -683,7 +684,9 @@ export class Sessions {
            conversation.deleted_at||conversation.archived_at||conversation.project_id!==row.project_id||
            profile&&conversation.agent_profile_id!==profile.profile_id)
           fail('SCOPE_DENIED','Durable conversation owner changed.');
-        if((request.control==='compact')!==(turn.kind==='compact')||(request.control==='compact'&&!!turn.context_reset))
+        const isCcCompactTurn = turn.kind === 'compact' && turn.compact_mode === 'crossnode_cc';
+        if((isCcCompactTurn && request.control !== undefined) ||
+           (request.control==='compact')!==(turn.kind==='compact' && !isCcCompactTurn)||(request.control==='compact'&&!!turn.context_reset))
           fail('SCOPE_DENIED','Durable turn context is invalid.');
         const hasBranches=this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_branch_heads'").get();
         const branch=hasBranches?this.db.prepare('SELECT b.id,b.path_json FROM conversation_branch_heads h JOIN conversation_branches b ON b.id=h.branch_id AND b.conversation_id=h.conversation_id WHERE h.conversation_id=?').get(record.conversation_id):undefined;
@@ -1992,7 +1995,9 @@ export class Sessions {
     });
     return this.get(id);
   }
+  private readonly suggestions = new NextStepsStream();
   private event(id: string, kind: string, payload: unknown) {
+    payload = this.suggestions.project(id, kind, payload);
     (this.insertEventStmt ??= this.db.prepare(
       'INSERT INTO session_events(session_id,kind,payload_json,created_at) VALUES(?,?,?,?)',
     )).run(id, kind, JSON.stringify(payload), new Date().toISOString());
@@ -2359,6 +2364,23 @@ export class Sessions {
         { ...effective, revision, created_at, updated_at, archived_at },
         this.nodes,
       );
+      if (options?.auto_compact) {
+        const autoCompactRuntime = { ...agentProfile.runtime, auto_compact: options.auto_compact };
+        const autoCompactBinding = {
+          provider: agentProfile.provider,
+          node_id: agentProfile.node_id,
+          node_runtime_hash: agentProfile.node_runtime_hash,
+          executable: agentProfile.executable,
+          executable_args: agentProfile.executable_args,
+          model: agentProfile.model,
+          runtime: autoCompactRuntime,
+        };
+        agentProfile = {
+          ...agentProfile,
+          runtime: autoCompactRuntime,
+          runtime_hash: hash(canonical(autoCompactBinding)),
+        };
+      }
       if (task.swarm_controls) {
         const swarmRuntime = { ...agentProfile.runtime, swarm: task.swarm_controls };
         const swarmBinding = {
@@ -3689,6 +3711,13 @@ export class Sessions {
         args.provider !== 'grok' &&
         Boolean(args.native_controls) &&
         args.native_controls?.permission_mode !== 'crossnode_read_only';
+      const conversationId = this.conversationForSession?.(args.id);
+      const interactiveGuidance =
+        Boolean(conversationId) &&
+        args.control !== 'compact' &&
+        !args.id.startsWith('handoff_') &&
+        turnGrant.swarm?.role !== 'worker' &&
+        !turnGrant.swarm?.unattended;
       const permissionContext = turnPermissionContext(turnGrant, {
         project_name: host.resolvedProjectName(),
         ...(activeWorkspaceRoot ? { workspace_root: activeWorkspaceRoot } : {}),
@@ -3696,6 +3725,7 @@ export class Sessions {
         agent_host_is_remote: agentHostIsRemote,
         agent_cwd_is_workspace: agentCwdIsWorkspace,
         checkout_id: boundCheckoutId,
+        interactive_guidance: interactiveGuidance,
       });
       if (attached.length)
         this.event(args.id, 'attachments.prepared', {
@@ -3723,7 +3753,6 @@ export class Sessions {
       if(args.resume_from && (typeof resumeId!=='string'||!resumeId))fail('STATE_UNKNOWN','The confirmed resume identity is unavailable.');
       const resume=typeof resumeId==='string'?resumeId:undefined;
       const fork = args.fork_from ? this.nativeFork(args.fork_from.session_id, args.fork_from.boundary) : undefined;
-      const conversationId = this.conversationForSession?.(args.id);
       // A queued turn may outlive an owner rename or an earlier native title notification.
       if (args.request_thread_title && (!conversationId || !this.db.prepare(
         "SELECT 1 FROM conversations WHERE id=? AND title_source='default' AND sidecar_of IS NULL AND deleted_at IS NULL AND archived_at IS NULL",

@@ -18,16 +18,39 @@ export const taskBrowserProcedures = {
     enabled: z.boolean(),
     service_ids: z.array(id).max(32),
     web_enabled: z.boolean().optional(),
+    som_annotate_default: z.boolean().optional(),
+  }),
+  'task_browsers.web_ai_recipes.list': scope,
+  'task_browsers.web_ai_recipes.upsert': scope.extend({
+    site: z.enum(['grokbot', 'chatgpt', 'gemini', 'flow']),
+    url: z.string().min(1).max(2000).optional(),
+    editor: z.string().min(1).max(400).optional(),
+    send: z.string().min(1).max(400).optional(),
+    stop: z.string().min(1).max(400).optional(),
+    response: z.string().min(1).max(400).optional(),
+    upload: z.string().min(1).max(400).optional(),
+    send_confirmation_required: z.boolean().optional(),
+    reset: z.boolean().optional(),
+  }),
+  'task_browsers.web_ai_profile.status': scope,
+  'task_browsers.web_ai_profile.reset': scope,
+  'task_browsers.confirm_send': tab.extend({
+    confirmation_id: id,
+    decision: z.enum(['approve', 'reject']),
   }),
   'task_browsers.open': scope
     .extend({
       id,
       service_id: id.optional(),
+      profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
+      profile_id: id.optional(),
       url: z.string().min(1).max(2000).optional(),
       width: z.number().int().min(320).max(1600).optional(),
       height: z.number().int().min(240).max(1200).optional(),
       initial_snapshot: z.boolean().optional(),
     })
+    .refine((input) => !input.profile_id || !input.profile_mode || input.profile_mode === 'named',
+      { message: 'profile_id requires a named profile.' })
     .refine(
       (input) =>
         Boolean(input.url) ||

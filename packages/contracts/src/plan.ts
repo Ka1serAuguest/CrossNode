@@ -2,12 +2,20 @@
  * Shared execution plan contract and pure reducer used by both coordinator projections
  * and workbench timeline rendering.
  *
- * Plan updates are whole-list snapshots (Claude TodoWrite, Codex turn/plan/updated,
- * Antigravity ACP plan). Subagent plans stay with their subagent.
+ * Plan updates are whole-list snapshots from either:
+ *  - native provider streams (Claude TodoWrite, Codex turn/plan/updated, Antigravity/Grok ACP plan), or
+ *  - Crossnode's universal `plan_update` MCP tool (`host.tool_result`), available to all 7 providers.
+ * Subagent plans stay with their subagent.
  */
 
-export type PlanStatus = 'pending' | 'in_progress' | 'completed';
-export type PlanItem = { key: string; text: string; activeText?: string; status: PlanStatus };
+export type PlanStatus = 'pending' | 'in_progress' | 'completed' | 'skipped' | 'failed';
+export type PlanItem = {
+  key: string;
+  text: string;
+  activeText?: string;
+  detail?: string;
+  status: PlanStatus;
+};
 export type Plan = {
   id: string;
   /** Event sequence of the first plan update: where the card sits in the timeline. */
@@ -29,14 +37,16 @@ const str = (value: unknown): string => {
 };
 
 function parseStatus(value: unknown): PlanStatus {
-  if (value === 'completed') return 'completed';
+  if (value === 'completed' || value === 'done') return 'completed';
   if (value === 'in_progress' || value === 'inProgress') return 'in_progress';
+  if (value === 'skipped') return 'skipped';
+  if (value === 'failed') return 'failed';
   return 'pending';
 }
 
 /** Keys follow the text, so a reordered or inserted item keeps its row (and its motion). */
 function normalizeItems(
-  list: Array<{ text: string; activeText?: string; status: PlanStatus }>,
+  list: Array<{ text: string; activeText?: string; detail?: string; status: PlanStatus }>,
 ): PlanItem[] {
   const seen = new Map<string, number>();
   const result: PlanItem[] = [];
@@ -47,7 +57,65 @@ function normalizeItems(
     result.push({ ...item, key: count ? `${item.text}#${count}` : item.text });
     if (result.length >= MAX_PLAN_ITEMS) break;
   }
+  // Enforce at most one active `in_progress` item (keep the latest/last active step).
+  let lastInProgress = -1;
+  for (let i = result.length - 1; i >= 0; i--) {
+    if (result[i]!.status === 'in_progress') {
+      lastInProgress = i;
+      break;
+    }
+  }
+  if (lastInProgress >= 0) {
+    for (let i = 0; i < lastInProgress; i++) {
+      if (result[i]!.status === 'in_progress') {
+        result[i] = { ...result[i]!, status: 'pending' };
+      }
+    }
+  }
   return result;
+}
+
+/** Normalize universal `plan_update` tool arguments or receipt payloads into a Plan update. */
+export function normalizePlanUpdatePayload(
+  raw: unknown,
+): Omit<Plan, 'id' | 'sequence'> | undefined {
+  if (!isRec(raw)) return undefined;
+  const rawList = Array.isArray(raw.steps)
+    ? raw.steps
+    : Array.isArray(raw.items)
+      ? raw.items
+      : null;
+  if (!rawList) return undefined;
+  const explanation = str(raw.explanation);
+  return {
+    items: normalizeItems(
+      rawList.filter(isRec).map((step: Rec) => {
+        const text = str(step.title ?? step.text ?? step.content ?? step.step);
+        const activeText = str(step.active_form ?? step.activeForm ?? step.activeText);
+        const detail = str(step.detail ?? step.note);
+        return {
+          text,
+          ...(activeText ? { activeText } : {}),
+          ...(detail ? { detail } : {}),
+          status: parseStatus(step.status),
+        };
+      }),
+    ),
+    ...(explanation ? { explanation } : {}),
+  };
+}
+
+/** Extract a plan snapshot from a `host.tool_result` event for `plan_update`. */
+export function extractPlanFromToolResult(
+  payload: unknown,
+): Omit<Plan, 'id' | 'sequence'> | undefined {
+  if (!isRec(payload) || payload.tool !== 'plan_update') return undefined;
+  // Subagent tool receipts carry `source`; keep subagent plans isolated from the parent main plan.
+  if (payload.source) return undefined;
+  const receipt = isRec(payload.result) ? payload.result : null;
+  const data = receipt && isRec(receipt.data) ? receipt.data : null;
+  if (!receipt || receipt.error || !data || data.error) return undefined;
+  return normalizePlanUpdatePayload(data.plan ?? data);
 }
 
 export function extractPlanUpdate(
@@ -132,9 +200,11 @@ export function sanitizePlan(value: unknown): Plan | null {
   const items = normalizeItems(
     value.items.filter(isRec).map((item: Rec) => {
       const activeText = str(item.activeText);
+      const detail = str(item.detail);
       return {
         text: str(item.text),
         ...(activeText ? { activeText } : {}),
+        ...(detail ? { detail } : {}),
         status: parseStatus(item.status),
       };
     }),
@@ -156,7 +226,13 @@ export function samePlan(a: Plan | null, b: Plan | null): boolean {
   for (let i = 0; i < a.items.length; i++) {
     const x = a.items[i];
     const y = b.items[i];
-    if (x.key !== y.key || x.text !== y.text || x.activeText !== y.activeText || x.status !== y.status) {
+    if (
+      x.key !== y.key ||
+      x.text !== y.text ||
+      x.activeText !== y.activeText ||
+      x.detail !== y.detail ||
+      x.status !== y.status
+    ) {
       return false;
     }
   }
@@ -166,12 +242,16 @@ export function samePlan(a: Plan | null, b: Plan | null): boolean {
 /** The latest plan of these events, or null when the agent wrote none (or cleared it). */
 export function buildPlanFromEvents(
   provider: string,
-  events: ReadonlyArray<{ sequence: number; payload: unknown }>,
+  events: ReadonlyArray<{ sequence: number; kind?: string; payload: unknown }>,
 ): Plan | null {
   let plan: Plan | null = null;
   for (const event of events) {
     const payload = isRec(event.payload) ? event.payload : {};
-    const update = extractPlanUpdate(provider, payload.native);
+    const update =
+      (event.kind === 'host.tool_result' || payload.kind === 'host.tool_result') &&
+      payload.tool === 'plan_update'
+        ? extractPlanFromToolResult(payload)
+        : extractPlanUpdate(provider, payload.native);
     if (!update) continue;
     plan = applyPlanUpdate(plan, event.sequence, update);
   }

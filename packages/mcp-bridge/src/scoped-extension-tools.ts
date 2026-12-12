@@ -42,7 +42,70 @@ export class ScopedExtensionTools {
   private revision=0;
   private client:BridgeClient;
   private localGate:boolean;
-  constructor(client:BridgeClient,localGate:boolean){this.client=client;this.localGate=localGate;}
+  private tokenCache:{path:string;mtimeMs:number;ctimeMs:number;size:number;token:string;checkedAtMs:number}|null=null;
+  private endpointCache:{origin:string;checkedAtMs:number}|null=null;
+  private readonly tokenTtlMs:number;
+  constructor(client:BridgeClient,localGate:boolean,options:{tokenTtlMs?:number}={}){
+    this.client=client;
+    this.localGate=localGate;
+    this.tokenTtlMs=options.tokenTtlMs??100;
+  }
+  invalidateTransportCache(){
+    this.tokenCache=null;
+    this.endpointCache=null;
+    this.client.invalidateCache();
+  }
+  private async readScopedToken(forceDisk=false):Promise<{token:string;fromCache:boolean}>{
+    const tokenPath=this.client.config.token_file;
+    const now=Date.now();
+    if(!forceDisk&&this.tokenCache&&this.tokenCache.path===tokenPath&&now-this.tokenCache.checkedAtMs<this.tokenTtlMs){
+      return {token:this.tokenCache.token,fromCache:true};
+    }
+    try{
+      const info=await fs.lstat(tokenPath);
+      if(!info.isFile()||info.isSymbolicLink()){
+        this.tokenCache=null;
+        fail('AUTH_REQUIRED','Capability file must be a regular non-symlink file.');
+      }
+      if(
+        !forceDisk&&
+        this.tokenCache&&
+        this.tokenCache.path===tokenPath&&
+        this.tokenCache.mtimeMs===info.mtimeMs&&
+        this.tokenCache.ctimeMs===info.ctimeMs&&
+        this.tokenCache.size===info.size
+      ){
+        this.tokenCache.checkedAtMs=now;
+        return {token:this.tokenCache.token,fromCache:true};
+      }
+      const token=(await fs.readFile(tokenPath,'utf8')).trim();
+      if(token.length<32){
+        this.tokenCache=null;
+        fail('AUTH_REQUIRED','Capability file is missing or invalid.');
+      }
+      this.tokenCache={
+        path:tokenPath,
+        mtimeMs:info.mtimeMs,
+        ctimeMs:info.ctimeMs,
+        size:info.size,
+        token,
+        checkedAtMs:now,
+      };
+      return {token,fromCache:false};
+    }catch(error){
+      this.tokenCache=null;
+      throw error;
+    }
+  }
+  private async resolveScopedEndpoint(forceRefresh=false):Promise<string>{
+    const now=Date.now();
+    if(!forceRefresh&&this.endpointCache&&now-this.endpointCache.checkedAtMs<this.tokenTtlMs){
+      return this.endpointCache.origin;
+    }
+    const origin=await this.client.endpoint();
+    this.endpointCache={origin,checkedAtMs:now};
+    return origin;
+  }
   watch(signalFile:string|undefined,changed:()=>void,options:{pollIntervalMs?:number;rewatchDelayMs?:number}={}){
     if(!this.localGate||!signalFile)return;
     this.stopWatch();
@@ -100,6 +163,7 @@ export class ScopedExtensionTools {
         this.lastSignalValue=value;
         this.revision++;this.generation=undefined;this.aliases.clear();this.advertised.clear();
         this.authorizedScope={status:'unknown'};this.authorizedRevision=undefined;
+        this.invalidateTransportCache();
         this.onChanged?.();
       }while(this.pollQueued&&!this.watchClosed);
     }finally{
@@ -112,17 +176,62 @@ export class ScopedExtensionTools {
     if(this.pollTimer){clearInterval(this.pollTimer);this.pollTimer=undefined;}
     if(this.rewatchTimer){clearTimeout(this.rewatchTimer);this.rewatchTimer=undefined;}
   }
-  close(){this.watchClosed=true;this.stopWatch();}
-  private async request(route:string,body:unknown,signal?:AbortSignal,discovery=false){
-    const token=(await fs.readFile(this.client.config.token_file,'utf8')).trim();
+  close(){this.watchClosed=true;this.stopWatch();this.invalidateTransportCache();}
+  private async request(
+    route:string,
+    body:unknown,
+    signal?:AbortSignal,
+    discovery=false,
+  ):Promise<Record<string,unknown>&{
+    generation?:number;
+    tools?:Tool[];
+    active?:boolean;
+    unscoped_builtin_tools?:boolean;
+    allowed_builtin_tools?:unknown;
+    tool_names?:unknown;
+    name?:string;
+  }>{
+    let tokenRead=await this.readScopedToken(false);
+    let token=tokenRead.token;
+    let retriedCachedAuth=false;
+    const payload=JSON.stringify(body);
     try{
-      const {response,bytes}=await readToolHttpResponse((await this.client.endpoint())+route,{
-        body:JSON.stringify(body),headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},signal,
-        ...(discovery?{idleTimeoutMs:15000,maxResponseBytes:4*1024*1024}:{})});
-      const value=JSON.parse(bytes.toString('utf8'));
-      if(!response.ok||value?.ok!==true)throw new CrossnodeError(value?.error?.code??'INVALID_RESPONSE',value?.error?.message??'Tool catalog response was not confirmed.');
-      return value.result;
+      while(true){
+        const origin=await this.resolveScopedEndpoint(retriedCachedAuth);
+        const {response,bytes}=await readToolHttpResponse(origin+route,{
+          body:payload,headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},signal,
+          ...(discovery?{idleTimeoutMs:15000,maxResponseBytes:4*1024*1024}:{})});
+        type ScopedToolHttpResponse={
+          ok?:unknown;
+          result?:Record<string,unknown>;
+          error?:{code?:string;message?:string};
+        };
+        let value:ScopedToolHttpResponse|null=null;
+        try{
+          value=JSON.parse(bytes.toString('utf8')) as ScopedToolHttpResponse|null;
+        }catch{
+          value=null;
+        }
+        if((response.status===401||response.status===403)&&tokenRead.fromCache&&!retriedCachedAuth){
+          this.invalidateTransportCache();
+          const refreshed=await this.readScopedToken(true).catch(()=>null);
+          if(refreshed&&refreshed.token!==token){
+            retriedCachedAuth=true;
+            tokenRead=refreshed;
+            token=refreshed.token;
+            continue;
+          }
+        }
+        if(!response.ok||value?.ok!==true){
+          if(response.status===401||response.status===403||value?.error?.code==='GRANT_REVOKED'||value?.error?.code==='AUTH_REQUIRED'){
+            this.invalidateTransportCache();
+          }
+          throw new CrossnodeError(value?.error?.code??'INVALID_RESPONSE',value?.error?.message??'Tool catalog response was not confirmed.');
+        }
+        return (value.result ?? {}) as Record<string,unknown>;
+      }
     }catch(error){
+      if(!(error instanceof CrossnodeError))this.invalidateTransportCache();
       if(error instanceof CrossnodeError)throw error;
       if(signal?.aborted)throw new CrossnodeError('CANCELLED','Tool request cancelled.');
       throw new CrossnodeError('TRANSPORT_UNKNOWN','The original tool response is unconfirmed. Preserve the idempotency key; do not invent another intent.');

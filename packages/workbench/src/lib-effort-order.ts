@@ -9,6 +9,7 @@ const EFFORT_RANK = new Map<string, number>([
   ['xhigh', 7],
   ['max', 8],
   ['ultra', 9],
+  ['persistent', 10],
 ]);
 
 export function effortOrderRank(id: string | null | undefined): number {

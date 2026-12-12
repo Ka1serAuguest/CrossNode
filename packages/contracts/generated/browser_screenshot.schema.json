@@ -30,6 +30,9 @@
       "type": "integer",
       "minimum": 20,
       "maximum": 100
+    },
+    "annotate_refs": {
+      "type": "boolean"
     }
   },
   "required": [

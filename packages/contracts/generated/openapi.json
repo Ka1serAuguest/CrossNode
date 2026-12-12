@@ -296,6 +296,21 @@
                     "$ref": "#/components/schemas/task_browsers.configure"
                   },
                   {
+                    "$ref": "#/components/schemas/task_browsers.web_ai_recipes.list"
+                  },
+                  {
+                    "$ref": "#/components/schemas/task_browsers.web_ai_recipes.upsert"
+                  },
+                  {
+                    "$ref": "#/components/schemas/task_browsers.web_ai_profile.status"
+                  },
+                  {
+                    "$ref": "#/components/schemas/task_browsers.web_ai_profile.reset"
+                  },
+                  {
+                    "$ref": "#/components/schemas/task_browsers.confirm_send"
+                  },
+                  {
                     "$ref": "#/components/schemas/task_browsers.open"
                   },
                   {
@@ -405,6 +420,12 @@
                   },
                   {
                     "$ref": "#/components/schemas/conversations.compact"
+                  },
+                  {
+                    "$ref": "#/components/schemas/conversations.prepare_handoff"
+                  },
+                  {
+                    "$ref": "#/components/schemas/conversations.switch_agent"
                   },
                   {
                     "$ref": "#/components/schemas/conversations.create"
@@ -548,6 +569,9 @@
                     "$ref": "#/components/schemas/swarm.refill_budget"
                   },
                   {
+                    "$ref": "#/components/schemas/swarm.set_budget_mode"
+                  },
+                  {
                     "$ref": "#/components/schemas/swarm.reconcile_unknown"
                   },
                   {
@@ -572,6 +596,9 @@
                     "$ref": "#/components/schemas/swarm.member_switch_model"
                   },
                   {
+                    "$ref": "#/components/schemas/swarm.member_switch_profile"
+                  },
+                  {
                     "$ref": "#/components/schemas/swarm.land_plan"
                   },
                   {
@@ -588,6 +615,9 @@
                   },
                   {
                     "$ref": "#/components/schemas/swarm.member_message"
+                  },
+                  {
+                    "$ref": "#/components/schemas/swarm.schedule.cancel"
                   },
                   {
                     "$ref": "#/components/schemas/nodes.ensure"
@@ -2047,6 +2077,9 @@
               },
               "web_enabled": {
                 "type": "boolean"
+              },
+              "som_annotate_default": {
+                "type": "boolean"
               }
             },
             "required": [
@@ -2054,6 +2087,360 @@
               "target",
               "enabled",
               "service_ids"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "task_browsers.web_ai_recipes.list": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "task_browsers.web_ai_recipes.list"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "team_conversation"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "project_id",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "task_browsers.web_ai_recipes.upsert": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "task_browsers.web_ai_recipes.upsert"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "team_conversation"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              "site": {
+                "type": "string",
+                "enum": [
+                  "grokbot",
+                  "chatgpt",
+                  "gemini",
+                  "flow"
+                ]
+              },
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "editor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "send": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "stop": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "response": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "upload": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 400
+              },
+              "send_confirmation_required": {
+                "type": "boolean"
+              },
+              "reset": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "project_id",
+              "target",
+              "site"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "task_browsers.web_ai_profile.status": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "task_browsers.web_ai_profile.status"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "team_conversation"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "project_id",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "task_browsers.web_ai_profile.reset": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "task_browsers.web_ai_profile.reset"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "team_conversation"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "project_id",
+              "target"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "task_browsers.confirm_send": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "task_browsers.confirm_send"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "conversation",
+                      "team_conversation"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              "browser_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "confirmation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "decision": {
+                "type": "string",
+                "enum": [
+                  "approve",
+                  "reject"
+                ]
+              }
+            },
+            "required": [
+              "project_id",
+              "target",
+              "browser_id",
+              "confirmation_id",
+              "decision"
             ],
             "additionalProperties": false
           }
@@ -2113,6 +2500,18 @@
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
               },
               "service_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "profile_mode": {
+                "type": "string",
+                "enum": [
+                  "named",
+                  "project",
+                  "ephemeral"
+                ]
+              },
+              "profile_id": {
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
               },
@@ -4396,6 +4795,42 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -5204,6 +5639,15 @@
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
               },
+              "mode": {
+                "default": "auto",
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "native",
+                  "crossnode_cc"
+                ]
+              },
               "instructions": {
                 "type": "string",
                 "minLength": 1,
@@ -5214,7 +5658,186 @@
               "conversation_id",
               "id",
               "expected_revision",
-              "idempotency_key"
+              "idempotency_key",
+              "mode"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "conversations.prepare_handoff": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "conversations.prepare_handoff"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "handoff_mode": {
+                "default": "cc_compact",
+                "type": "string",
+                "enum": [
+                  "cc_compact",
+                  "replay_recent",
+                  "clean"
+                ]
+              },
+              "compact_strategy": {
+                "type": "string",
+                "enum": [
+                  "llm",
+                  "deterministic"
+                ]
+              },
+              "instructions": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              },
+              "prepare_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "cancel_prepare_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "handoff_mode"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "conversations.switch_agent": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "conversations.switch_agent"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "expected_revision": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "idempotency_key": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target_agent_profile_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reasoning_effort": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "handoff_mode": {
+                "default": "cc_compact",
+                "type": "string",
+                "enum": [
+                  "cc_compact",
+                  "replay_recent",
+                  "clean"
+                ]
+              },
+              "compact_strategy": {
+                "type": "string",
+                "enum": [
+                  "llm",
+                  "deterministic"
+                ]
+              },
+              "instructions": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4000
+              },
+              "custom_summary": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 40000
+              },
+              "prepare_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "conversation_id",
+              "id",
+              "expected_revision",
+              "idempotency_key",
+              "target_agent_profile_id",
+              "handoff_mode"
             ],
             "additionalProperties": false
           }
@@ -5308,6 +5931,42 @@
                           "balanced",
                           "aggressive"
                         ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
                       },
                       {
                         "type": "null"
@@ -6211,6 +6870,42 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -7000,6 +7695,42 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -7460,6 +8191,42 @@
                           "balanced",
                           "aggressive"
                         ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
                       },
                       {
                         "type": "null"
@@ -8007,6 +8774,42 @@
                               "type": "null"
                             }
                           ]
+                        },
+                        "auto_compact": {
+                          "anyOf": [
+                            {
+                              "type": "object",
+                              "properties": {
+                                "mode": {
+                                  "type": "string",
+                                  "enum": [
+                                    "default",
+                                    "off",
+                                    "window"
+                                  ]
+                                },
+                                "window_tokens": {
+                                  "anyOf": [
+                                    {
+                                      "type": "integer",
+                                      "minimum": 16000,
+                                      "maximum": 2000000
+                                    },
+                                    {
+                                      "type": "null"
+                                    }
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "mode"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         }
                       },
                       "additionalProperties": false
@@ -8492,6 +9295,42 @@
                         "type": "null"
                       }
                     ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "additionalProperties": false
@@ -8898,6 +9737,20 @@
                   "snapshot_patch"
                 ]
               },
+              "wake_limit_mode": {
+                "default": "adaptive",
+                "type": "string",
+                "enum": [
+                  "adaptive",
+                  "fixed",
+                  "unlimited"
+                ]
+              },
+              "epoch_wake_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              },
               "max_active_workers": {
                 "default": 6,
                 "type": "integer",
@@ -8994,6 +9847,9 @@
                   "additionalProperties": false
                 }
               },
+              "new_context": {
+                "type": "boolean"
+              },
               "idempotency_key": {
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
@@ -9006,6 +9862,7 @@
               "attachments",
               "permission_ceiling",
               "base_mode",
+              "wake_limit_mode",
               "max_active_workers",
               "authorized_slots"
             ],
@@ -9170,6 +10027,9 @@
                 "type": "boolean"
               },
               "await_dispatch": {
+                "type": "boolean"
+              },
+              "new_context": {
                 "type": "boolean"
               },
               "idempotency_key": {
@@ -9400,11 +10260,74 @@
               "open_new_epoch": {
                 "default": true,
                 "type": "boolean"
+              },
+              "wake_limit_mode": {
+                "type": "string",
+                "enum": [
+                  "adaptive",
+                  "fixed",
+                  "unlimited"
+                ]
+              },
+              "fixed_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
               }
             },
             "required": [
               "swarm_id",
               "open_new_epoch"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "swarm.set_budget_mode": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "swarm.set_budget_mode"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "swarm_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "wake_limit_mode": {
+                "type": "string",
+                "enum": [
+                  "adaptive",
+                  "fixed",
+                  "unlimited"
+                ]
+              },
+              "fixed_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 10000
+              }
+            },
+            "required": [
+              "swarm_id",
+              "wake_limit_mode"
             ],
             "additionalProperties": false
           }
@@ -9442,6 +10365,19 @@
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
               },
+              "member_names": {
+                "minItems": 1,
+                "maxItems": 32,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+                }
+              },
+              "all_unknown": {
+                "type": "boolean",
+                "const": true
+              },
               "resolution": {
                 "type": "string",
                 "enum": [
@@ -9459,6 +10395,10 @@
                   "force_discard"
                 ]
               },
+              "resume_pending": {
+                "default": false,
+                "type": "boolean"
+              },
               "note": {
                 "type": "string",
                 "maxLength": 2000
@@ -9470,9 +10410,9 @@
             },
             "required": [
               "swarm_id",
-              "member_name",
               "resolution",
               "worktree_action",
+              "resume_pending",
               "idempotency_key"
             ],
             "additionalProperties": false
@@ -9839,10 +10779,21 @@
                 "type": "string",
                 "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
               },
-              "model": {
+              "agent_profile_id": {
                 "type": "string",
-                "minLength": 1,
-                "maxLength": 200
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               },
               "reasoning_effort": {
                 "anyOf": [
@@ -9873,6 +10824,91 @@
             "required": [
               "swarm_id",
               "target_name",
+              "reason",
+              "idempotency_key"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "swarm.member_switch_profile": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "swarm.member_switch_profile"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "swarm_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "target_name": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "agent_profile_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "model": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reasoning_effort": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "cancel_active_turn": {
+                "type": "boolean"
+              },
+              "reason": {
+                "default": "Switched profile by owner.",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2000
+              },
+              "idempotency_key": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "swarm_id",
+              "target_name",
+              "agent_profile_id",
               "reason",
               "idempotency_key"
             ],
@@ -10250,6 +11286,52 @@
               "attachments",
               "priority",
               "interrupt_if_unsteerable",
+              "idempotency_key"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "swarm.schedule.cancel": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "swarm.schedule.cancel"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "swarm_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "schedule_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "idempotency_key": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "swarm_id",
+              "schedule_id",
               "idempotency_key"
             ],
             "additionalProperties": false
@@ -19378,6 +20460,17 @@
               "usage_limit_auto_continue": {
                 "type": "boolean"
               },
+              "interleaved_progress_commentary": {
+                "type": "boolean"
+              },
+              "swarm_auto_bootstrap": {
+                "type": "string",
+                "enum": [
+                  "on_user_request",
+                  "always",
+                  "manual_only"
+                ]
+              },
               "last_route": {
                 "anyOf": [
                   {
@@ -23772,6 +24865,42 @@
                             "type": "null"
                           }
                         ]
+                      },
+                      "auto_compact": {
+                        "anyOf": [
+                          {
+                            "type": "object",
+                            "properties": {
+                              "mode": {
+                                "type": "string",
+                                "enum": [
+                                  "default",
+                                  "off",
+                                  "window"
+                                ]
+                              },
+                              "window_tokens": {
+                                "anyOf": [
+                                  {
+                                    "type": "integer",
+                                    "minimum": 16000,
+                                    "maximum": 2000000
+                                  },
+                                  {
+                                    "type": "null"
+                                  }
+                                ]
+                              }
+                            },
+                            "required": [
+                              "mode"
+                            ],
+                            "additionalProperties": false
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       }
                     },
                     "additionalProperties": false
@@ -24557,6 +25686,42 @@
                           "balanced",
                           "aggressive"
                         ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "auto_compact": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "mode": {
+                            "type": "string",
+                            "enum": [
+                              "default",
+                              "off",
+                              "window"
+                            ]
+                          },
+                          "window_tokens": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 16000,
+                                "maximum": 2000000
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "mode"
+                        ],
+                        "additionalProperties": false
                       },
                       {
                         "type": "null"
@@ -26127,6 +27292,8 @@
                       "agent_native_approval",
                       "agent_user_input",
                       "agent_user_input_cancel",
+                      "plan_update",
+                      "ask_user_questions",
                       "workspace_info",
                       "files_list",
                       "files_read",
@@ -26191,6 +27358,7 @@
                       "swarm_switch_model",
                       "swarm_cancel_turn",
                       "swarm_kill",
+                      "swarm_schedule",
                       "swarm_overview_update",
                       "swarm_land_plan",
                       "swarm_land_execute",
@@ -27952,6 +29120,11 @@
     "trash.clear",
     "task_browsers.list",
     "task_browsers.configure",
+    "task_browsers.web_ai_recipes.list",
+    "task_browsers.web_ai_recipes.upsert",
+    "task_browsers.web_ai_profile.status",
+    "task_browsers.web_ai_profile.reset",
+    "task_browsers.confirm_send",
     "task_browsers.open",
     "task_browsers.open_file",
     "task_browsers.prewarm",
@@ -27989,6 +29162,8 @@
     "conversations.goal.set",
     "conversations.goal.update",
     "conversations.compact",
+    "conversations.prepare_handoff",
+    "conversations.switch_agent",
     "conversations.create",
     "conversations.get",
     "conversations.prepare",
@@ -28036,6 +29211,7 @@
     "swarm.pause",
     "swarm.resume",
     "swarm.refill_budget",
+    "swarm.set_budget_mode",
     "swarm.reconcile_unknown",
     "swarm.landing_confirm",
     "swarm.landing_abort",
@@ -28044,12 +29220,14 @@
     "swarm.member_retry",
     "swarm.member_kill",
     "swarm.member_switch_model",
+    "swarm.member_switch_profile",
     "swarm.land_plan",
     "swarm.land_execute",
     "swarm.board_read",
     "swarm.inspect_evidence",
     "swarm.member_sessions",
     "swarm.member_message",
+    "swarm.schedule.cancel",
     "nodes.ensure",
     "nodes.pool.get",
     "nodes.pool.configure",

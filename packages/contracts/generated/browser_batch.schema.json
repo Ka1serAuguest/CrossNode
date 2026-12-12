@@ -28,6 +28,7 @@
               "scroll",
               "drag",
               "upload",
+              "drop_files",
               "dialog",
               "wait_for"
             ]
@@ -142,6 +143,16 @@
               "maxLength": 4096
             }
           },
+          "upload_mode": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "input",
+              "file_chooser",
+              "drop",
+              "paste"
+            ]
+          },
           "accept": {
             "type": "boolean"
           },
@@ -162,13 +173,24 @@
               "hidden",
               "attached",
               "detached",
-              "network_idle"
+              "network_idle",
+              "stable"
             ]
+          },
+          "stable_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 30000
+          },
+          "stop_selector": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
           },
           "timeout_ms": {
             "type": "integer",
             "minimum": 100,
-            "maximum": 15000
+            "maximum": 120000
           }
         },
         "required": [

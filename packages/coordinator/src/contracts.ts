@@ -227,6 +227,8 @@ export const procedures = {
       notify_approvals: z.boolean().optional(),
       memory_enabled: z.boolean().optional(),
       usage_limit_auto_continue: z.boolean().optional(),
+      interleaved_progress_commentary: z.boolean().optional(),
+      swarm_auto_bootstrap: z.enum(['on_user_request', 'always', 'manual_only']).optional(),
       last_route: workbenchLastRouteSchema.nullable().optional(),
       reply_font_style: z.enum(['serif', 'sans']).optional(),
       local_font_family: optionalFontFamilySchema,
@@ -241,6 +243,7 @@ export const procedures = {
         value.notify_approvals !== undefined ||
         value.memory_enabled !== undefined ||
         value.usage_limit_auto_continue !== undefined ||
+        value.interleaved_progress_commentary !== undefined || value.swarm_auto_bootstrap !== undefined ||
         value.last_route !== undefined ||
         value.reply_font_style !== undefined ||
         value.local_font_family !== undefined ||
