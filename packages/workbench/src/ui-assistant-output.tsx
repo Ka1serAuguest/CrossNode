@@ -1,6 +1,7 @@
 import { t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { memo, startTransition, useMemo, useState } from 'react';
 import type { AssistantOutput, AssistantOutputMessage, ReplyImageSnapshot } from '../../contracts/src/assistant-output.ts';
+import { stripStreamingNextStepsSuffix } from '../../contracts/src/next-steps.ts';
 import { useStreamText } from './lib-stream-text.ts';
 import { useLiveStreamText } from './lib-live-stream.ts';
 import { Markdown } from './ui-markdown.tsx';
@@ -26,8 +27,10 @@ const OutputText = memo(function OutputText({
   sessionId?: string;
   messageId?: string;
 }) {
-  const liveText = useLiveStreamText(sessionId, messageId, text, streaming);
-  const displayed = useStreamText(liveText, streaming);
+  // The last render boundary for assistant text: a raw `<!-- crossnode:next_steps ... -->`
+  // marker can never reach the DOM here, whether the text is streaming, settled or legacy.
+  const liveText = useLiveStreamText(sessionId, messageId, stripStreamingNextStepsSuffix(text), streaming);
+  const displayed = useStreamText(stripStreamingNextStepsSuffix(liveText), streaming);
   return <ReplyMarkdown text={displayed} streaming={streaming} />;
 });
 
@@ -121,7 +124,7 @@ export function AssistantOutputBody({ output, streaming, pending, pendingLabel, 
       </ol> : null}</SmoothHeight>
     </details> : null}
     {!textInTimeline && live && latestProgress && !processOpen ?
-      <p className="assistant-process-latest" key={latestProgress.id}>{latestProgress.text}</p> : null}
+      <p className="assistant-process-latest" key={latestProgress.id}>{stripStreamingNextStepsSuffix(latestProgress.text)}</p> : null}
     {interrupted ? <p className="assistant-output-note" data-tone="interrupted">
       {noBody && process.length === 0 ? tr("回复已中断，未收到正文。", "Reply interrupted. No content was received.") : tr("回复已中断，已收到的内容已保留。", "Reply interrupted. Received content has been preserved.")}
     </p> : unknown ? <p className="assistant-output-note">{tr("最终答复尚未确认。", "Final answer not yet confirmed.")}</p> : null}

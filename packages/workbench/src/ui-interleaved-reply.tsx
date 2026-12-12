@@ -5,6 +5,7 @@ import { clock } from './lib-format.ts';
 import type { Interjection, ReplyTimelinePart } from './lib-interjection-transcript.ts';
 import { UserQuestionEntries } from './ui-user-questions.tsx';
 import { TurnTimeline, type ReplyElement, type TurnExecution } from './ui-turn-timeline.tsx';
+import { stripStreamingNextStepsSuffix } from '../../contracts/src/next-steps.ts';
 
 const noop = () => {};
 
@@ -61,7 +62,7 @@ export const InterleavedReply = memo(function InterleavedReply({ element, parts,
     return cloneElement(element, {
       key: fragmentKey,
       // Continuation headers belong only to the Markdown projection, never a message's raw/copy text.
-      text: part.text,
+      text: stripStreamingNextStepsSuffix(part.text),
       assistantOutput: part.output?.messages.length || part.output?.images?.length ? part.render_output ?? part.output : undefined,
       before: index === first ? props.before : null,
       children: index === last ? props.children : null,

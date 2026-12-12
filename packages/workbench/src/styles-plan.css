@@ -122,18 +122,21 @@
   color: var(--ink);
   font: 13px/1.55 var(--sans);
 }
+/* Done rows are marked by their tick and muted ink — never struck through. */
 .turn-plan-text {
   overflow-wrap: anywhere;
-  text-decoration: line-through;
-  text-decoration-color: transparent;
-  text-decoration-thickness: 1px;
 }
 .turn-plan-item[data-status='pending'] .turn-plan-text {
   color: var(--ink-2);
 }
 .turn-plan-item[data-status='completed'] .turn-plan-text {
   color: var(--ink-3);
-  text-decoration-color: currentColor;
+}
+.turn-plan-item[data-status='skipped'] .turn-plan-text {
+  color: var(--ink-3);
+}
+.turn-plan-item[data-status='failed'] .turn-plan-text {
+  color: var(--ink-2);
 }
 .turn-plan-item[data-status='interrupted'] .turn-plan-text {
   color: var(--ink-2);
@@ -149,6 +152,18 @@
   font-weight: 500;
   line-height: 1.6;
   vertical-align: 1px;
+}
+.turn-plan-item-tag[data-tone='skipped'] {
+  background: var(--paper-2);
+  color: var(--ink-3);
+}
+.turn-plan-item-tag[data-tone='failed'] {
+  background: color-mix(in srgb, var(--saffron) 18%, transparent);
+  color: var(--saffron-ink);
+}
+.turn-plan-state[data-tone='failed'] {
+  background: color-mix(in srgb, var(--saffron) 18%, transparent);
+  color: var(--saffron-ink);
 }
 
 /* The mark sits on the first text line. */
@@ -180,6 +195,30 @@
   stroke-width: 1.5;
   stroke-linecap: round;
   opacity: 0;
+}
+.turn-plan-skip,
+.turn-plan-fail {
+  fill: none;
+  stroke: var(--ink-3);
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+}
+.turn-plan-item[data-status='skipped'] .turn-plan-skip {
+  opacity: 1;
+}
+.turn-plan-item[data-status='failed'] .turn-plan-fail {
+  opacity: 1;
+  stroke: var(--saffron-ink);
+}
+.turn-plan-item[data-status='failed'] .turn-plan-ring {
+  stroke: var(--saffron);
+  stroke-dasharray: none;
+}
+.turn-plan-item[data-status='skipped'] .turn-plan-ring {
+  stroke-dasharray: none;
+  opacity: 0.6;
 }
 .turn-plan-item[data-status='in_progress'] .turn-plan-ring,
 .turn-plan-head-mark[data-status='in_progress'] .turn-plan-ring {
@@ -221,7 +260,7 @@
     animation: conversation-swap 220ms var(--ease) both;
   }
   .turn-plan-text {
-    transition: color 240ms var(--ease), text-decoration-color 240ms var(--ease);
+    transition: color 240ms var(--ease);
   }
   .turn-plan-ring {
     transition: fill 220ms var(--ease), stroke 220ms var(--ease);
@@ -241,6 +280,22 @@
 }
 .turn-plan[data-open='1'] .turn-plan-chev {
   transform: rotate(90deg);
+}
+
+/* The Overview variant is a plain always-open checklist: no header, no fold. */
+.turn-plan[data-variant='overview'] {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.turn-plan[data-variant='overview'] .turn-plan-body {
+  padding: 0;
+}
+.turn-plan[data-variant='overview'] .turn-plan-list {
+  max-height: min(260px, 34vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
 }
 
 @keyframes turn-plan-spin {

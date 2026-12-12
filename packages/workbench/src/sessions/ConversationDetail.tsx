@@ -18,6 +18,9 @@ import {
 import { replyTimelineParts, mergeInterjectionReceipts, renderedCallBatchIds, renderedInterjectionIds, tailOrphanInterjections, type ReplyCallAnchor } from '../lib-interjection-transcript.ts';
 import { InterleavedReply } from '../ui-interleaved-reply.tsx';
 import { PlanCard } from '../ui-plan.tsx';
+import { NextStepsBar } from '../ui-next-steps.tsx';
+import { shouldShowNextSteps } from '../lib-next-steps.ts';
+import { stripStreamingNextStepsSuffix } from '../../../contracts/src/next-steps.ts';
 import { getCachedPlan, samePlan, type Plan } from '../lib-plan.ts';
 import { sessionExtensionChanges, type TurnExtensionChanges } from '../lib-extension-changes.ts';
 import { lazyOptional } from '../ui-lazy-optional.tsx';
@@ -36,6 +39,7 @@ import {
   clearLiveStreamOverlay,
   extractLiveTextDelta,
   isStartupProgress,
+  markLiveStreamBoundary,
   notifySharedSessionStreamReset,
   pauseLiveStreamOverlay,
   publishSharedSessionEvent,
@@ -1954,6 +1958,9 @@ export function ConversationDetail({
       }
       if (document.hidden) return;
       const classified = extractLiveTextDelta(event.session_id, event);
+      // Anything that is not visible text (tool call, thought, structural frame) ends the current
+      // commentary paragraph, so the next chunk reads as its own beat instead of gluing on.
+      if (classified.kind !== 'delta') markLiveStreamBoundary(event.session_id);
       if (event.sequence > replayUntilSeqRef.current) {
         if (classified.kind === 'delta') {
           if (event.session_id === sentHere.current && !hiddenByMaximize &&
@@ -2598,6 +2605,8 @@ export function ConversationDetail({
   // Keep queued-edit hooks above early returns so hook order stays unconditional.
   const [queuedEditRequest, setQueuedEditRequest] = useState<{ id: string; nonce: number } | null>(null);
   const [composerSeedNonce, setComposerSeedNonce] = useState(0);
+  // Sending (or prefilling) a suggestion retires the bar for that turn immediately.
+  const [dismissedNextStepsTurnId, setDismissedNextStepsTurnId] = useState<string | null>(null);
   useEffect(() => {
     setQueuedEditRequest(null);
   }, [conversationId]);
@@ -4167,11 +4176,11 @@ export function ConversationDetail({
                     <ChatMessage
                       role="assistant"
                       imageScopeKey={turn.id}
-                      text={
+                      text={stripStreamingNextStepsSuffix(
                         turn.goal
                           ? goalReplyText(turn.assistant_text, turn.goal.report_tag, running)
-                          : turn.assistant_text
-                      }
+                          : turn.assistant_text,
+                      )}
                       assistantOutput={
                         isEmptyPrelaunchConfigurationRejection(turn)
                           ? undefined
@@ -4325,6 +4334,27 @@ export function ConversationDetail({
                       }}
                       onQuestionChanged={questions.changed}
                     />
+                    {index === visibleTurns.length - 1 && turn.id === latestVisibleTurn?.id && shouldShowNextSteps({
+                      suggestions: turn.assistant_output?.next_steps,
+                      latestTurnId: turn.id,
+                      dismissedTurnId: dismissedNextStepsTurnId,
+                      turnOutputStatus: turn.assistant_output?.status,
+                      turnStatus: turn.status,
+                      sessionActive: running || queued,
+                      pendingSend: !!pendingSend,
+                      readOnly: !!c.archived || !!c.deleted,
+                      isSwarmWorker: false,
+                    }) ? (
+                      <NextStepsBar
+                        turnId={turn.id}
+                        suggestions={turn.assistant_output?.next_steps ?? []}
+                        onSend={async (prompt) => {
+                          setDismissedNextStepsTurnId(turn.id);
+                          return await sendNewMainTurn(prompt, []);
+                        }}
+                        onPrefill={(prompt) => returnDraftToComposer(prompt)}
+                      />
+                    ) : null}
                     {renderCallBatches(unplacedReplyCalls)}
                     {renderInterjections(
                       settledTranscriptInterjections.filter(

@@ -193,3 +193,227 @@ export function buildScheduleCancelParams(input: {
     idempotency_key: input.idempotencyKey,
   };
 }
+
+/**
+ * Owner-side creation. The backend has no owner `swarm.schedule.create` procedure (the schedule
+ * store refuses `__owner__`), so the pane compiles a structured directive and hands it to
+ * `@coordinator` through `swarm.send`; the coordinator creates it with its `swarm_schedule` tool.
+ * Bounds mirror `packages/contracts/src/swarm-tools.ts` and `packages/swarm/src/schedules.ts`.
+ */
+export const SCHEDULE_DELAY_MIN_SECONDS = 5;
+export const SCHEDULE_DELAY_MAX_SECONDS = 86_400;
+export const SCHEDULE_INTERVAL_MIN_SECONDS = 15;
+export const SCHEDULE_INTERVAL_MAX_SECONDS = 86_400;
+export const SCHEDULE_MAX_RUNS = 100;
+export const SCHEDULE_MAX_ACTIVE = 20;
+export const SCHEDULE_NAME_MAX_CHARS = 80;
+export const SCHEDULE_PROMPT_MAX_CHARS = 4000;
+/** The Swarm protocol's fixed coordinator member name. */
+export const SCHEDULE_COORDINATOR_NAME = 'coordinator';
+
+export type SwarmScheduleDraftTrigger = 'delay' | 'interval' | 'cron';
+
+export interface SwarmScheduleDraft {
+  trigger: SwarmScheduleDraftTrigger;
+  /** Seconds for `delay` / `interval`; unused for `cron`. */
+  seconds: number;
+  cron: string;
+  targetName: string;
+  prompt: string;
+  name: string;
+  /** `null` keeps the backend default (one run for a delay, 20 for repeating triggers). */
+  maxRuns: number | null;
+}
+
+export const emptySwarmScheduleDraft = (targetName = SCHEDULE_COORDINATOR_NAME): SwarmScheduleDraft => ({
+  trigger: 'delay',
+  seconds: 300,
+  cron: '0 9 * * 1-5',
+  targetName,
+  prompt: '',
+  name: '',
+  maxRuns: null,
+});
+
+const CRON_FIELD_RANGES: ReadonlyArray<readonly [number, number]> = [
+  [0, 59], // minute
+  [0, 23], // hour
+  [1, 31], // day of month
+  [1, 12], // month
+  [0, 7], // day of week (0 and 7 are Sunday)
+];
+
+function cronFieldValid(source: string, [min, max]: readonly [number, number]): boolean {
+  for (const part of source.split(',')) {
+    const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(part);
+    if (!match) return false;
+    const [, range, stepText] = match;
+    const step = stepText === undefined ? 1 : Number(stepText);
+    if (!Number.isInteger(step) || step < 1) return false;
+    let start = min;
+    let end = max;
+    if (range !== '*') {
+      const bounds = range!.split('-').map(Number);
+      start = bounds[0]!;
+      end = bounds[1] === undefined ? (stepText === undefined ? bounds[0]! : max) : bounds[1]!;
+    }
+    if (start < min || end > max || start > end) return false;
+  }
+  return true;
+}
+
+/** Standard 5-field cron (minute hour day-of-month month day-of-week), same rules as the backend. */
+export function isValidCronExpression(expression: string): boolean {
+  const fields = expression.trim().split(/\s+/);
+  if (fields.length !== 5) return false;
+  return fields.every((field, index) => cronFieldValid(field, CRON_FIELD_RANGES[index]!));
+}
+
+export type SwarmScheduleDraftField = 'seconds' | 'cron' | 'target' | 'prompt' | 'name' | 'maxRuns';
+
+export interface SwarmScheduleDraftIssue {
+  field: SwarmScheduleDraftField;
+  message: string;
+}
+
+/** Every problem with a draft, in field order; an empty list means the directive can be sent. */
+export function validateSwarmScheduleDraft(draft: SwarmScheduleDraft): SwarmScheduleDraftIssue[] {
+  const issues: SwarmScheduleDraftIssue[] = [];
+  if (draft.trigger === 'cron') {
+    if (!isValidCronExpression(draft.cron)) {
+      issues.push({
+        field: 'cron',
+        message: t('cron 需为 5 段：分 时 日 月 周，例如 0 9 * * 1-5', 'cron needs 5 fields: minute hour day month weekday, e.g. 0 9 * * 1-5'),
+      });
+    }
+  } else {
+    const min = draft.trigger === 'delay' ? SCHEDULE_DELAY_MIN_SECONDS : SCHEDULE_INTERVAL_MIN_SECONDS;
+    const max = draft.trigger === 'delay' ? SCHEDULE_DELAY_MAX_SECONDS : SCHEDULE_INTERVAL_MAX_SECONDS;
+    if (!Number.isInteger(draft.seconds) || draft.seconds < min || draft.seconds > max) {
+      issues.push({
+        field: 'seconds',
+        message: t(`秒数需为 ${min}–${max} 的整数`, `Seconds must be a whole number between ${min} and ${max}`),
+      });
+    }
+  }
+  if (!draft.targetName.trim()) {
+    issues.push({ field: 'target', message: t('请选择唤醒目标', 'Pick a wake-up target') });
+  }
+  const prompt = draft.prompt.trim();
+  if (!prompt) {
+    issues.push({ field: 'prompt', message: t('请填写到点后要执行的提示词', 'Write the prompt to run on wake-up') });
+  } else if (prompt.length > SCHEDULE_PROMPT_MAX_CHARS) {
+    issues.push({
+      field: 'prompt',
+      message: t(`提示词最长 ${SCHEDULE_PROMPT_MAX_CHARS} 字符`, `Prompt is at most ${SCHEDULE_PROMPT_MAX_CHARS} characters`),
+    });
+  }
+  if (draft.name.trim().length > SCHEDULE_NAME_MAX_CHARS) {
+    issues.push({
+      field: 'name',
+      message: t(`名称最长 ${SCHEDULE_NAME_MAX_CHARS} 字符`, `Name is at most ${SCHEDULE_NAME_MAX_CHARS} characters`),
+    });
+  }
+  if (
+    draft.maxRuns !== null &&
+    (!Number.isInteger(draft.maxRuns) || draft.maxRuns < 1 || draft.maxRuns > SCHEDULE_MAX_RUNS)
+  ) {
+    issues.push({
+      field: 'maxRuns',
+      message: t(`最多运行次数需为 1–${SCHEDULE_MAX_RUNS} 的整数`, `Max runs must be a whole number between 1 and ${SCHEDULE_MAX_RUNS}`),
+    });
+  }
+  return issues;
+}
+
+/** The `swarm_schedule` tool arguments a draft maps to (without the tool's own idempotency key). */
+export function buildScheduleToolArgs(draft: SwarmScheduleDraft): Record<string, unknown> {
+  const args: Record<string, unknown> = { action: 'create', target_name: draft.targetName.trim() };
+  const name = draft.name.trim();
+  if (name) args.name = name;
+  if (draft.trigger === 'cron') args.cron = draft.cron.trim().replace(/\s+/g, ' ');
+  else if (draft.trigger === 'delay') args.delay_seconds = draft.seconds;
+  else args.interval_seconds = draft.seconds;
+  if (draft.maxRuns !== null) args.max_runs = draft.maxRuns;
+  args.prompt = draft.prompt.trim();
+  return args;
+}
+
+/** A directive the coordinator can execute verbatim: one `swarm_schedule` create, nothing else. */
+export function buildScheduleCreateDirective(draft: SwarmScheduleDraft): string {
+  return [
+    '[Owner directive · scheduled wake-up]',
+    'Create exactly ONE Crossnode Swarm scheduled wake-up with the `swarm_schedule` tool, using the arguments below verbatim. Do not change them, do not spawn workers, and do not start any other work for this request.',
+    '<swarm_schedule_args>',
+    JSON.stringify(buildScheduleToolArgs(draft)),
+    '</swarm_schedule_args>',
+    'When the tool returns, reply with one short line naming the schedule id and its next run time.',
+  ].join('\n');
+}
+
+export interface ScheduleCreateSendParams {
+  swarm_id: string;
+  text: string;
+  idempotency_key: string;
+}
+
+/** Params for `swarm.send`: the directive reaches `@coordinator`, which owns schedule creation. */
+export function buildScheduleCreateSendParams(input: {
+  swarmId: string;
+  draft: SwarmScheduleDraft;
+  idempotencyKey: string;
+}): ScheduleCreateSendParams {
+  return {
+    swarm_id: input.swarmId,
+    text: buildScheduleCreateDirective(input.draft),
+    idempotency_key: input.idempotencyKey,
+  };
+}
+
+export interface SwarmScheduleTargetOption {
+  name: string;
+  label: string;
+}
+
+/** Coordinator first, then live members; a killed member can never be woken. */
+export function scheduleTargetOptions(
+  members: ReadonlyArray<{ name: string; role?: string; member_state?: string }>,
+): SwarmScheduleTargetOption[] {
+  const options: SwarmScheduleTargetOption[] = [];
+  const push = (name: string) => {
+    if (name && !options.some((option) => option.name === name)) options.push({ name, label: '@' + name });
+  };
+  push(SCHEDULE_COORDINATOR_NAME);
+  for (const member of members) {
+    if (member.member_state === 'killed' || member.member_state === 'killing') continue;
+    push(member.name);
+  }
+  return options;
+}
+
+export function scheduleTriggerBadgeText(view: SwarmScheduleView): string {
+  if (view.trigger === 'cron') return 'Cron';
+  if (view.trigger === 'interval') return t('周期', 'Interval');
+  if (view.trigger === 'delay') return t('倒计时', 'Countdown');
+  return t('未知', 'Unknown');
+}
+
+const pad2 = (value: number) => String(value).padStart(2, '0');
+
+/** Ticking countdown to the next fire: `1 天 02:03:04`, `05:09`, or `即将触发` once it is due. */
+export function scheduleCountdownText(view: SwarmScheduleView, nowMs: number): string | null {
+  if (!view.nextRunAt) return null;
+  const ms = Date.parse(view.nextRunAt);
+  if (!Number.isFinite(ms)) return null;
+  const delta = ms - nowMs;
+  if (delta <= 0) return t('即将触发', 'Due now');
+  const total = Math.floor(delta / 1000);
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const seconds = total % 60;
+  const clock = `${pad2(hours)}:${pad2(minutes)}:${pad2(seconds)}`;
+  if (days) return t(`${days} 天 ${clock}`, `${days}d ${clock}`);
+  if (hours) return clock;
+  return `${pad2(minutes)}:${pad2(seconds)}`;
+}

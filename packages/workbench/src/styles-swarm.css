@@ -1474,3 +1474,121 @@ button.swarm-card { cursor: pointer; }
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+
+/* Scheduled wake-ups: trigger / status badges, the ticking countdown, and the quick creator. */
+.swarm-schedules > summary .swarm-schedules-add {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font: 600 11px/1.3 var(--sans);
+  letter-spacing: 0;
+  text-transform: none;
+  cursor: pointer;
+}
+.swarm-schedules > summary .swarm-schedules-add:hover {
+  border-color: color-mix(in srgb, var(--persimmon) 45%, var(--line));
+  color: var(--ink);
+}
+.swarm-schedule-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.swarm-schedule-head b {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.swarm-schedule-badge {
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-3);
+  font: 600 10.5px/1.5 var(--sans);
+  white-space: nowrap;
+}
+.swarm-schedule-badge[data-kind='trigger'] {
+  border-color: color-mix(in srgb, var(--persimmon) 35%, var(--line));
+  color: var(--persimmon-ink);
+}
+.swarm-schedule-badge[data-status='active'] {
+  border-color: color-mix(in srgb, var(--moss) 40%, var(--line));
+  background: var(--moss-tint);
+  color: var(--moss-ink);
+}
+.swarm-schedule-badge[data-status='paused'] {
+  border-color: color-mix(in srgb, var(--saffron) 40%, var(--line));
+  background: var(--saffron-tint);
+  color: var(--saffron-ink);
+}
+.swarm-schedule-badge[data-status='cancelled'] {
+  border-color: color-mix(in srgb, var(--brick) 30%, var(--line));
+  color: var(--brick);
+}
+.swarm-schedule-target {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font: 600 11px/1.6 var(--mono);
+}
+.swarm-schedule-side {
+  flex: none;
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+}
+.swarm-schedule-countdown {
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font: 600 12px/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.swarm-schedule-countdown[data-overdue='true'] {
+  border-color: color-mix(in srgb, var(--brick) 40%, var(--line));
+  color: var(--brick);
+}
+.swarm-schedule-creator {
+  display: grid;
+  gap: 10px;
+  margin: 0 12px 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--r-l);
+  background: var(--paper-2);
+}
+.swarm-schedule-creator-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+.swarm-schedule-creator textarea {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+}
+.swarm-schedule-creator-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.swarm-schedule-creator-note {
+  flex: 1;
+  min-width: 180px;
+  color: var(--ink-3);
+  font-size: 11px;
+  line-height: 1.45;
+}

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { UserInputRecord, UserQuestion } from '../../contracts/src/user-input.ts';
 import { forgetIntent, intents, mutate, read, replayIntent } from './lib-api.ts';
 import { useLiveResource } from './lib-live-resource.ts';
@@ -12,23 +12,31 @@ import { lazyView } from './ui-lazy-view.tsx';
 // other part of the chat needs. lazyView keeps a failed load visible and retryable.
 const ElicitationCard = lazyView(async () => ({ default: (await import('./ui-elicitation.tsx')).ElicitationCard }));
 import {
+  advanceWizardStep,
+  clampWizardStep,
+  clearQuestionDraftSnapshot,
   currentQuestionRecord,
   emptyQuestionDraft,
+  hasWizardReviewStep,
+  isWizardReviewStep,
+  jumpWizardToQuestion,
+  loadQuestionDraftSnapshot,
   questionAnswers,
   questionAnswerText,
   questionShortcut,
   questionsReady,
+  retreatWizardStep,
+  saveQuestionDraftSnapshot,
   selectQuestionCustom,
   selectQuestionOption,
   typeQuestionAnswer,
+  validateWizardReview,
+  wizardStepIndicator,
   type QuestionDraft,
   type QuestionDrafts,
 } from './lib-user-questions.ts';
 import './styles-user-questions.css';
 
-// Answers stay in this tab only, including drafts when the user switches conversations.
-const drafts = new Map<string, QuestionDrafts>();
-const pages = new Map<string, number>();
 const providerNames = { codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek', antigravity:'Antigravity', minimax: 'MiniMax', zcode: 'ZCode', grok: 'Grok' };
 
 const EMPTY_QUESTIONS: UserInputRecord[] = [];
@@ -109,6 +117,11 @@ export function UserQuestionCard({
     : <LegacyUserQuestionCard record={record} name={name} onChanged={onChanged} />;
 }
 
+/**
+ * One question at a time, then a review summary the reader can jump back from.
+ * Drafts and the current step are persisted (localStorage, with an in-memory fallback) so a
+ * reload, a conversation switch or a lost submit never costs the answers already typed.
+ */
 function LegacyUserQuestionCard({
   record,
   name,
@@ -120,9 +133,17 @@ function LegacyUserQuestionCard({
 }) {
   useLocale();
   const domId = useId();
-  const draftKey = record.project_id + ':' + record.id;
-  const [answers, setAnswers] = useState<QuestionDrafts>(() => drafts.get(draftKey) ?? {});
-  const [step, setStep] = useState(() => pages.get(draftKey) ?? 0);
+  const questionCount = record.questions.length;
+  const scope = useMemo(
+    () => ({
+      projectId: record.project_id,
+      conversationId: record.conversation_id,
+      teamId: record.team_id,
+      requestId: record.id,
+    }),
+    [record.project_id, record.conversation_id, record.team_id, record.id],
+  );
+  const [wizard, setWizard] = useState(() => loadQuestionDraftSnapshot(scope, questionCount));
   const [settled, setSettled] = useState<UserInputRecord | null>(null);
   const cardRef = useRef<HTMLElement>(null);
   const customRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null);
@@ -140,35 +161,46 @@ function LegacyUserQuestionCard({
       intent.error,
   );
   const locked = !!action.busy || unresolved.length > 0;
-  const activeStep = Math.min(step, record.questions.length - 1);
-  const question = record.questions[activeStep];
+  const answers = wizard.drafts;
+  const step = wizard.step;
+  const hasReview = hasWizardReviewStep(questionCount);
+  const inReview = isWizardReviewStep(step, questionCount);
+  const questionIndex = inReview
+    ? Math.max(0, questionCount - 1)
+    : Math.min(clampWizardStep(step, questionCount), Math.max(0, questionCount - 1));
+  const question = record.questions[questionIndex];
   const draft = answers[question.id] ?? emptyQuestionDraft();
   const options = question.options ?? [];
   const hasCustom = question.allow_custom || !options.length;
-  const last = activeStep === record.questions.length - 1;
+  const review = validateWizardReview(record.questions, answers);
   const ready = questionsReady(record.questions, answers);
+  const finalStep = !hasReview || inReview;
   const titleId = domId + '-title';
   const unresolvedRef = useRef(unresolved);
   unresolvedRef.current = unresolved;
   const unresolvedCount = unresolved.length;
+
+  // Persist while the question is open; drop the draft the moment it is answered or cancelled.
   useEffect(() => {
-    if (pending) {
-      drafts.set(draftKey, answers);
-      pages.set(draftKey, step);
-    } else {
-      drafts.delete(draftKey);
-      pages.delete(draftKey);
-      for (const intent of unresolvedRef.current) forgetIntent(intent.requestId);
-    }
-  }, [draftKey, answers, step, pending, unresolvedCount]);
+    if (pending) saveQuestionDraftSnapshot(scope, wizard);
+    else clearQuestionDraftSnapshot(scope);
+  }, [scope, wizard, pending]);
+  useEffect(() => {
+    if (pending) return;
+    for (const intent of unresolvedRef.current) forgetIntent(intent.requestId);
+  }, [pending, unresolvedCount]);
+
   const update = (change: (value: QuestionDraft) => QuestionDraft) => {
-    setAnswers((previous) => ({
+    setWizard((previous) => ({
       ...previous,
-      [question.id]: change(previous[question.id] ?? emptyQuestionDraft()),
+      drafts: {
+        ...previous.drafts,
+        [question.id]: change(previous.drafts[question.id] ?? emptyQuestionDraft()),
+      },
     }));
   };
   const navigate = (index: number) => {
-    setStep(Math.max(0, Math.min(index, record.questions.length - 1)));
+    setWizard((previous) => ({ ...previous, step: clampWizardStep(index, questionCount) }));
     requestAnimationFrame(() =>
       cardRef.current
         ?.querySelector<HTMLElement>('[data-question-heading]')
@@ -176,7 +208,7 @@ function LegacyUserQuestionCard({
     );
   };
   const submit = (skip = false) => {
-    if (submitting.current || locked || !pending || (!skip && !ready)) return;
+    if (submitting.current || locked || !pending || (!skip && !review.canSubmit)) return;
     submitting.current = true;
     void action.run(skip ? 'cancel' : 'answer', async () => {
       try {
@@ -206,8 +238,9 @@ function LegacyUserQuestionCard({
   };
   const advance = () => {
     if (locked || submitting.current || !pending) return;
-    if (!last) navigate(activeStep + 1);
-    else submit();
+    const next = advanceWizardStep(step, questionCount);
+    if (next.shouldSubmit) submit();
+    else navigate(next.step);
   };
   const focusCustom = () =>
     requestAnimationFrame(() => customRef.current?.focus({ preventScroll: true }));
@@ -253,6 +286,7 @@ function LegacyUserQuestionCard({
         className="user-question-card"
         data-question-id={record.id}
         data-status={current.status}
+        data-wizard-step={pending ? (inReview ? 'review' : String(questionIndex + 1)) : undefined}
         tabIndex={-1}
         onKeyDown={(event) => {
           if (!pending || locked || event.defaultPrevented) return;
@@ -276,7 +310,7 @@ function LegacyUserQuestionCard({
             event.preventDefault();
             event.stopPropagation();
             advance();
-          } else if (shortcut.index < options.length + (hasCustom ? 1 : 0)) {
+          } else if (!inReview && shortcut.index < options.length + (hasCustom ? 1 : 0)) {
             event.preventDefault();
             event.stopPropagation();
             if (shortcut.index < options.length)
@@ -296,17 +330,62 @@ function LegacyUserQuestionCard({
           }
         }}
       >
+        {pending && hasReview ? (
+          <nav className="user-question-stepper" aria-label={tr('问题步骤', 'Question steps')}>
+            <div className="user-question-stepper-track">
+              {record.questions.map((item, index) => {
+                const itemReview = review.items[index];
+                const isCurrent = !inReview && questionIndex === index;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="user-question-step-pill"
+                    data-active={isCurrent || undefined}
+                    data-answered={itemReview?.answered || undefined}
+                    data-missing={itemReview && !itemReview.answered ? '1' : undefined}
+                    aria-current={isCurrent ? 'step' : undefined}
+                    disabled={locked}
+                    title={item.question}
+                    onClick={() => navigate(index)}
+                  >
+                    <span className="user-question-step-num">{index + 1}</span>
+                    <span className="user-question-step-text">{item.header || item.question}</span>
+                  </button>
+                );
+              })}
+              <button
+                type="button"
+                className="user-question-step-pill user-question-step-pill-review"
+                data-active={inReview || undefined}
+                data-ready={review.canSubmit || undefined}
+                aria-current={inReview ? 'step' : undefined}
+                disabled={locked}
+                onClick={() => navigate(questionCount)}
+              >
+                <span className="user-question-step-num">
+                  {review.canSubmit ? '✓' : `${review.answeredCount}/${questionCount}`}
+                </span>
+                <span className="user-question-step-text">{tr('汇总', 'Review')}</span>
+              </button>
+            </div>
+          </nav>
+        ) : null}
         <header className="user-question-heading">
           <h3 className="user-question-title" id={titleId} data-question-heading tabIndex={-1}>
             {pending ? (
-              <>
-                {question.question}
-                {question.multi_select && (
-                  <span className="user-question-multi">
-                    {tr('（可多选）', ' (Select multiple)')}
-                  </span>
-                )}
-              </>
+              inReview ? (
+                tr('请核对你的回答后确认提交', 'Review your answers before submitting')
+              ) : (
+                <>
+                  {question.question}
+                  {question.multi_select && (
+                    <span className="user-question-multi">
+                      {tr('（可多选）', ' (Select multiple)')}
+                    </span>
+                  )}
+                </>
+              )
             ) : (
               <>
                 {name} ·{' '}
@@ -314,53 +393,9 @@ function LegacyUserQuestionCard({
               </>
             )}
           </h3>
-          {pending && record.questions.length > 1 && (
-            <nav className="user-question-pagination" aria-label={tr('问题翻页', 'Question pages')}>
-              <Button
-                small
-                variant="quiet"
-                className="user-question-page-arrow"
-                aria-label={tr('上一题', 'Previous question')}
-                disabled={activeStep === 0}
-                onClick={() => navigate(activeStep - 1)}
-              >
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 12 12"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.25"
-                  aria-hidden="true"
-                >
-                  <path d="m8 2-4 4 4 4" />
-                </svg>
-              </Button>
-              <span className="user-question-page-count" aria-live="polite">
-                {activeStep + 1} of {record.questions.length}
-              </span>
-              <Button
-                small
-                variant="quiet"
-                className="user-question-page-arrow"
-                aria-label={tr('下一题', 'Next question')}
-                disabled={last}
-                onClick={() => navigate(activeStep + 1)}
-              >
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 12 12"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="1.25"
-                  aria-hidden="true"
-                >
-                  <path d="m4 2 4 4-4 4" />
-                </svg>
-              </Button>
-            </nav>
-          )}
+          {pending && hasReview ? (
+            <span className="user-question-step-badge">{wizardStepIndicator(step, questionCount)}</span>
+          ) : null}
         </header>
         {pending ? (
           <form
@@ -370,64 +405,103 @@ function LegacyUserQuestionCard({
               advance();
             }}
           >
-            <fieldset
-              key={question.id}
-              className="user-question-field"
-              aria-labelledby={titleId}
-              disabled={locked}
-            >
-              {question.detail && <p className="user-question-detail">{question.detail}</p>}
-              {!!options.length && (
-                <div className="user-question-options">
-                  {options.map((option, index) => (
-                    <label
-                      key={index}
-                      className="user-question-option"
-                      data-selected={draft.selected.includes(option.label) || undefined}
+            {inReview ? (
+              <div className="user-question-review" aria-labelledby={titleId}>
+                {!review.canSubmit ? (
+                  <div className="user-question-review-alert" role="status">
+                    {tr(
+                      `还有 ${review.missingIndices.length} 项必填问题未填写，点击对应条目即可跳回补充。`,
+                      `${review.missingIndices.length} required question(s) unanswered. Click any item below to edit.`,
+                    )}
+                  </div>
+                ) : null}
+                <div className="user-question-review-list" role="list">
+                  {review.items.map((item) => (
+                    <button
+                      key={item.question.id}
+                      type="button"
+                      role="listitem"
+                      className="user-question-review-item"
+                      data-missing={item.missing || undefined}
+                      disabled={locked}
+                      onClick={() => navigate(jumpWizardToQuestion(item.index, questionCount))}
                     >
-                      <input
-                        type={question.multi_select ? 'checkbox' : 'radio'}
-                        name={domId + '-' + question.id}
-                        value={option.label}
-                        checked={draft.selected.includes(option.label)}
-                        onChange={() =>
-                          update((value) => selectQuestionOption(question, value, option.label))
-                        }
-                      />
-                      <span className="user-question-option-copy">
-                        <strong>{option.label}</strong>
-                        {option.description && <small>{option.description}</small>}
+                      <span className="user-question-review-item-head">
+                        <span className="user-question-review-step">
+                          {tr('第 {0} 题', 'Question {0}', { 0: item.index + 1 })}
+                        </span>
+                        <span className="user-question-review-action">{tr('修改', 'Edit')}</span>
                       </span>
-                    </label>
+                      <span className="user-question-review-question">{item.question.question}</span>
+                      {item.answered ? (
+                        <span className="user-question-review-answer">{item.answerText}</span>
+                      ) : (
+                        <span className="user-question-review-missing">{tr('未填写', 'Not answered')}</span>
+                      )}
+                    </button>
                   ))}
                 </div>
-              )}
-              {hasCustom &&
-                (options.length ? (
-                  <div
-                    className="user-question-custom-block"
-                    data-selected={draft.customSelected || undefined}
-                  >
-                    <label className="user-question-custom-choice">
-                      <input
-                        type={question.multi_select ? 'checkbox' : 'radio'}
-                        name={domId + '-' + question.id}
-                        checked={draft.customSelected}
-                        onChange={(event) => {
-                          update((value) =>
-                            selectQuestionCustom(question, value, event.target.checked),
-                          );
-                          if (event.target.checked) focusCustom();
-                        }}
-                      />
-                      <span>{tr('其他（自行填写）', 'Other')}</span>
-                    </label>
-                    {draft.customSelected && customInput}
+              </div>
+            ) : (
+              <fieldset
+                key={question.id}
+                className="user-question-field"
+                aria-labelledby={titleId}
+                disabled={locked}
+              >
+                {question.detail && <p className="user-question-detail">{question.detail}</p>}
+                {!!options.length && (
+                  <div className="user-question-options">
+                    {options.map((option, index) => (
+                      <label
+                        key={index}
+                        className="user-question-option"
+                        data-selected={draft.selected.includes(option.label) || undefined}
+                      >
+                        <input
+                          type={question.multi_select ? 'checkbox' : 'radio'}
+                          name={domId + '-' + question.id}
+                          value={option.label}
+                          checked={draft.selected.includes(option.label)}
+                          onChange={() =>
+                            update((value) => selectQuestionOption(question, value, option.label))
+                          }
+                        />
+                        <span className="user-question-option-copy">
+                          <strong>{option.label}</strong>
+                          {option.description && <small>{option.description}</small>}
+                        </span>
+                      </label>
+                    ))}
                   </div>
-                ) : (
-                  customInput
-                ))}
-            </fieldset>
+                )}
+                {hasCustom &&
+                  (options.length ? (
+                    <div
+                      className="user-question-custom-block"
+                      data-selected={draft.customSelected || undefined}
+                    >
+                      <label className="user-question-custom-choice">
+                        <input
+                          type={question.multi_select ? 'checkbox' : 'radio'}
+                          name={domId + '-' + question.id}
+                          checked={draft.customSelected}
+                          onChange={(event) => {
+                            update((value) =>
+                              selectQuestionCustom(question, value, event.target.checked),
+                            );
+                            if (event.target.checked) focusCustom();
+                          }}
+                        />
+                        <span>{tr('其他（自行填写）', 'Other')}</span>
+                      </label>
+                      {draft.customSelected && customInput}
+                    </div>
+                  ) : (
+                    customInput
+                  ))}
+              </fieldset>
+            )}
             <footer className="user-question-footer">
               <Button
                 small
@@ -439,20 +513,35 @@ function LegacyUserQuestionCard({
               >
                 {nativeDialog ? tr('取消', 'Cancel') : tr('跳过', 'Skip')}
               </Button>
-              <Button
-                small
-                type="submit"
-                variant="primary"
-                className="user-question-submit"
-                busy={action.busy === 'answer'}
-                disabled={locked || (last && !ready)}
-              >
-                {last ? tr('提交', 'Submit') : tr('下一题', 'Next')}
-                <span className="user-question-submit-shortcut" aria-hidden="true">
-                  <kbd>Ctrl</kbd>
-                  <kbd>↵</kbd>
-                </span>
-              </Button>
+              <div className="user-question-footer-actions">
+                {hasReview && step > 0 ? (
+                  <Button
+                    small
+                    variant="quiet"
+                    disabled={locked}
+                    onClick={() => setWizard((previous) => ({
+                      ...previous,
+                      step: retreatWizardStep(previous.step, questionCount),
+                    }))}
+                  >
+                    {tr('上一步', 'Back')}
+                  </Button>
+                ) : null}
+                <Button
+                  small
+                  type="submit"
+                  variant="primary"
+                  className="user-question-submit"
+                  busy={action.busy === 'answer'}
+                  disabled={locked || (finalStep && !ready)}
+                >
+                  {finalStep ? tr('提交', 'Submit') : tr('下一题', 'Next')}
+                  <span className="user-question-submit-shortcut" aria-hidden="true">
+                    <kbd>Ctrl</kbd>
+                    <kbd>↵</kbd>
+                  </span>
+                </Button>
+              </div>
             </footer>
           </form>
         ) : (

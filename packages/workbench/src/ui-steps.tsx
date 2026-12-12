@@ -655,7 +655,7 @@ function liveGroupLabel(steps: Step[]): string | null {
 }
 
 /** A collapsible run of steps: one summary line, the rows beneath it when open. */
-export function StepGroup({ ref, projectId, steps, live, open, onToggle, foot, presentation = 'concise', provider }: {
+export function StepGroup({ ref, projectId, steps, live, open, onToggle, foot, presentation = 'concise', provider, stepOpen, onStepToggle }: {
   ref?: Ref<HTMLDivElement>;
   projectId: string;
   steps: Step[];
@@ -666,6 +666,9 @@ export function StepGroup({ ref, projectId, steps, live, open, onToggle, foot, p
   presentation?: StepPresentation;
   /** The agent doing the work; colours its running dot. Inside a turn timeline it is inherited. */
   provider?: string;
+  /** Caller-owned fold state for single rows; rows without an entry keep their own. */
+  stepOpen?: Record<string, boolean>;
+  onStepToggle?: (stepId: string) => void;
 }) {
   useLocale();
   const ambiguous = useMemo(() => ambiguousNames(steps), [steps]);
@@ -690,13 +693,18 @@ export function StepGroup({ ref, projectId, steps, live, open, onToggle, foot, p
   // A finished group of one row (one call, or one folded run of calls) is that row: a heading
   // "Searched once" over "Searched … in src" says the same thing twice. A live group keeps its
   // heading, since its next step may arrive at any moment.
+  /** Rows the caller owns (an opened thought) stay controlled; every other row keeps its own fold. */
+  const controlled = (step: Step): { open?: boolean; onToggle?: () => void } =>
+    stepOpen && onStepToggle && step.id in stepOpen
+      ? { open: stepOpen[step.id], onToggle: () => onStepToggle(step.id) }
+      : {};
   const single = !live && items.length === 1 ? items[0] : null;
   if (single) return (
     <PresentationContext.Provider value={context}>
     <div ref={ref} className="turn-steps" data-single="1" data-presentation={presentation} data-provider={provider}>
       <ol className="steps-list steps-single">
         {single.length === 1
-          ? <StepRow step={single[0]} projectId={projectId} />
+          ? <StepRow step={single[0]} projectId={projectId} {...controlled(single[0])} />
           : <StepCluster steps={single} projectId={projectId} />}
       </ol>
       {foot}
@@ -740,7 +748,7 @@ export function StepGroup({ ref, projectId, steps, live, open, onToggle, foot, p
         <div className="steps-body">
           <ol className="steps-list">
             {items.map((item) => item.length === 1
-              ? <StepRow key={item[0].id} step={item[0]} projectId={projectId} />
+              ? <StepRow key={item[0].id} step={item[0]} projectId={projectId} {...controlled(item[0])} />
               : <StepCluster key={'cluster:' + item[0].id} steps={item} projectId={projectId} />)}
           </ol>
           {foot}
@@ -876,12 +884,20 @@ function StepCluster({ steps, projectId }: { steps: Step[]; projectId: string })
   );
 }
 
-export function StepRow({ step, projectId }: { step: Step; projectId: string }) {
+export function StepRow({ step, projectId, open: openProp, onToggle }: {
+  step: Step;
+  projectId: string;
+  /** Caller-owned fold state: a turn timeline keeps a thought the reader opened open across deltas. */
+  open?: boolean;
+  onToggle?: () => void;
+}) {
   useLocale();
   const { mode, ambiguous } = useContext(PresentationContext);
   const concise = mode === 'concise' ? conciseStep(step, ambiguous) : null;
   // Detail stays folded until the reader asks for it, even while the call runs.
-  const [open, setOpen] = useState(false);
+  const [selfOpen, setSelfOpen] = useState(false);
+  const open = openProp ?? selfOpen;
+  const toggle = onToggle ?? (() => setSelfOpen((value) => !value));
   // Rebuilt steps are new objects; the view follows the call and its latest result.
   const view = useMemo(() => stepView(step), [step]);
   // A successful call reads as its command, diff, matches or text; failures keep the raw exchange in view.
@@ -952,7 +968,7 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
     const second: ContextMenuItem[] = [];
     if (hasDetail) {
       second.push({ id: 'detail', label: open ? t('收起详情', 'Hide details') : t('展开详情', 'Show details'),
-        icon: <Icon name="expand" size={16} />, onSelect: () => setOpen(!open) });
+        icon: <Icon name="expand" size={16} />, onSelect: toggle });
     }
     if (step.operationId) {
       second.push({ id: 'record', label: t('查看操作记录', 'View operation record'), icon: <Icon name="records" size={16} />,
@@ -980,7 +996,7 @@ export function StepRow({ step, projectId }: { step: Step; projectId: string }) 
         className="step-line"
         aria-expanded={hasDetail ? open : undefined}
         disabled={!hasDetail}
-        onClick={() => setOpen(!open)}
+        onClick={toggle}
         title={concise?.full}
       >
         <StepIcon step={step} />

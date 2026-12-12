@@ -48,13 +48,30 @@ import { bumpMemorySignal, consumeHistoryJump, historyJumpStore, requestHistoryJ
 import { providerLabel } from './lib-agent-switch.ts';
 import {
   buildScheduleCancelParams,
+  buildScheduleCreateSendParams,
+  emptySwarmScheduleDraft,
+  formatDurationSeconds,
   parseSwarmSchedules,
+  SCHEDULE_DELAY_MAX_SECONDS,
+  SCHEDULE_DELAY_MIN_SECONDS,
+  SCHEDULE_INTERVAL_MAX_SECONDS,
+  SCHEDULE_INTERVAL_MIN_SECONDS,
+  SCHEDULE_MAX_RUNS,
+  SCHEDULE_NAME_MAX_CHARS,
+  SCHEDULE_PROMPT_MAX_CHARS,
   scheduleCanCancel,
+  scheduleCountdownText,
   scheduleNextRunView,
   scheduleRunsText,
   scheduleStatusText,
+  scheduleTargetOptions,
+  scheduleTriggerBadgeText,
   scheduleTriggerText,
   sortSwarmSchedules,
+  validateSwarmScheduleDraft,
+  type SwarmScheduleDraft,
+  type SwarmScheduleDraftField,
+  type SwarmScheduleDraftTrigger,
 } from './lib-swarm-view.ts';
 import {
   blueprintFromSwarmMembers,
@@ -3318,7 +3335,11 @@ function OrchestrateTopology({
   );
 }
 
-/** Self-scheduled wake-ups: what is armed, when it fires next, and a one-click cancel. */
+/**
+ * Self-scheduled wake-ups: what is armed, a live countdown to the next fire, a one-click cancel,
+ * and a compact creator. The backend has no owner create procedure, so the creator hands
+ * `@coordinator` a structured directive (`swarm.send`) that it executes with `swarm_schedule`.
+ */
 function SchedulesSection({
   data,
   scope,
@@ -3332,72 +3353,280 @@ function SchedulesSection({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const schedules = useMemo(() => sortSwarmSchedules(parseSwarmSchedules(data.schedules)), [data.schedules]);
   const liveCount = schedules.filter((view) => view.status === 'active' || view.status === 'paused').length;
+  const swarmOpen = isSwarmOpen(data.swarm);
+  const targets = useMemo(() => scheduleTargetOptions(data.members), [data.members]);
+  const [sectionOpen, setSectionOpen] = useState(() => liveCount > 0);
+  const [creatorOpen, setCreatorOpen] = useState(false);
+  const [draft, setDraft] = useState<SwarmScheduleDraft>(() => emptySwarmScheduleDraft());
+  const issues = useMemo(() => validateSwarmScheduleDraft(draft), [draft]);
+  const issueOf = (field: SwarmScheduleDraftField) =>
+    issues.find((issue) => issue.field === field)?.message;
 
+  // A countdown is only worth showing if it counts down: tick every second while one is armed.
   useEffect(() => {
     if (!liveCount) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [liveCount]);
 
-  if (!schedules.length) return null;
+  // Open once when the first wake-up appears; after that the reader's own fold choice stands.
+  const hadLive = useRef(liveCount > 0);
+  useEffect(() => {
+    if (liveCount > 0 && !hadLive.current) setSectionOpen(true);
+    hadLive.current = liveCount > 0;
+  }, [liveCount]);
+
+  if (!schedules.length && !swarmOpen) return null;
+
+  const secondsMin = draft.trigger === 'interval' ? SCHEDULE_INTERVAL_MIN_SECONDS : SCHEDULE_DELAY_MIN_SECONDS;
+  const secondsMax = draft.trigger === 'interval' ? SCHEDULE_INTERVAL_MAX_SECONDS : SCHEDULE_DELAY_MAX_SECONDS;
 
   return (
-    <details className="swarm-schedules" open={liveCount > 0}>
+    <details
+      className="swarm-schedules"
+      open={sectionOpen}
+      onToggle={(event) => setSectionOpen(event.currentTarget.open)}
+    >
       <summary>
         <span>{tr('定时唤醒任务', 'Scheduled tasks')}</span>
         <small>{schedules.length}</small>
+        {swarmOpen ? (
+          <button
+            type="button"
+            className="swarm-schedules-add"
+            onClick={(event) => {
+              // A button inside <summary> must open the creator, not fold the section it sits in.
+              event.preventDefault();
+              event.stopPropagation();
+              setSectionOpen(true);
+              setCreatorOpen(true);
+            }}
+          >
+            <Icon name="plus" size={12} />
+            {tr('新建定时唤醒', 'New wake-up')}
+          </button>
+        ) : null}
       </summary>
-      <div className="swarm-schedules-list">
-        {schedules.map((view) => {
-          const next = scheduleNextRunView(view, nowMs);
-          return (
-            <div key={view.id} className="swarm-schedule" data-status={view.status}>
-              <div className="swarm-schedule-main">
-                <b>{view.name || scheduleTriggerText(view)}</b>
-                <span className="swarm-schedule-meta">
-                  <span>@{view.targetName}</span>
-                  <span>{scheduleTriggerText(view)}</span>
-                  <span>{scheduleRunsText(view)}</span>
-                  <span>{scheduleStatusText(view)}</span>
-                  {next.relative ? (
-                    <span data-overdue={next.overdue ? 'true' : undefined}>{next.relative}</span>
+      {schedules.length ? (
+        <div className="swarm-schedules-list">
+          {schedules.map((view) => {
+            const next = scheduleNextRunView(view, nowMs);
+            const countdown = scheduleCountdownText(view, nowMs);
+            return (
+              <div key={view.id} className="swarm-schedule" data-status={view.status}>
+                <div className="swarm-schedule-main">
+                  <div className="swarm-schedule-head">
+                    <b>{view.name || scheduleTriggerText(view)}</b>
+                    <span className="swarm-schedule-badge" data-kind="trigger">
+                      {scheduleTriggerBadgeText(view)}
+                    </span>
+                    <span className="swarm-schedule-badge" data-status={view.status}>
+                      {scheduleStatusText(view)}
+                    </span>
+                  </div>
+                  <div className="swarm-schedule-meta">
+                    <span className="swarm-schedule-target">@{view.targetName}</span>
+                    <span>{scheduleTriggerText(view)}</span>
+                    <span>{scheduleRunsText(view)}</span>
+                  </div>
+                  <p>{view.prompt}</p>
+                </div>
+                <div className="swarm-schedule-side">
+                  {countdown ? (
+                    <span
+                      className="swarm-schedule-countdown"
+                      data-overdue={next.overdue ? 'true' : undefined}
+                      title={next.absolute ?? undefined}
+                    >
+                      {countdown}
+                    </span>
                   ) : null}
-                </span>
-                <p>{view.prompt}</p>
+                  {scheduleCanCancel(view) ? (
+                    <Button
+                      small
+                      variant="quiet"
+                      busy={action.busy === 'cancel-schedule:' + view.id}
+                      disabled={!!action.busy}
+                      onClick={() =>
+                        void action
+                          .run(
+                            'cancel-schedule:' + view.id,
+                            () =>
+                              mutate(
+                                'swarm.schedule.cancel',
+                                buildScheduleCancelParams({
+                                  swarmId: data.swarm.id,
+                                  scheduleId: view.id,
+                                  idempotencyKey: newId('swsch'),
+                                }),
+                                tr('取消定时唤醒', 'Cancel scheduled wake-up'),
+                                scope,
+                              ),
+                            tr('已取消', 'Cancelled'),
+                          )
+                          .then(onChanged)
+                      }
+                    >
+                      {tr('取消', 'Cancel')}
+                    </Button>
+                  ) : null}
+                </div>
               </div>
-              {scheduleCanCancel(view) ? (
-                <Button
-                  small
-                  variant="quiet"
-                  busy={action.busy === 'cancel-schedule:' + view.id}
-                  disabled={!!action.busy}
-                  onClick={() =>
-                    void action
-                      .run(
-                        'cancel-schedule:' + view.id,
-                        () =>
-                          mutate(
-                            'swarm.schedule.cancel',
-                            buildScheduleCancelParams({
-                              swarmId: data.swarm.id,
-                              scheduleId: view.id,
-                              idempotencyKey: newId('swsch'),
-                            }),
-                            tr('取消定时唤醒', 'Cancel scheduled wake-up'),
-                            scope,
-                          ),
-                        tr('已取消', 'Cancelled'),
-                      )
-                      .then(onChanged)
-                  }
-                >
-                  {tr('取消', 'Cancel')}
-                </Button>
-              ) : null}
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      ) : null}
+      {creatorOpen && swarmOpen ? (
+        <div className="swarm-schedule-creator">
+          <div className="swarm-schedule-creator-row">
+            <Field label={tr('触发方式', 'Trigger')}>
+              <Select
+                value={draft.trigger}
+                onChange={(event) => {
+                  const value = event.currentTarget.value as SwarmScheduleDraftTrigger;
+                  setDraft((previous) => ({ ...previous, trigger: value }));
+                }}
+              >
+                <option value="delay">{tr('倒计时（单次）', 'Countdown (once)')}</option>
+                <option value="interval">{tr('周期（重复）', 'Interval (repeat)')}</option>
+                <option value="cron">Cron</option>
+              </Select>
+            </Field>
+            {draft.trigger === 'cron' ? (
+              <Field
+                label={tr('cron 表达式', 'Cron expression')}
+                error={issueOf('cron')}
+                hint={tr('5 段：分 时 日 月 周', '5 fields: minute hour day month weekday')}
+              >
+                <input
+                  className="input mono"
+                  value={draft.cron}
+                  maxLength={100}
+                  onChange={(event) => {
+                    // React nulls `currentTarget` before the updater runs, so read the value first.
+                    const value = event.currentTarget.value;
+                    setDraft((previous) => ({ ...previous, cron: value }));
+                  }}
+                />
+              </Field>
+            ) : (
+              <Field label={tr('秒数', 'Seconds')} error={issueOf('seconds')} hint={formatDurationSeconds(draft.seconds)}>
+                <input
+                  className="input mono"
+                  type="number"
+                  min={secondsMin}
+                  max={secondsMax}
+                  value={draft.seconds}
+                  onChange={(event) => {
+                    const value = Number(event.currentTarget.value);
+                    setDraft((previous) => ({ ...previous, seconds: value }));
+                  }}
+                />
+              </Field>
+            )}
+          </div>
+          <div className="swarm-schedule-creator-row">
+            <Field label={tr('唤醒目标', 'Target')}>
+              <Select
+                value={draft.targetName}
+                onChange={(event) => {
+                  const value = event.currentTarget.value;
+                  setDraft((previous) => ({ ...previous, targetName: value }));
+                }}
+              >
+                {targets.map((option) => (
+                  <option key={option.name} value={option.name}>
+                    {option.label}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+            <Field
+              label={tr('最多运行次数（可选）', 'Max runs (optional)')}
+              error={issueOf('maxRuns')}
+              hint={tr('留空使用后端默认值', 'Blank keeps the backend default')}
+            >
+              <input
+                className="input mono"
+                type="number"
+                min={1}
+                max={SCHEDULE_MAX_RUNS}
+                value={draft.maxRuns ?? ''}
+                onChange={(event) => {
+                  const raw = event.currentTarget.value.trim();
+                  setDraft((previous) => ({ ...previous, maxRuns: raw ? Number(raw) : null }));
+                }}
+              />
+            </Field>
+          </div>
+          <Field label={tr('名称（可选）', 'Name (optional)')} error={issueOf('name')}>
+            <input
+              className="input"
+              maxLength={SCHEDULE_NAME_MAX_CHARS}
+              value={draft.name}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                setDraft((previous) => ({ ...previous, name: value }));
+              }}
+            />
+          </Field>
+          <Field label={tr('唤醒提示词', 'Wake-up prompt')} error={issueOf('prompt')}>
+            <textarea
+              rows={3}
+              maxLength={SCHEDULE_PROMPT_MAX_CHARS}
+              placeholder={tr('到点后交给成员执行的内容…', 'What the member should do when it fires…')}
+              value={draft.prompt}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                setDraft((previous) => ({ ...previous, prompt: value }));
+              }}
+            />
+          </Field>
+          <div className="swarm-schedule-creator-actions">
+            <Button
+              small
+              variant="primary"
+              busy={action.busy === 'create-schedule'}
+              disabled={!!action.busy || issues.length > 0}
+              onClick={() =>
+                void action
+                  .run(
+                    'create-schedule',
+                    () =>
+                      mutate(
+                        'swarm.send',
+                        buildScheduleCreateSendParams({
+                          swarmId: data.swarm.id,
+                          draft,
+                          idempotencyKey: newId('swsch'),
+                        }),
+                        tr('新建定时唤醒', 'Create scheduled wake-up'),
+                        scope,
+                      ),
+                    tr('已发给主控创建', 'Sent to the coordinator'),
+                  )
+                  .then((result) => {
+                    if (!result) return;
+                    setCreatorOpen(false);
+                    setDraft(emptySwarmScheduleDraft(draft.targetName));
+                    onChanged();
+                  })
+              }
+            >
+              {tr('创建', 'Create')}
+            </Button>
+            <Button small variant="quiet" onClick={() => setCreatorOpen(false)}>
+              {tr('收起', 'Close')}
+            </Button>
+            <span className="swarm-schedule-creator-note">
+              {tr(
+                '作为结构化指令发给 @coordinator，由它用 swarm_schedule 创建。',
+                'Sent to @coordinator as a structured directive; it creates the schedule with swarm_schedule.',
+              )}
+            </span>
+          </div>
+        </div>
+      ) : null}
       <ErrorNote error={action.error} onRetry={onChanged} />
     </details>
   );

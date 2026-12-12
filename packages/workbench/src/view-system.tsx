@@ -17,6 +17,12 @@ import { t, useLocale, setLocale, liveMessages, type Locale } from './lib-i18n.t
 import { Select } from './ui-select.tsx';
 import { usageLimitAutoContinuePreference } from './lib-usage-limit-continue.ts';
 import {
+  COMPACT_MODE_PREF_KEY,
+  parseStoredCompactMode,
+  serializeStoredCompactMode,
+} from './lib-cc-compact.ts';
+import { COMPACT_MODES, describeCompactMode, type CompactMode } from './lib-handoff-view.ts';
+import {
   TYPOGRAPHY_STORAGE_KEY,
   applyTypographyToDocument,
   normalizeTypographyPreferences,
@@ -432,6 +438,45 @@ function Preferences() {
       );
     }
   };
+  const commentaryAction = useAction();
+  const commentaryEnabled = preferences.data?.interleaved_progress_commentary !== false;
+  const toggleCommentary = async () => {
+    if (commentaryAction.busy || preferences.loading) return;
+    const next = !commentaryEnabled;
+    const saved = await commentaryAction.run('interleaved-commentary', () =>
+      mutate(
+        'system.preferences.set',
+        { interleaved_progress_commentary: next },
+        next
+          ? t('开启穿插进度说明', 'Enable interleaved progress commentary')
+          : t('关闭穿插进度说明', 'Disable interleaved progress commentary'),
+      ),
+    );
+    if (saved) {
+      preferences.reload();
+      window.dispatchEvent(new Event('crossnode:preferences-changed'));
+      toast(
+        next
+          ? t('已开启穿插进度说明', 'Interleaved commentary enabled')
+          : t('已关闭穿插进度说明', 'Interleaved commentary disabled'),
+        'ok',
+      );
+    }
+  };
+  const [compactMode, setCompactMode] = useState<CompactMode>(() =>
+    parseStoredCompactMode(
+      typeof localStorage === 'undefined' ? null : localStorage.getItem(COMPACT_MODE_PREF_KEY),
+    ),
+  );
+  const changeCompactMode = (next: CompactMode) => {
+    setCompactMode(next);
+    try {
+      localStorage.setItem(COMPACT_MODE_PREF_KEY, serializeStoredCompactMode(next));
+    } catch {
+      /* Private mode: the choice still applies to this session. */
+    }
+    toast(describeCompactMode(next, locale === 'en' ? 'en' : 'zh'), 'ok');
+  };
   const autoContinueEnabled = usageLimitAutoContinuePreference(preferences.data);
   const toggleAutoContinue = async () => {
     if (autoContinueAction.busy || preferences.loading) return;
@@ -627,6 +672,61 @@ function Preferences() {
                 <span className="memory-switch-thumb" aria-hidden="true" />
               </button>
             </div>
+          </div>
+        </section>
+
+        <section className="settings-row" id="interleaved-commentary" aria-labelledby="settings-commentary">
+          <div className="settings-row-copy">
+            <h2 className="h2" id="settings-commentary">{t('穿插进度说明', 'Interleaved progress commentary')}</h2>
+            <p>
+              {t(
+                '多步调查、编码或长操作中，让 Agent 在里程碑、阶段切换和出错时用一两句说明当前进展与下一步，而不是只在最后给结论。关闭后仍会正常回复，只是不再插入过程说明。',
+                'During multi-step investigation, coding or long operations, ask the agent for one or two short progress sentences at milestones, phase changes and errors instead of only a final answer. Turning it off keeps replies intact but drops the progress notes.',
+              )}
+            </p>
+            <ErrorNote error={commentaryAction.error} />
+          </div>
+          <div className="settings-row-control" style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <div className="memory-switch-wrap">
+              <span className="memory-switch-label">
+                {commentaryEnabled ? t('已开启', 'On') : t('已关闭', 'Off')}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={commentaryEnabled}
+                aria-labelledby="settings-commentary"
+                className="memory-switch"
+                disabled={!!commentaryAction.busy || preferences.loading}
+                onClick={() => void toggleCommentary()}
+              >
+                <span className="memory-switch-thumb" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-row" id="compact-engine" aria-labelledby="settings-compact-engine">
+          <div className="settings-row-copy">
+            <h2 className="h2" id="settings-compact-engine">{t('手动压缩引擎', 'Manual compact engine')}</h2>
+            <p>
+              {t(
+                '手动压缩会话时使用的引擎：自动（按供应商能力选择）、供应商原生压缩，或 Crossnode 的九段式交接摘要。',
+                'Engine used by a manual compact: auto (follows the provider), the provider’s native compaction, or Crossnode’s nine-section handoff summary.',
+              )}
+            </p>
+          </div>
+          <div className="settings-row-control" style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <Select
+              className="select"
+              value={compactMode}
+              aria-labelledby="settings-compact-engine"
+              onChange={(event) => changeCompactMode(event.target.value as CompactMode)}
+            >
+              {COMPACT_MODES.map((mode) => (
+                <option key={mode} value={mode}>{describeCompactMode(mode, locale === 'en' ? 'en' : 'zh')}</option>
+              ))}
+            </Select>
           </div>
         </section>
       </div>

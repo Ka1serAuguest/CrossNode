@@ -670,6 +670,72 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
   const hostReceipts: Array<{ tool: string; input: unknown; result: unknown; imageReceipt?: HostImageReceipt }> = [];
   const appliedImageReceipts = new Set<string>();
   const acpTools = new Map<string, Rec>();
+  // Streaming reasoning (ACP `agent_thought_chunk`, generic `reasoning.delta`) arrives as many
+  // small events. They accumulate into ONE thinking step that keeps the id of its first chunk, so
+  // the rendered fold keeps its DOM node and the reader's open/closed choice across every delta.
+  let activeReasoningStep: Step | null = null;
+  let activeReasoningRaw = '';
+  const REASONING_RAW_CAP = 16_000;
+  const appendStreamingThinking = (stepId: string, chunk: string) => {
+    if (!chunk) return;
+    if (activeReasoningRaw.length < REASONING_RAW_CAP) {
+      activeReasoningRaw += chunk.slice(0, REASONING_RAW_CAP - activeReasoningRaw.length);
+    }
+    const trimmed = activeReasoningRaw.trim();
+    if (!trimmed) return;
+    if (!activeReasoningStep) {
+      activeReasoningStep = {
+        id: stepId,
+        kind: 'thinking',
+        verb: tr('思考', 'Thinking'),
+        target: '',
+        status: 'ok',
+        files: [],
+        detail: clip(trimmed),
+      };
+      steps.push(activeReasoningStep);
+    } else {
+      activeReasoningStep.detail = clip(trimmed);
+    }
+  };
+  const closeStreamingThinking = () => {
+    if (activeReasoningStep?.detail) seenThinking.add(activeReasoningStep.detail);
+    activeReasoningStep = null;
+    activeReasoningRaw = '';
+  };
+  const settleStreamingThinking = (stepId: string, summaryText: string) => {
+    const trimmed = summaryText.trim();
+    if (!trimmed) {
+      closeStreamingThinking();
+      return;
+    }
+    const clipped = clip(trimmed);
+    if (activeReasoningStep) {
+      activeReasoningStep.detail = clipped;
+      closeStreamingThinking();
+    } else if (!seenThinking.has(clipped)) {
+      seenThinking.add(clipped);
+      steps.push({
+        id: stepId,
+        kind: 'thinking',
+        verb: tr('思考', 'Thinking'),
+        target: '',
+        status: 'ok',
+        files: [],
+        detail: clipped,
+      });
+    }
+  };
+  // Crossnode's universal control tools render in their own surfaces (Plan checklist card and
+  // UserQuestionCard); they must never also appear as opaque operation rows.
+  const universalControlTool = (name: string) => {
+    const normalized = str(name)
+      .replace(/^Run\s+/i, '')
+      .replace(/^mcp__crossnode__/, '')
+      .replace(/^mcp_crossnode_/, '')
+      .replace(/^crossnode_/, '');
+    return normalized === 'plan_update' || normalized === 'ask_user_questions';
+  };
   // Only a receipt matched to this particular call can repair its damaged native
   // rendering. A different read of the same operation may genuinely be denied.
   const confirmedReads = new Map<Step, unknown>();
@@ -894,8 +960,18 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
       const params = isRec(native.params) ? native.params : {};
       const update = isRec(params.update) ? params.update : {};
       if (native.crossnode?.replay === true) continue;
+      if (update.sessionUpdate === 'agent_thought_chunk') {
+        const content = isRec(update.content) ? update.content : {};
+        appendStreamingThinking(id, str(content.text) || str(payload.text));
+        continue;
+      }
+      if (update.sessionUpdate === 'agent_message_chunk') {
+        closeStreamingThinking();
+        continue;
+      }
       if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate) &&
           str(params.sessionId) && str(update.toolCallId)) {
+        closeStreamingThinking();
         const callId = 'acp:' + JSON.stringify([params.sessionId, update.toolCallId]);
         const previous = acpTools.get(callId) ?? {};
         const merged = { ...previous, ...Object.fromEntries(Object.entries(update).filter(([, value]) => value !== undefined)) };
@@ -903,7 +979,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
         const wrapped = provider === 'grok' ? grokMcpCall(merged.rawInput) : null;
         const name = wrapped?.name ?? (str(merged.name) || str(merged.title) || 'ACP tool').replace(/^mcp_crossnode_/, '');
         // ask_question is surfaced through Crossnode's interactive UserQuestionCard, not as an opaque step.
-        if (name === 'ask_question' || name === 'Run ask_question') continue;
+        if (name === 'ask_question' || name === 'Run ask_question' || universalControlTool(name)) continue;
         const input = wrapped ? wrapped.input : merged.rawInput ?? merged.args;
         const step = addTool(callId, name, input);
         // Partial ACP updates retain their previous identity and input. Host image
@@ -921,8 +997,19 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
         continue;
       }
     }
+    if (event.kind === 'reasoning.delta') {
+      if (native.crossnode?.replay === true) continue;
+      appendStreamingThinking(id, str(payload.text));
+      continue;
+    }
+    if (native.method === 'crossnode/reasoningSummary' && isRec(native.params)) {
+      settleStreamingThinking(id, str(native.params.text));
+      continue;
+    }
     if (event.kind === 'host.tool_result') {
+      closeStreamingThinking();
       const tool = str(payload.tool);
+      if (universalControlTool(tool)) continue;
       const input = payload.input;
       const result = payload.result;
       const imageReceipt = tool === 'images_read' ? toolReceiptImages(payload.projection) : undefined;
@@ -977,7 +1064,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
         content.forEach((block: unknown, index: number) => {
           if (!isRec(block)) return;
           // TodoWrite is the agent's checklist, shown as its plan (lib-plan.ts), not an operation.
-          if (block.type === 'tool_use' && block.name !== 'TodoWrite')
+          if (block.type === 'tool_use' && block.name !== 'TodoWrite' && !universalControlTool(str(block.name)))
             addTool(str(block.id) || id + '-' + index, str(block.name), block.input);
           if (block.type === 'thinking' && str(block.thinking).trim()) {
             const text = clip(str(block.thinking).trim());
@@ -1028,6 +1115,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
       const params: Rec = isRec(native.params) ? native.params : {};
       const dynamic = codexTools.get(event);
       if (dynamic) {
+        if (universalControlTool(dynamic.tool)) continue;
         const step = addTool(dynamic.id, dynamic.tool, dynamic.input);
         if (method === 'crossnode/toolResult') {
           settle(step, params.result, false);
@@ -1218,6 +1306,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
           if (!isCompleted || status !== 'ok') delete step.stats;
           if (isCompleted) codexNativeCompleted.add(step);
         } else if (item.type === 'mcpToolCall') {
+          if (universalControlTool(str(item.tool))) continue;
           const key = codexNativeKey(params, item.id || id);
           const existing = codexNativeSteps.get(key);
           if (!isCompleted && existing && codexNativeCompleted.has(existing)) continue;
@@ -1336,7 +1425,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
     }
     if (provider === 'dsh' && str(native.method) === 'session.event') {
       const inner: Rec = isRec(native.params?.event) ? native.params.event : {};
-      if (inner.type === 'tool/call' && str(inner.data?.callId)) {
+      if (inner.type === 'tool/call' && str(inner.data?.callId) && !universalControlTool(str(inner.data.name))) {
         let input = inner.data.arguments;
         if (typeof input === 'string') { try { input = JSON.parse(input); } catch { /* Retain the native input text. */ } }
         addTool(inner.data.callId, str(inner.data.name), input);
@@ -1351,7 +1440,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
           ? inner.data.message.content
           : [];
       content.forEach((block: unknown, index: number) => {
-        if (isRec(block) && block.type !== 'text' && typeof block.name === 'string')
+        if (isRec(block) && block.type !== 'text' && typeof block.name === 'string' && !universalControlTool(block.name))
           addTool(str(block.id) || id + '-' + index, block.name, block.input ?? block.arguments);
       });
     }

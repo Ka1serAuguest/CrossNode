@@ -7,7 +7,16 @@ import './styles-effort-slider.css';
 /** One position on the effort slider. `id: null` is "Default" (follow the model / Agent). */
 export type EffortStop = { id: string | null; label: string; description?: string };
 
-const RANK = ['disabled', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const RANK = ['disabled', 'none', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'];
+
+/**
+ * Some catalogues ship a level whose raw id reads like a flag rather than a level (GPT-6.3's
+ * `persistent`). The stop keeps its id for ordering and submission; only the visible name changes.
+ */
+export function effortDisplayLabel(id: string | null, label: string): string {
+  if (id && id.toLowerCase() === 'persistent') return tr('持续', 'Persistent');
+  return label;
+}
 /** High and above wear the aurora foil and get rising motes. */
 const isFoil = (id: string | null) => !!id && RANK.indexOf(id.toLowerCase()) >= RANK.indexOf('high');
 
@@ -1008,7 +1017,7 @@ export function EffortControl({
                           hit.current?.focus({ preventScroll: true });
                         }}
                       >
-                        {stop.label}
+                        {effortDisplayLabel(stop.id, stop.label)}
                       </button>
                     ))}
                   </div>
@@ -1021,7 +1030,7 @@ export function EffortControl({
                     aria-valuemin={0}
                     aria-valuemax={n - 1}
                     aria-valuenow={index}
-                    aria-valuetext={stops[index]?.label}
+                    aria-valuetext={stops[index] ? effortDisplayLabel(stops[index].id, stops[index].label) : undefined}
                   >
                     <div className="es-rail" />
                     <div className="es-fill-wrap" ref={fill}>

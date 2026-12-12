@@ -414,6 +414,8 @@ type LiveOverlayEntry = {
   pending: string[];
   liveText: string;
   paused: boolean;
+  /** A tool call, thought or other structural event landed since the last text delta. */
+  boundary: boolean;
 };
 
 const MAX_PENDING_DELTAS = 2000;
@@ -472,6 +474,7 @@ export function reconcileLiveStreamSnapshot(
       pending: [],
       liveText: snapshotText,
       paused: false,
+      boundary: false,
     });
     pruneOverlays(sessionId);
     notifyOverlay(sessionId);
@@ -515,6 +518,16 @@ export function reconcileLiveStreamSnapshot(
   notifyOverlay(sessionId);
 }
 
+/**
+ * Record that visible text stopped for a tool call, a thought or another structural event.
+ * The next delta then starts a new paragraph, so commentary emitted between operations reads as
+ * separate beats instead of one glued wall of text.
+ */
+export function markLiveStreamBoundary(sessionId: string): void {
+  const entry = overlays.get(sessionId);
+  if (entry && !entry.paused) entry.boundary = true;
+}
+
 export function appendLiveStreamDelta(
   sessionId: string,
   text: string,
@@ -523,14 +536,22 @@ export function appendLiveStreamDelta(
   const entry = overlays.get(sessionId);
   if (!entry || entry.paused || !text) return false;
   if (messageId && entry.messageId !== messageId) return false;
+  let chunk = text;
+  if (entry.boundary) {
+    entry.boundary = false;
+    // Never double a break the provider already sent, and never split a chunk that opens one.
+    if (entry.liveText.trim() && !/\n[ \t]*\n$/.test(entry.liveText) && !/^\s*\n/.test(chunk)) {
+      chunk = '\n\n' + chunk;
+    }
+  }
   if (
     entry.pending.length > MAX_PENDING_DELTAS ||
-    entry.liveText.length + text.length > MAX_LIVE_TEXT_LENGTH
+    entry.liveText.length + chunk.length > MAX_LIVE_TEXT_LENGTH
   ) {
     return false;
   }
-  entry.pending.push(text);
-  entry.liveText += text;
+  entry.pending.push(chunk);
+  entry.liveText += chunk;
   touchOverlay(sessionId, entry);
   notifyOverlay(sessionId);
   return true;

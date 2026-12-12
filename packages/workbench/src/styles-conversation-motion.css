@@ -234,6 +234,130 @@
   font-size: 0.92em;
 }
 
+/* The fold is a real control: keep its whole line clickable, including on touch. */
+.timeline-thinking-toggle {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Live turn activity pulse: compact thought preview, parallel tool capsules, and recent 1–2 beats
+   paired with the active spinner so in-progress turns never feel like a dead single-line indicator. */
+.timeline-live-pulse {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 4px;
+  padding-inline-start: 16px;
+  min-width: 0;
+}
+.timeline-live-thought {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font: 12.5px/1.45 var(--sans);
+  color: var(--ink-2);
+}
+.timeline-live-thought-tag {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+  letter-spacing: 0.01em;
+}
+.timeline-live-thought-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-2);
+}
+.timeline-live-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+}
+.timeline-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: min(320px, 100%);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--paper-2) 82%, transparent);
+  color: var(--ink);
+  font: 12px/1.35 var(--sans);
+}
+.timeline-live-pill-icon {
+  flex: none;
+  color: var(--persimmon);
+}
+.timeline-live-pill-verb {
+  flex: none;
+  font-weight: 500;
+}
+.timeline-live-pill-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.timeline-live-pill-more {
+  color: var(--ink-3);
+  font-weight: 500;
+}
+.timeline-live-recent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  align-items: center;
+  min-width: 0;
+  font: 12px/1.4 var(--sans);
+  color: var(--ink-3);
+}
+.timeline-live-recent-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(340px, 100%);
+}
+.timeline-live-recent-item[data-status='failed'] {
+  color: var(--saffron-ink);
+}
+.timeline-live-recent-icon {
+  flex: none;
+  opacity: 0.78;
+}
+.timeline-live-recent-verb {
+  flex: none;
+}
+.timeline-live-recent-target {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.85;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.steps-parallel-badge {
+  flex: none;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--persimmon) 32%, var(--line));
+  background: color-mix(in srgb, var(--persimmon) 10%, transparent);
+  color: var(--ink-2);
+  font: 500 11px/1.3 var(--sans);
+}
+
 /* Ticking clocks keep a fixed width so their neighbours do not shuffle every second. */
 .msg-time,
 [role='timer'] {

@@ -15,6 +15,59 @@ export type TimelineSegment =
   | { kind: 'plan'; id: string }
   | Exclude<ReplyTimelinePart, { kind: 'reply' }>;
 
+export interface LiveTimelinePulse {
+  /** All currently running non-thinking tool steps in execution order. */
+  runningTools: Step[];
+  /** Latest meaningful heading/line from the newest thinking step, if any. */
+  latestThought: { id: string; summary: string } | null;
+  /** Up to 2 most recent settled non-thinking steps so live progress reads continuously. */
+  recentSteps: Step[];
+}
+
+export function extractLatestThoughtSummary(detail: string | undefined): string {
+  if (!detail) return '';
+  const lines = detail
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (!lines.length) return '';
+  const latestHeading = [...lines]
+    .reverse()
+    .find((line) => /^\*\*[^*]+\*\*/.test(line) || /^#{1,3}\s+/.test(line));
+  const raw = latestHeading ?? lines.at(-1) ?? '';
+  const cleaned = raw
+    .replace(/^#{1,3}\s+/, '')
+    .replace(/^\*\*(.+?)\*\*.*$/, '$1')
+    .trim();
+  const text = cleaned || raw;
+  const chars = Array.from(text);
+  return chars.length > 96 ? chars.slice(0, 96).join('').trimEnd() + '…' : text;
+}
+
+/** Distill an in-progress turn's steps into active parallel tool pills, latest thought, and 1–2 recent beats. */
+export function extractLiveTimelinePulse(steps: readonly Step[]): LiveTimelinePulse {
+  const runningTools: Step[] = [];
+  const settledActions: Step[] = [];
+  let latestThought: { id: string; summary: string } | null = null;
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      const summary = extractLatestThoughtSummary(step.detail);
+      if (summary) latestThought = { id: step.id, summary };
+      continue;
+    }
+    if (step.status === 'running') {
+      runningTools.push(step);
+    } else {
+      settledActions.push(step);
+    }
+  }
+  return {
+    runningTools,
+    latestThought,
+    recentSteps: settledActions.slice(-2),
+  };
+}
+
 /** Preserve the text slices around user input, then merge in the operations on the same event clock. */
 export function timelineSegments(parts: ReplyTimelinePart[], steps: Step[],
   plan?: { id: string; sequence: number } | null): TimelineSegment[] {

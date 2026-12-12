@@ -738,6 +738,21 @@ function AdvancedProfileEditor({
                 <Field label={agentT("CODEX_HOME 目录", "CODEX_HOME directory")}>
                   <input className="input mono" {...text("codex_home")} />
                 </Field>
+                {!draft.codex_home.trim() ? (
+                  <p className="muted" style={{ fontSize: 12 }}>
+                    {agentT(
+                      "留空会沿用默认的 ~/.codex。只想要 Crossnode 自带配置？",
+                      "Leaving this empty uses the default ~/.codex. Prefer Crossnode's own configuration?",
+                    )}{' '}
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => set("native", false)}
+                    >
+                      {agentT("取消引用原生配置", "Stop referencing the native config")}
+                    </button>
+                  </p>
+                ) : null}
                 <Field label={agentT("原生配置名", "Native profile name")}>
                   <input className="input mono" {...text("codex_profile")} />
                 </Field>

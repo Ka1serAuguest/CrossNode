@@ -19,6 +19,7 @@ import {
 import { Icon } from './ui-icons.tsx';
 import { NativeSubagentEmbeddedSection, type OverviewSubagentsState } from './ui-native-subagents.tsx';
 import { OverviewContextSection, type OverviewFocusRequest } from './ui-overview-context.tsx';
+import { CenterStagePanel } from './ui-center-stage.tsx';
 import { SmoothHeight } from './ui-smooth-height.tsx';
 import { DiffStats } from './ui-steps.tsx';
 import type { ChangesPaneRequest } from './ui-task-browser.tsx';
@@ -1221,7 +1222,14 @@ export function OverviewPane({
         ) : null}
 
         {/* Section 3: Context window (moved here from the status bar) */}
-        <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
+        {effectiveProjectId && host?.conversationId ? (
+        <CenterStagePanel
+          projectId={effectiveProjectId}
+          conversationId={host.conversationId}
+          readOnly={Boolean(host.readOnly)}
+        />
+      ) : null}
+      <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
 
         {/* Section 4: Connectors */}
         <section className="overview-section" aria-label={tr('连接器', 'Connectors')}>
