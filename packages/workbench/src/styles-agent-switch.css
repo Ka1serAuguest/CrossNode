@@ -1,0 +1,399 @@
+/* Crossnode · switch-main-Agent dialog and the avatar entry that opens it.
+   Same flat Graphite surfaces as the CC handoff cards: 1px hairlines, token colors only, no
+   glow. Motion is limited to the avatar corner badge and stops under reduced motion. */
+
+.agent-switch {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.agent-switch-current {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+.agent-switch-current b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.agent-switch-current i {
+  color: var(--ink-3);
+  font-style: normal;
+}
+
+.agent-switch-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+@media (max-width: 560px) {
+  .agent-switch-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.agent-switch-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.agent-switch-mode {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-2);
+  cursor: pointer;
+}
+
+.agent-switch-mode[data-selected='1'] {
+  border-color: color-mix(in srgb, var(--persimmon) 48%, transparent);
+  background: var(--persimmon-tint);
+}
+
+.agent-switch-mode input {
+  margin: 2px 0 0;
+  flex: none;
+}
+
+.agent-switch-mode b {
+  display: block;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.agent-switch-mode span {
+  display: block;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.agent-switch-mode:focus-within {
+  outline: 2px solid var(--persimmon);
+  outline-offset: 2px;
+}
+
+.agent-switch textarea {
+  width: 100%;
+  min-height: 64px;
+  resize: vertical;
+}
+
+.agent-switch textarea.agent-switch-summary {
+  min-height: 180px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.agent-switch-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-switch-preview-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.agent-switch-hint {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.agent-switch-error {
+  color: var(--brick);
+  font-size: 12px;
+}
+
+.agent-switch-progress,
+.agent-switch-cancelled {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-2);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.agent-switch-progress {
+  border-color: color-mix(in srgb, var(--persimmon) 38%, var(--line));
+}
+
+.agent-switch-progress-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agent-switch-progress-copy b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.agent-switch-progress-copy span {
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.agent-switch-alert-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Avatar entry: the character stays exactly as it was, the button only adds a hover badge. */
+.solo-agent-switch {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--ts-avatar-size);
+  height: var(--ts-avatar-size);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition:
+    transform 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 160ms ease;
+}
+
+/* The whole hover affordance is one hairline ring: flat, token driven, identical in both themes. */
+@media (hover: hover) and (pointer: fine) {
+  .solo-agent-switch:not([aria-disabled='true']):hover {
+    transform: scale(1.02);
+    box-shadow: 0 0 0 1px var(--line-2);
+  }
+}
+
+.solo-agent-switch:not([aria-disabled='true']):active {
+  transform: scale(0.98);
+}
+
+/* Blocked stays reachable: it keeps focus and its badge, and a click says why it is blocked. */
+.solo-agent-switch[aria-disabled='true'] {
+  cursor: not-allowed;
+}
+
+.solo-agent-switch:focus-visible {
+  outline: 2px solid var(--persimmon);
+  outline-offset: 3px;
+}
+
+.solo-agent-switch-badge {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-2);
+  opacity: 0;
+  transform: translateY(2px);
+  transition:
+    opacity 160ms ease,
+    transform 160ms ease;
+  pointer-events: none;
+}
+
+.solo-agent-switch:hover .solo-agent-switch-badge,
+.solo-agent-switch:focus-visible .solo-agent-switch-badge {
+  opacity: 1;
+  transform: none;
+}
+
+.solo-agent-switch[aria-disabled='true'] .solo-agent-switch-badge {
+  opacity: 0.55;
+  transform: none;
+}
+
+/* Split-pane header: the 32px avatar gets a proportionally smaller corner badge. */
+.solo-agent-strip-compact .solo-agent-switch-badge {
+  right: -3px;
+  bottom: -3px;
+  width: 16px;
+  height: 16px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .solo-agent-switch,
+  .solo-agent-switch-badge {
+    transition: none;
+  }
+
+  .solo-agent-switch:not([aria-disabled='true']):hover,
+  .solo-agent-switch:not([aria-disabled='true']):active {
+    transform: none;
+  }
+}
+
+/* ── Step 1 · target Agent picker ───────────────────────────────────────────
+   The cards are the native New conversation cards (.nc-list / .nc-option). Only the
+   trailing affordance changes: an arrow instead of a radio check, because a click
+   advances to step 2 rather than selecting. */
+.agent-switch-picker {
+  gap: 10px;
+}
+
+.agent-switch-picker .input {
+  width: 100%;
+}
+
+.agent-switch .nc-check {
+  border-color: transparent;
+  color: var(--ink-3);
+}
+
+.agent-switch .nc-option:hover:not(:disabled) .nc-check,
+.agent-switch .nc-option:focus-visible .nc-check {
+  color: var(--ink);
+}
+
+.agent-switch-current-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper-2);
+  color: var(--ink-3);
+  font-size: 10px;
+  font-weight: 600;
+  font-style: normal;
+  letter-spacing: 0;
+  vertical-align: 1px;
+}
+
+.agent-switch-node,
+.agent-switch-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-switch-gate {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-2);
+  color: var(--ink-2);
+  font-size: 12px;
+}
+
+/* ── Step 2 · route header ──────────────────────────────────────────────── */
+.agent-switch-route {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: var(--paper-2);
+}
+
+.agent-switch-back {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px 3px 5px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--ink-2);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.agent-switch-back:hover:not(:disabled) {
+  border-color: var(--line-2);
+  color: var(--ink);
+}
+
+.agent-switch-back:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.agent-switch-back:focus-visible {
+  outline: 2px solid var(--persimmon);
+  outline-offset: 2px;
+}
+
+.agent-switch-route-body {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agent-switch-endpoint {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.agent-switch-endpoint b,
+.agent-switch-endpoint i {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-switch-endpoint b {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-switch-endpoint i {
+  color: var(--ink-3);
+  font-size: 11px;
+  font-style: normal;
+}
+
+.agent-switch-endpoint[data-role='to'] b {
+  color: var(--persimmon-ink);
+}
+
+.agent-switch-arrow {
+  flex: none;
+  color: var(--ink-3);
+}

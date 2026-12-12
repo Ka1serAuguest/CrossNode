@@ -127,6 +127,9 @@ import { CallEntry, CallMessage, CallSegments, callSettingsLabel, type CallSegme
 import { permissionText } from '../ui-call-seat-menu.tsx';
 // The collaborator panel loads on demand; its stylesheet still has to ship in app.css.
 import '../styles-call-panel.css';
+// The Agent Switch dialog and its handoff card load on demand too; their stylesheets ship in app.css.
+import '../styles-agent-switch.css';
+import '../styles-cc-handoff.css';
 import type { CallMainSegmentApi, CallMentionSource } from '../ui-call-mention.tsx';
 import { CompactTurn, ConversationControls } from '../ui-session-controls.tsx';
 import { ClaudeAccount } from '../ui-claude-account.tsx';
@@ -197,6 +200,11 @@ const CallTargetChips = lazyView(
 );
 const CallPanel = lazyView(
   async () => ({ default: (await import('../ui-call-panel.tsx')).CallPanel }),
+  { compact: true },
+);
+// The two-step Agent Switch dialog loads on demand, like the collaborator panel.
+const AgentSwitchDialog = lazyView(
+  async () => ({ default: (await import('../ui-agent-switch-dialog.tsx')).AgentSwitchDialog }),
   { compact: true },
 );
 const CallTurnLiveWatcher = lazyOptional(async () => ({
@@ -1192,6 +1200,8 @@ export function ConversationDetail({
   const [versionsOpen, setVersionsOpen] = useState(false);
   const [antigravityReloginOpen, setAntigravityReloginOpen] = useState(false);
   useEffect(() => { setAntigravityReloginOpen(false); }, [conversationId]);
+  const [agentSwitchOpen, setAgentSwitchOpen] = useState(false);
+  useEffect(() => { setAgentSwitchOpen(false); }, [conversationId]);
   const [rewinding, setRewinding] = useState<ConversationTurn | null>(null);
   const [contextRequest, setContextRequest] = useState(0);
   const [newContext, setNewContext] = useState(false);
@@ -3835,6 +3845,7 @@ export function ConversationDetail({
         <SoloAgentStrip
           profileId={c.agent_profile_id}
           celebrationScope={c.id}
+          onAvatarClick={() => setAgentSwitchOpen(true)}
           compact={isSplit}
           avatarSize={isSplit ? 32 : undefined}
           title={c.title || tr('新会话', 'New conversation')}
@@ -5449,6 +5460,25 @@ export function ConversationDetail({
           projectId={project.id}
           onClose={() => setVersionsOpen(false)}
           onSelected={versionChanged}
+        />
+      )}
+      {agentSwitchOpen && (
+        <AgentSwitchDialog
+          conversationId={c.id}
+          projectId={project.id}
+          revision={c.revision}
+          currentProfileId={c.agent_profile_id}
+          currentProfileName={agentName}
+          currentProvider={c.agent_profile?.provider ?? null}
+          turnCount={turns.length}
+          active={active}
+          archived={c.archived}
+          deleted={c.deleted}
+          onClose={() => setAgentSwitchOpen(false)}
+          onSwitched={() => {
+            setAgentSwitchOpen(false);
+            refresh();
+          }}
         />
       )}
       {worktreeDialogOpen && boundCheckoutId && (

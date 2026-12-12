@@ -1,0 +1,421 @@
+/* Crossnode · CC 9-section handoff cards
+   Flat Graphite surfaces, 1px hairlines, no glow and no large shadows. Everything is token
+   driven, so the same rules hold in the light and the dark theme; the only motion is the
+   chevron, and it stops under reduced motion. */
+
+.cc-handoff,
+.cc-agent-handoff {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-2);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.cc-handoff[data-engine='cc'],
+.cc-agent-handoff[data-mode='cc'] {
+  border-left: 2px solid var(--persimmon);
+}
+
+.cc-handoff[data-engine='replay'],
+.cc-agent-handoff[data-mode='replay'] {
+  border-left: 2px solid var(--plum);
+}
+
+.cc-handoff[data-engine='clean'],
+.cc-agent-handoff[data-mode='clean'] {
+  border-left: 2px solid var(--moss);
+}
+
+.cc-handoff-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cc-handoff-head:focus-visible,
+.cc-agent-handoff-toggle:focus-visible {
+  outline: 2px solid var(--persimmon);
+  outline-offset: 2px;
+  border-radius: var(--r-s);
+}
+
+.cc-handoff-chev {
+  flex: none;
+  color: var(--ink-3);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cc-handoff-head[aria-expanded='true'] .cc-handoff-chev {
+  transform: rotate(90deg);
+}
+
+.cc-handoff-title {
+  flex: none;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cc-handoff-badge {
+  flex: none;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-s);
+  color: var(--ink-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cc-handoff-badge[data-tone='cc'] {
+  border-color: color-mix(in srgb, var(--persimmon) 36%, transparent);
+  background: var(--persimmon-tint);
+  color: var(--persimmon-ink);
+}
+
+.cc-handoff-badge[data-tone='replay'] {
+  border-color: color-mix(in srgb, var(--plum) 36%, transparent);
+  color: var(--plum-ink);
+}
+
+.cc-handoff-badge[data-tone='clean'] {
+  border-color: color-mix(in srgb, var(--moss) 36%, transparent);
+  color: var(--moss);
+}
+
+.cc-handoff-count {
+  flex: none;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cc-handoff-preview {
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  color: var(--ink-3);
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.cc-handoff-custom {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--line-2);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-custom-label,
+.cc-handoff-git-label {
+  display: block;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.cc-handoff-sections {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+}
+
+.cc-handoff-section {
+  min-width: 0;
+}
+
+.cc-handoff-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 0 0 3px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cc-handoff-section-index {
+  flex: none;
+  min-width: 16px;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-handoff-section-body {
+  margin: 0;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-truncated {
+  margin: 3px 0 0;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.cc-handoff-raw pre {
+  max-height: 320px;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-recovery {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-s);
+  background: var(--paper);
+}
+
+.cc-handoff-recovery-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+/* One labelled tier per block: what to resume first, then the numbered narrative below it. */
+.cc-handoff-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cc-handoff-tier > h5 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.cc-handoff-files {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.cc-handoff-files li {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.cc-handoff-file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+  font-family: var(--mono);
+}
+
+.cc-handoff-file-action {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-s);
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cc-handoff-file-action[data-action='edited'] {
+  border-color: color-mix(in srgb, var(--persimmon) 36%, transparent);
+  background: var(--persimmon-tint);
+  color: var(--persimmon-ink);
+}
+
+.cc-handoff-file-action[data-action='read'] {
+  color: var(--ink-2);
+}
+
+.cc-handoff-source {
+  min-width: 0;
+  flex-basis: 100%;
+}
+
+.cc-handoff-source summary,
+.cc-handoff-git summary {
+  cursor: pointer;
+}
+
+.cc-handoff-file-snippet {
+  max-height: 18rem;
+  overflow: auto;
+  margin: 4px 0;
+  flex-basis: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  border-radius: var(--r-s);
+  background: var(--paper-3);
+  color: var(--ink-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-group h5 {
+  margin: 0 0 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-3);
+}
+
+.cc-handoff-group ul {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+}
+
+.cc-handoff-group li {
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.cc-handoff-skills {
+  flex-direction: row !important;
+  flex-wrap: wrap;
+  gap: 4px !important;
+}
+
+.cc-handoff-skills li {
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-s);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.cc-handoff-git {
+  margin: 0;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+/* Main-Agent switch divider: previous → new on one row, wrapping instead of truncating. */
+.cc-agent-handoff-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+
+.cc-agent-handoff-endpoint {
+  display: inline-flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cc-agent-handoff-endpoint strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.cc-agent-handoff-endpoint[data-role='to'] strong {
+  color: var(--persimmon-ink);
+}
+
+.cc-agent-handoff-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  font-size: 11px;
+}
+
+.cc-agent-handoff-arrow {
+  flex: none;
+  color: var(--ink-3);
+}
+
+.cc-agent-handoff-edited {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-s);
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cc-agent-handoff-instructions {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--line-2);
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-agent-handoff-toggle {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--ink-2);
+  font: inherit;
+  cursor: pointer;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-handoff-chev {
+    transition: none;
+  }
+}
