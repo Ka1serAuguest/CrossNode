@@ -102,6 +102,35 @@ export const SWARM_MUTATING_TOOL_NAMES = [
   'swarm_land_execute',
 ] as const;
 
+const scheduleFields = {
+  name: z.string().trim().min(1).max(80).optional(),
+  prompt: z.string().trim().min(1).max(4000).optional(),
+  target_name: swarmMemberNameSchema.optional(),
+  delay_seconds: z.number().int().min(5).max(86400).optional(),
+  interval_seconds: z.number().int().min(15).max(86400).optional(),
+  cron: z.string().trim().min(9).max(100).optional(),
+  max_runs: z.number().int().min(1).max(100).optional(),
+  cancel_on_message: swarmMemberNameSchema.optional(),
+  exact_timing: z.boolean().optional(),
+  is_daemon: z.boolean().optional(),
+};
+
+const scheduleShape = z.object(scheduleFields);
+export const scheduleCreateSchema = z.object({
+  ...scheduleFields,
+  idempotency_key: id,
+  prompt: z.string().trim().min(1).max(4000),
+}).strict().superRefine(validateSchedule);
+
+function validateSchedule(value: z.infer<typeof scheduleShape>, ctx: z.RefinementCtx) {
+  if ([value.delay_seconds, value.interval_seconds, value.cron].filter(v => v !== undefined).length !== 1)
+    ctx.addIssue({ code: 'custom', path: ['delay_seconds'], message: 'Choose exactly one timer trigger.' });
+  if (value.delay_seconds === undefined && value.cancel_on_message && value.cancel_on_message !== 'never')
+    ctx.addIssue({ code: 'custom', path: ['cancel_on_message'], message: 'Only one-shot timers support early cancellation.' });
+  if (value.delay_seconds !== undefined && (value.is_daemon || (value.max_runs ?? 1) > 1))
+    ctx.addIssue({ code: 'custom', path: ['delay_seconds'], message: 'A one-shot timer runs once.' });
+}
+
 export const swarmToolSchemas = {
   swarm_status: z.object({}).strict(),
   swarm_post: z
@@ -207,13 +236,7 @@ export const swarmToolSchemas = {
     .object({
       action: z.enum(['create', 'list', 'cancel']),
       idempotency_key: id.optional(),
-      name: z.string().trim().min(1).max(80).optional(),
-      prompt: z.string().trim().min(1).max(4000).optional(),
-      target_name: swarmMemberNameSchema.optional(),
-      delay_seconds: z.number().int().min(5).max(86400).optional(),
-      interval_seconds: z.number().int().min(15).max(86400).optional(),
-      cron: z.string().trim().min(9).max(100).optional(),
-      max_runs: z.number().int().min(1).max(100).optional(),
+      ...scheduleFields,
       schedule_id: id.optional(),
       include_inactive: z.boolean().optional(),
     })
@@ -241,18 +264,7 @@ export const swarmToolSchemas = {
             message: 'schedule_id is only allowed when action="cancel".',
           });
         }
-        const triggers = [
-          value.delay_seconds !== undefined,
-          value.interval_seconds !== undefined,
-          value.cron !== undefined,
-        ].filter(Boolean).length;
-        if (triggers !== 1) {
-          ctx.addIssue({
-            code: z.ZodIssueCode.custom,
-            path: ['delay_seconds'],
-            message: 'Provide exactly one of delay_seconds, interval_seconds, or cron when action="create".',
-          });
-        }
+        validateSchedule(value, ctx);
       } else if (value.action === 'cancel') {
         if (!value.idempotency_key) {
           ctx.addIssue({

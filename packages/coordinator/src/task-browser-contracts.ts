@@ -18,6 +18,7 @@ export const taskBrowserProcedures = {
     enabled: z.boolean(),
     service_ids: z.array(id).max(32),
     web_enabled: z.boolean().optional(),
+    app_mode: z.boolean().optional(),
     som_annotate_default: z.boolean().optional(),
   }),
   'task_browsers.web_ai_recipes.list': scope,
@@ -70,6 +71,21 @@ export const taskBrowserProcedures = {
   }),
   'task_browsers.close': tab,
   'task_browsers.state': tab,
+  'task_browsers.sync_viewport': tab.extend({
+    viewer_id: id,
+    width: z.number().finite(),
+    height: z.number().finite(),
+    device_scale_factor: z.number().finite(),
+    color_scheme: z.enum(['light', 'dark']),
+  }),
+  'task_browsers.attach_files': tab.extend({
+    owner_id: id, control_epoch: z.number().int().nonnegative(), viewport_epoch: z.number().int().positive(),
+    page_revision: z.number().int().positive(), mode: z.enum(['drop', 'paste']),
+    files: z.array(z.object({
+      name: z.string().min(1).max(255).regex(/^[^\\/:\x00-\x1f]+$/),
+      data: z.string().max(12 * 1024 * 1024),
+    }).strict()).min(1).max(8),
+  }),
   'task_browsers.viewport': tab.extend(browserViewportSchema.shape),
   'task_browsers.control': tab.extend({
     owner_id: id,

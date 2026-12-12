@@ -195,9 +195,6 @@ export function buildScheduleCancelParams(input: {
 }
 
 /**
- * Owner-side creation. The backend has no owner `swarm.schedule.create` procedure (the schedule
- * store refuses `__owner__`), so the pane compiles a structured directive and hands it to
- * `@coordinator` through `swarm.send`; the coordinator creates it with its `swarm_schedule` tool.
  * Bounds mirror `packages/contracts/src/swarm-tools.ts` and `packages/swarm/src/schedules.ts`.
  */
 export const SCHEDULE_DELAY_MIN_SECONDS = 5;
@@ -223,6 +220,9 @@ export interface SwarmScheduleDraft {
   name: string;
   /** `null` keeps the backend default (one run for a delay, 20 for repeating triggers). */
   maxRuns: number | null;
+  cancelOnMessage?: string;
+  exactTiming?: boolean;
+  daemon?: boolean;
 }
 
 export const emptySwarmScheduleDraft = (targetName = SCHEDULE_COORDINATOR_NAME): SwarmScheduleDraft => ({
@@ -327,16 +327,26 @@ export function validateSwarmScheduleDraft(draft: SwarmScheduleDraft): SwarmSche
 }
 
 /** The `swarm_schedule` tool arguments a draft maps to (without the tool's own idempotency key). */
-export function buildScheduleToolArgs(draft: SwarmScheduleDraft): Record<string, unknown> {
-  const args: Record<string, unknown> = { action: 'create', target_name: draft.targetName.trim() };
-  const name = draft.name.trim();
-  if (name) args.name = name;
-  if (draft.trigger === 'cron') args.cron = draft.cron.trim().replace(/\s+/g, ' ');
-  else if (draft.trigger === 'delay') args.delay_seconds = draft.seconds;
-  else args.interval_seconds = draft.seconds;
-  if (draft.maxRuns !== null) args.max_runs = draft.maxRuns;
-  args.prompt = draft.prompt.trim();
-  return args;
+export function buildScheduleToolArgs(draft: SwarmScheduleDraft) {
+  return {
+    action: 'create' as const,
+    target_name: draft.targetName.trim(),
+    prompt: draft.prompt.trim(),
+    ...(draft.name.trim() ? { name: draft.name.trim() } : {}),
+    ...(draft.trigger === 'delay'
+      ? { delay_seconds: draft.seconds, ...(draft.cancelOnMessage ? { cancel_on_message: draft.cancelOnMessage } : {}) }
+      : {
+          ...(draft.trigger === 'cron' ? { cron: draft.cron.trim().replace(/\s+/g, ' ') } : { interval_seconds: draft.seconds }),
+          ...(draft.maxRuns !== null ? { max_runs: draft.maxRuns } : {}),
+          ...(draft.exactTiming ? { exact_timing: true } : {}),
+          ...(draft.daemon ? { is_daemon: true } : {}),
+        }),
+  };
+}
+
+export function buildScheduleCreateParams(input: { swarmId: string; draft: SwarmScheduleDraft; idempotencyKey: string }) {
+  const { action: _action, ...args } = buildScheduleToolArgs(input.draft);
+  return { ...args, swarm_id: input.swarmId, idempotency_key: input.idempotencyKey };
 }
 
 /** A directive the coordinator can execute verbatim: one `swarm_schedule` create, nothing else. */
@@ -416,4 +426,15 @@ export function scheduleCountdownText(view: SwarmScheduleView, nowMs: number): s
   if (days) return t(`${days} 天 ${clock}`, `${days}d ${clock}`);
   if (hours) return clock;
   return `${pad2(minutes)}:${pad2(seconds)}`;
+}
+
+export function parseScheduleCommand(argument: string) {
+  const cron = /^cron\s+((?:\S+\s+){4}\S+)\s+([\s\S]+)$/i.exec(argument.trim());
+  if (cron) return isValidCronExpression(cron[1]) ? { cron: cron[1], prompt: cron[2] } : null;
+  const timed = /^(every\s+)?(\d+)([smh]?)\s+([\s\S]+)$/i.exec(argument.trim());
+  if (!timed) return null;
+  const unit = timed[3].toLowerCase();
+  const seconds = Number(timed[2]) * (unit === 'h' ? 3600 : unit === 'm' ? 60 : 1);
+  if (seconds < (timed[1] ? 15 : 5) || seconds > 86400) return null;
+  return { prompt: timed[4], ...(timed[1] ? { interval_seconds: seconds } : { delay_seconds: seconds }) };
 }

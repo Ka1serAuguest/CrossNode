@@ -158,6 +158,7 @@ export interface AssistantOutputProjection extends AssistantOutput {
   antigravity_session_id?: string;
   antigravity_tool_ids?: string[];
   minimax_session_id?: string;
+  minimax_block_id?: string;
   minimax_tool_ids?: string[];
   zcode_session_id?: string;
   zcode_tool_ids?: string[];
@@ -308,6 +309,7 @@ function initial(provider: Provider, current: unknown): AssistantOutputProjectio
   if (Array.isArray(old.antigravity_tool_ids))
     state.antigravity_tool_ids = old.antigravity_tool_ids.filter((value: unknown) => id(value)).slice(-512);
   if (id(old.minimax_session_id)) state.minimax_session_id = old.minimax_session_id;
+  if (id(old.minimax_block_id)) state.minimax_block_id = old.minimax_block_id;
   if (Array.isArray(old.minimax_tool_ids))
     state.minimax_tool_ids = old.minimax_tool_ids.filter((value: unknown) => id(value)).slice(-512);
   if (id(old.zcode_session_id)) state.zcode_session_id = old.zcode_session_id;
@@ -1383,6 +1385,13 @@ function projectMinimax(state: AssistantOutputProjection, payload: ObjectValue, 
       typeof update.content.text !== 'string' || payload.kind !== 'message.delta' ||
       payload.text !== update.content.text) return;
   let target = find(state, state.active_id);
+  const block = id(update.messageId ?? update.message_id ?? update.blockId ?? update.content.id);
+  if (block && state.minimax_block_id && block !== state.minimax_block_id && target) {
+    progress(target);
+    target.settled = true;
+    target = undefined;
+  }
+  if (block) state.minimax_block_id = block;
   if (!target || target.has_tools) target = message(state, generatedId(state, 'minimax'), 'protocol');
   if (target) write(state, target, payload.text, true);
 }
@@ -1536,7 +1545,7 @@ export function projectAssistantOutput(
     recoveredClaudeOutput(state, payload);
   } else if (!state.terminated) {
     if (record(payload.native)) {
-      const planUpdate = extractPlanUpdate(provider, payload.native);
+      const planUpdate = extractPlanUpdate(provider, payload.native, state.plan);
       if (planUpdate) {
         state.plan = applyPlanUpdate(
           state.plan,

@@ -48,6 +48,16 @@
       "minimum": 1,
       "maximum": 100
     },
+    "cancel_on_message": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "exact_timing": {
+      "type": "boolean"
+    },
+    "is_daemon": {
+      "type": "boolean"
+    },
     "schedule_id": {
       "type": "string",
       "pattern": "^[a-zA-Z0-9_-]{1,100}$"

@@ -368,7 +368,7 @@ export function quotaTemporarilyUnavailable(quota: DashboardSnapshot['quota']): 
 
 /**
  * Determines whether the quota section should be shown.
- * MiniMax and ZCode report `unsupported_provider` and must never render a quota section or error block.
+ * Hide unsupported providers, including older nodes without a quota reader.
  * Claude, DeepSeek (DSH), and Grok keep their quota surface while the next reading is pending.
  */
 export function shouldShowQuotaSection(input: {
@@ -384,6 +384,7 @@ export function shouldShowQuotaSection(input: {
     provider === 'claude' ||
     provider === 'dsh' ||
     provider === 'grok' ||
+    provider === 'minimax' ||
     quotaTemporary
   );
 }

@@ -11,7 +11,8 @@ import {
   formatProfileBytes,
   parseCenterStagePreference,
   resolveSplitTabs,
-  splitTabsWithFocus,
+  matchesWebAiSite,
+  isWebAiHubTab,
   toggleSplitTab,
   webAiHubOpenParams,
   webAiSiteStatus,
@@ -22,6 +23,8 @@ import './styles-center-stage.css';
 
 type TabLike = {
   browser_id: string;
+  profile_name?: string | null;
+  persistent?: boolean;
   url?: string | null;
   status?: string | null;
   active?: boolean;
@@ -93,7 +96,7 @@ export function CenterStagePanel({
   const [splitTabs, setSplitTabs] = useState<string[]>([]);
   const [focusedTab, setFocusedTab] = useState<string | null>(null);
   const [pendingUrls, setPendingUrls] = useState<string[]>([]);
-  const [recipeSite, setRecipeSite] = useState<string>(WEB_AI_SITES[0]!.id);
+  const [recipeSite, setRecipeSite] = useState<'grokbot' | 'chatgpt' | 'gemini' | 'flow'>('grokbot');
   const [recipesOpen, setRecipesOpen] = useState(false);
   const action = useAction();
 
@@ -132,6 +135,7 @@ export function CenterStagePanel({
   const tabs = (list.data?.tabs ?? NO_TABS) as unknown as TabLike[];
   const openTabs = useMemo(() => tabs.filter((tab) => tab.active !== false), [tabs]);
   const activeIds = useMemo(() => openTabs.map((tab) => tab.browser_id), [openTabs]);
+  const appMode = list.data?.app_mode ?? true;
   const somOn = Boolean((list.data as { som_annotate_default?: boolean } | undefined)?.som_annotate_default);
   const recipesData = recipes.data as { recipes?: RecipeEntry[] } | undefined;
   const recipeEntries = recipesData?.recipes ?? [];
@@ -166,28 +170,37 @@ export function CenterStagePanel({
     });
 
   const openSite = (site: WebAiSite) => {
+    const existing = openTabs.find(tab => matchesWebAiSite(site, tab.url) && isWebAiHubTab(tab, new Set(hubProfile?.profile_id ? [hubProfile.profile_id] : [])));
+    if (existing) {
+      setFocusedTab(existing.browser_id);
+      setSplitTabs(ids => ids.includes(existing.browser_id) ? ids : [...ids, existing.browser_id].slice(-4));
+      return;
+    }
     const hub = webAiHubOpenParams(site);
     setPendingUrls((current) => [...current, site.url]);
+    const id = newId('task-browser');
     run('open:' + site.id, async () => {
       try {
         await mutate(
           'task_browsers.open',
           {
             ...base,
-            id: newId('task-browser'),
+            id,
             url: site.url,
             ...(hub ?? {}),
           },
           tr(`打开 ${site.label}`, `Open ${site.label}`),
           { project_id: projectId },
         );
+        setFocusedTab(id);
+        setSplitTabs(ids => [...ids, id].slice(-4));
       } finally {
         setPendingUrls((current) => current.filter((url) => url !== site.url));
       }
     });
   };
 
-  const toggleSom = (next: boolean) => {
+  const toggleSom = (next: boolean, app = appMode) => {
     const current = list.data as
       | { auto_open?: boolean; service_ids?: string[]; web_enabled?: boolean }
       | undefined;
@@ -199,6 +212,7 @@ export function CenterStagePanel({
           enabled: current?.auto_open ?? true,
           service_ids: current?.service_ids ?? [],
           ...(current?.web_enabled === undefined ? {} : { web_enabled: current.web_enabled }),
+          app_mode: app,
           som_annotate_default: next,
         },
         tr('切换角标标注', 'Toggle Set-of-Mark annotation'),
@@ -208,7 +222,7 @@ export function CenterStagePanel({
   };
 
   const saveRecipe = (reset = false) => {
-    const payload: Record<string, unknown> = { ...base, site: recipeSite };
+    const payload: Parameters<typeof mutate<'task_browsers.web_ai_recipes.upsert'>>[1] = { ...base, site: recipeSite };
     if (reset) payload.reset = true;
     else {
       for (const field of ['url', ...RECIPE_FIELDS] as const) {
@@ -219,7 +233,7 @@ export function CenterStagePanel({
     run('recipe', () =>
       mutate(
         'task_browsers.web_ai_recipes.upsert',
-        payload as never,
+        payload,
         tr('保存站点配方', 'Save site recipe'),
         { project_id: projectId },
       ),
@@ -247,7 +261,7 @@ export function CenterStagePanel({
     );
 
   const monitored = prefs.layout === 'split'
-    ? splitTabsWithFocus(activeIds, focusedTab, 4)
+    ? splitTabs
     : focusedTab && activeIds.includes(focusedTab)
       ? [focusedTab]
       : activeIds.slice(0, 1);
@@ -269,6 +283,9 @@ export function CenterStagePanel({
           >
             {prefs.layout === 'split' ? tr('分屏监视', 'Split monitor') : tr('单屏监视', 'Single monitor')}
           </button>
+          <button type="button" className="center-stage-chip" role="switch" aria-checked={appMode}
+            data-active={appMode || undefined} disabled={readOnly || busy || !list.data}
+            onClick={() => toggleSom(somOn, !appMode)}>{tr('应用模式', 'App mode')}</button>
           <button
             type="button"
             className="center-stage-chip"
@@ -394,6 +411,7 @@ export function CenterStagePanel({
                 <LiveBrowser
                   base={base}
                   browserId={id}
+                  stageAppMode={appMode}
                   initialState={(tab.state ?? null) as never}
                   active={tab.active !== false}
                   source={(tab.source as 'web' | 'service' | 'local' | undefined) ?? 'web'}
@@ -420,10 +438,10 @@ export function CenterStagePanel({
               <select
                 className="input"
                 value={recipeSite}
-                onChange={(event) => setRecipeSite(event.target.value)}
+                onChange={(event) => setRecipeSite(event.target.value as typeof recipeSite)}
               >
                 {WEB_AI_SITES.map((site) => (
-                  <option key={site.id} value={site.id}>{site.label}</option>
+                  <option key={site.id} value={site.id === 'grok' ? 'grokbot' : site.id}>{site.label}</option>
                 ))}
               </select>
             </label>
@@ -433,9 +451,10 @@ export function CenterStagePanel({
                 <input
                   className="input"
                   value={recipeDraft[field] ?? ''}
-                  onChange={(event) =>
-                    setRecipeDraft((current) => ({ ...current, [field]: event.target.value }))
-                  }
+                  onChange={(event) => {
+                    const value = event.currentTarget.value;
+                    setRecipeDraft((current) => ({ ...current, [field]: value }));
+                  }}
                 />
               </label>
             ))}

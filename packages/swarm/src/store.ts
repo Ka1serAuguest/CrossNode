@@ -3104,6 +3104,9 @@ export class SwarmStore {
         now,
       );
 
+    if (senderName !== null || parsed.kind === 'directive') {
+      this.schedules.onMessage(swarmId, senderName, now);
+    }
     const row = this.db
       .prepare('SELECT * FROM swarm_board_messages WHERE swarm_id = ? AND seq = ?')
       .get(swarmId, nextSeq)!;

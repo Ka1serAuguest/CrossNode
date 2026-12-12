@@ -98,7 +98,10 @@ export interface CheckoutTreeSnapshot {
   is_git: boolean;
 }
 
+type ReadReceipt = { path: string; sha256: string; start_line?: number; end_line?: number };
+
 export interface SwarmEvidenceHostPort {
+  recentReads?(grants: ReadonlySet<string>): ReadReceipt[];
   getOperation(opId: string): HostOperationSnapshot | null;
   listOperationsByGrant(grantId: string, limit: number): HostOperationSnapshot[];
   readCommandOutput(opId: string): HostCommandOutputSnapshot | null;
@@ -213,6 +216,7 @@ export interface InspectSwarmMemberEvidenceResult {
   member_state: SwarmMemberState;
   /** Sanitized, length-bounded summary of the member's persisted last_error. */
   last_error: SwarmMemberErrorSummary | null;
+  recent_reads?: ReadReceipt[];
   operations: SwarmInspectedOperation[];
   selected_operation: SwarmInspectedOperation | null;
   output: SwarmInspectedCommandOutput | null;
@@ -768,6 +772,7 @@ export async function inspectSwarmMemberEvidence(
     node_id: target.node_id,
     member_state: target.member_state,
     last_error: sanitizeSwarmMemberError(target.last_error),
+    ...(host.recentReads && !op_id ? { recent_reads: host.recentReads(targetGrantIds) } : {}),
     operations: inspectedOps,
     selected_operation: selectedOperation,
     output,

@@ -558,6 +558,8 @@ type KnownResults = {
   'task_browsers.prewarm': Awaited<ReturnType<TaskBrowsers['prewarm']>>;
   'task_browsers.close': Awaited<ReturnType<TaskBrowsers['close']>>;
   'task_browsers.state': ReturnType<Browsers['liveState']>;
+  'task_browsers.sync_viewport': ReturnType<Browsers['liveState']>;
+  'task_browsers.attach_files': ReturnType<Browsers['liveState']>;
   'task_browsers.viewport': ReturnType<Browsers['liveState']>;
   'task_browsers.control': ReturnType<Browsers['liveState']>;
   'task_browsers.input': ReturnType<Browsers['liveState']>;
@@ -697,6 +699,18 @@ type KnownResults = {
   'swarm.resume': SwarmSnapshot;
   'swarm.refill_budget': SwarmSnapshot;
   'swarm.set_budget_mode': SwarmSnapshot;
+  'swarm.schedule.create': {
+    schedule: SwarmScheduleRecord;
+    snapshot: SwarmSnapshot;
+  };
+  'swarm.schedule.pause': {
+    schedule: SwarmScheduleRecord;
+    snapshot: SwarmSnapshot;
+  };
+  'swarm.schedule.resume': {
+    schedule: SwarmScheduleRecord;
+    snapshot: SwarmSnapshot;
+  };
   'swarm.schedule.cancel': {
     schedule: SwarmScheduleRecord;
     snapshot: SwarmSnapshot;

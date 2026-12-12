@@ -1,3 +1,5 @@
+import { COMPACT_MODE_PREF_KEY, parseStoredCompactMode } from './lib-cc-compact.ts';
+import { parseScheduleCommand } from './lib-swarm-view.ts';
 import { t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { liveLabels } from './lib-chat-i18n.ts';
 import { useCallback, useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
@@ -63,6 +65,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   /** Crossnode-managed /swarm: starts a Swarm, or messages the running one's coordinator. */
   onSwarm?: {
     running: boolean;
+    swarmId?: string | null;
     inlineMention?: SlashCommand['inlineMention'];
     run: (text: string, attachmentIds?: string[], mentions?: ComposerMention[]) => boolean | Promise<boolean>;
   };
@@ -76,7 +79,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
 }) {
   useChatLocale();
   const capabilities = useCapabilities();
-  const compactEnabled = nativeCapabilities?.functions.compact.supported === true && featureFlag(capabilities, 'conversation_native_compaction') === true;
+  const compactEnabled = featureFlag(capabilities, 'conversation_native_compaction') === true;
   const planEnabled = nativeCapabilities?.functions.plan.supported === true && featureFlag(capabilities, 'conversation_plan_mode') === true;
   const goalsEnabled = nativeCapabilities?.functions.goal.supported === true && featureFlag(capabilities, 'conversation_goals') === true;
   const compatibleGoal = nativeCapabilities?.functions.goal.implementation === 'crossnode';
@@ -141,6 +144,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     const completed = await run('compact', async () => {
       const result = await mutate('conversations.compact', {
         conversation_id: c.id, id: newId('session'), expected_revision: c.revision, idempotency_key: newId('compact'),
+        mode: parseStoredCompactMode(typeof localStorage === 'undefined' ? null : localStorage.getItem(COMPACT_MODE_PREF_KEY)),
         ...(trimmed ? { instructions: trimmed } : {}),
       }, tr("压缩上下文", "Compact context"), { project_id: c.project_id });
       onAccepted(result.conversation);
@@ -442,6 +446,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   const managedBtw = !!onSideQuestion;
   const managedSwarm = !!onSwarm;
   const nativeSlashCommands: SlashCommand[] = (nativeCapabilities?.slash_commands ?? [])
+    .filter(item => !['schedule', 'compact', 'auto_compact'].includes(item.name.toLowerCase()))
     .filter(item => !(managedBtw && item.name.toLowerCase() === 'btw'))
     .filter(item => !(managedSwarm && item.name.toLowerCase() === 'swarm'))
     .filter(item => !(codexFast && item.name.toLowerCase() === 'fast'))
@@ -494,6 +499,39 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   const dshNativePlan = c.agent_profile?.provider === 'dsh' && nativeCapabilities?.functions.plan.implementation === 'native';
   const slashCommands: SlashCommand[] = [
     ...swarmSlashCommands,
+    ...(onSwarm?.swarmId ? [{
+      name: 'schedule',
+      description: tr('定时唤醒主控', 'Schedule a Swarm coordinator wake-up'),
+      argumentHint: '5m | every 1h | cron 0 9 * * 1-5 <prompt>',
+      acceptsArgument: true, requiresArgument: true, disabled: blocked || busy || !onSwarm.running,
+      run: async (argument: string) => !!await run('schedule', async () => {
+        const schedule = parseScheduleCommand(argument);
+        if (!schedule) throw new Error(tr('请输入时间和提示词，如 5m 检查进度', 'Enter a time and prompt, e.g. 5m check progress'));
+        const result = await mutate('swarm.schedule.create', {
+          swarm_id: onSwarm.swarmId!, idempotency_key: newId('swsch'), ...schedule,
+        }, tr('创建定时任务', 'Create schedule'), { project_id: c.project_id });
+        onChanged();
+        return result;
+      }),
+    }] : []),
+    ...(compactEnabled ? [{
+      name: 'auto_compact', description: tr('设置自动压缩阈值', 'Set auto-compact token window'),
+      argumentHint: 'default | off | 16000–2000000', acceptsArgument: true, requiresArgument: true,
+      disabled: blocked || busy || active || continuing,
+      run: async (argument: string) => !!await run('auto_compact', async () => {
+        const value = argument.trim();
+        const tokens = Number(value);
+        if (!['default', 'off'].includes(value) && (!Number.isInteger(tokens) || tokens < 16000 || tokens > 2000000))
+          throw new Error(tr('请输入 default、off 或 16000–2000000', 'Enter default, off or 16000–2000000'));
+        const updated = await mutate('conversations.update', {
+          conversation_id: c.id, expected_revision: c.revision,
+          runtime_options: { ...c.runtime_options, auto_compact: value === 'default' || value === 'off'
+            ? { mode: value } : { mode: 'window', window_tokens: tokens } },
+        }, tr('自动压缩', 'Auto-compact'), { project_id: c.project_id });
+        onAccepted(updated);
+        return updated;
+      }),
+    }] : []),
     ...(planEnabled ? [{
       name: 'plan',
       description: workMode === 'plan'
@@ -525,7 +563,8 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
       return next ? onRename(next) : false;
     }}] : []),
     ...(onNewConversation ? [{name:'new', aliases:['clear'], description:tr("新建一个会话", "Start a new conversation"), disabled:busy, run:onNewConversation}] : []),
-    ...(compactEnabled ? [{name:'compact', description:nativeCapabilities?.functions.compact.accepts_instructions ? tr("压缩当前上下文（可附压缩重点说明）", "Compact current context (optional focus instructions)") : tr("压缩当前上下文", "Compact current context"), ...(nativeCapabilities?.functions.compact.accepts_instructions ? { argumentHint: tr("[可选压缩说明]", "[optional instructions]"), acceptsArgument: true } : {}), disabled:busy || blocked || active || continuing || !c.last_session_id, run:compact}] : []),
+    ...(compactEnabled ? [{name:'compact', description: tr("压缩当前上下文（可附压缩重点说明）", "Compact current context (optional focus instructions)"),
+      argumentHint: tr("[可选压缩说明]", "[optional instructions]"), acceptsArgument: true, disabled:busy || blocked || active || continuing || !c.last_session_id, run:compact}] : []),
     ...(goalsEnabled ? [{name:'goal', description:compatibleGoal ? tr("持续执行目标 · Crossnode 兼容", "Continuous goal · Crossnode compatibility") : tr("设置 Agent 的持续执行目标", "Set the agent's continuous goal"), disabled:busy || blocked || active || (unfinished && compatibleGoal) || goal.loading || !!goal.error, nativeAttachments:c.agent_profile?.provider==='dsh' && !compatibleGoal, nativeInput:c.agent_profile?.provider==='dsh' && !compatibleGoal ? (argument:string)=>!argument.trim() || /^edit(?:\s|$)/.test(argument.trim()) || /^(pause|resume|clear)\s+\S/.test(argument.trim()) || !g && /^(pause|resume|clear)(?:\s|$)/.test(argument.trim()) : false, run:async(argument:string)=>{
       if(c.agent_profile?.provider==='dsh' && !compatibleGoal && g && /^(pause|resume|clear)$/.test(argument.trim())) {
         await updateGoal(argument.trim()==='clear'?'stop':argument.trim() as 'pause'|'resume');return true;

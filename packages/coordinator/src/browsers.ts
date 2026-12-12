@@ -1970,6 +1970,12 @@ export class Browsers {
   takeControl(host: Host, id: string, ownerId: string, automatic = false) {
     return this.get(host, id).interaction.takeControl(ownerId, automatic);
   }
+  syncViewport(host: Host, id: string, input: import('./browser-live.ts').StageViewport, appMode: boolean) {
+    return this.get(host, id).interaction.syncViewport(input, appMode);
+  }
+  attachFiles(host: Host, id: string, input: import('./browser-live.ts').StageFiles) {
+    return this.get(host, id).interaction.attachFiles(input);
+  }
   configureViewport(host: Host, id: string, value: BrowserViewport) {
     return this.get(host, id).interaction.configureViewport(value);
   }

@@ -47,6 +47,8 @@ test('prepareAntigravityCrossnodeHook rejects relative brainRoot and allows upda
   });
   assert.equal(runHook(swarmHook.hookScript, 'update_steps', { steps: [] }).decision, 'allow');
   const schedDenied = runHook(swarmHook.hookScript, 'schedule', { Prompt: 'ping' });
+  assert.equal(runHook(swarmHook.hookScript, 'update_focus', { focus: 'Check' }).decision, 'allow');
+  assert.match(schedDenied.reason ?? '', /swarm_schedule/);
   assert.equal(schedDenied.decision, 'deny');
   assert.match(schedDenied.reason ?? '', /disabled in Crossnode Swarm mode/);
 });

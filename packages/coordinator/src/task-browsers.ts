@@ -158,6 +158,8 @@ export class TaskBrowsers {
         .some((row) => row.name === 'som_annotate_default')
     )
       db.exec('ALTER TABLE task_browser_settings ADD COLUMN som_annotate_default INTEGER NOT NULL DEFAULT 0');
+    if (!db.prepare('PRAGMA table_info(task_browser_settings)').all().some(row => row.name === 'app_mode'))
+      db.exec('ALTER TABLE task_browser_settings ADD COLUMN app_mode INTEGER NOT NULL DEFAULT 1');
     ensureWebAiRecipeTable(db);
     this.browsers.onNewWindow = (parentBrowserId, request) =>
       this.handleNewWindow(parentBrowserId, request);
@@ -226,6 +228,7 @@ export class TaskBrowsers {
           enabled: Boolean(row.enabled),
           ids: JSON.parse(String(row.service_ids_json)) as string[],
           webEnabled: Boolean(row.web_enabled),
+          appMode: Boolean(row.app_mode),
           somAnnotateDefault: Boolean(row.som_annotate_default),
         }
       : null;
@@ -380,6 +383,7 @@ export class TaskBrowsers {
       tabs,
       recent_previews,
       services,
+      app_mode: settings?.appMode ?? true,
       auto_open: settings?.enabled ?? true,
       service_ids: settings?.ids ?? services.map((s) => s.id),
       web_enabled: settings?.webEnabled ?? true,
@@ -540,14 +544,15 @@ export class TaskBrowsers {
     ids: string[],
     webEnabled?: boolean,
     somAnnotateDefault?: boolean,
+    appMode?: boolean,
   ) {
     this.assertTarget(host, target);
     for (const id of ids) this.services.get(host, id);
     const existing = this.settings(host, target);
     this.db
       .prepare(
-        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled,som_annotate_default) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
-      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled,som_annotate_default=excluded.som_annotate_default`,
+        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled,som_annotate_default,app_mode) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
+      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled,som_annotate_default=excluded.som_annotate_default,app_mode=excluded.app_mode`,
       )
       .run(
         host.config.workspace.id,
@@ -557,12 +562,16 @@ export class TaskBrowsers {
         JSON.stringify([...new Set(ids)]),
         Number(webEnabled ?? existing?.webEnabled ?? true),
         Number(somAnnotateDefault ?? existing?.somAnnotateDefault ?? false),
+        Number(appMode ?? existing?.appMode ?? true),
       );
     if (!enabled) {
       this.cancelReplenish(this.filePreviewScopeKey(host, target));
       void this.browsers.discardStandbyForTarget(host.config.workspace.id, target);
     }
     return this.list(host, target);
+  }
+  appMode(host: Host, target: BrowserTaskTarget) {
+    return this.settings(host, target)?.appMode ?? true;
   }
   listWebAiRecipes(host: Host, target: BrowserTaskTarget) {
     this.assertTarget(host, target);

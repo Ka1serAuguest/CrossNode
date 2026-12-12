@@ -338,6 +338,7 @@ export async function dispatchManagementProcedure(
         p.service_ids,
         p.web_enabled,
         p.som_annotate_default,
+        p.app_mode,
       );
     if (method === 'task_browsers.web_ai_recipes.list')
       return backend.taskBrowsers.listWebAiRecipes(host, p.target);
@@ -359,6 +360,10 @@ export async function dispatchManagementProcedure(
     }
     backend.taskBrowsers.tab(host, p.target, p.browser_id);
     if (method === 'task_browsers.state') return backend.browsers.liveState(host, p.browser_id);
+    if (method === 'task_browsers.sync_viewport')
+      return backend.browsers.syncViewport(host, p.browser_id, p, backend.taskBrowsers.appMode(host, p.target));
+    if (method === 'task_browsers.attach_files')
+      return backend.browsers.attachFiles(host, p.browser_id, p);
     if (method === 'task_browsers.viewport')
       return backend.browsers.configureViewport(host, p.browser_id, {
         viewer_id: p.viewer_id,

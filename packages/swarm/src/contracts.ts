@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
 import type { SwarmScheduleRecord } from './schedules.ts';
 import {
+  scheduleCreateSchema,
   SWARM_LIMIT_MAX_BODY_CHARS,
   SWARM_LIMIT_MAX_BRIEF_CHARS,
   SWARM_LIMIT_MAX_DECISIONS,
@@ -983,6 +984,9 @@ export const swarmOwnerProcedures = {
       message: 'Write a message or attach at least one file.',
       path: ['text'],
     }),
+  'swarm.schedule.create': scheduleCreateSchema.safeExtend({ swarm_id: id }),
+  'swarm.schedule.pause': z.object({ swarm_id: id, schedule_id: id, idempotency_key: id }).strict(),
+  'swarm.schedule.resume': z.object({ swarm_id: id, schedule_id: id, idempotency_key: id }).strict(),
   'swarm.schedule.cancel': z
     .object({
       swarm_id: id,

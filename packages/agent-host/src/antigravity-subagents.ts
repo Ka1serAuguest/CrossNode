@@ -42,6 +42,7 @@ const SAFE_ANTIGRAVITY_BUILTINS = [
   'ask_question',
   'generate_image',
   'update_steps',
+  'update_focus',
 ] as const;
 
 /**
@@ -375,7 +376,7 @@ export async function prepareAntigravityCrossnodeHook(
     `    }`,
     `  }`,
     `} else if (SWARM_ENFORCED && SWARM_DENIED_TOOLS.has(name)) {`,
-    `  out = { decision: 'deny', reason: 'Native Antigravity orchestration tool "' + name + '" is disabled in Crossnode Swarm mode; use Crossnode MCP Swarm tools instead.' };`,
+    `  out = { decision: 'deny', reason: 'Native Antigravity orchestration tool "' + name + '" is disabled in Crossnode Swarm mode. ' + (TOOL_REDIRECT_REASONS[name] || 'Use Crossnode MCP Swarm tools instead.') };`,
     `} else if (SWARM_UNATTENDED && name === 'ask_question') {`,
     `  out = { decision: 'deny', reason: 'Unattended Swarm worker cannot prompt the user with ask_question; report blockers to @coordinator on the Swarm board.' };`,
     `} else if (ALLOWED_BUILTINS.has(name)) {`,

@@ -36,6 +36,9 @@ export interface ConversationOutputProjection {
   dsh?: DshOutputState;
   antigravity_session_id?: string;
   minimax_session_id?: string;
+  minimax_block_id?: string;
+  minimax_tool_ids?: string[];
+  paragraph_pending?: boolean;
   zcode_session_id?: string;
   grok_session_id?: string;
 }
@@ -112,6 +115,11 @@ function initial(current: string | ConversationOutputProjection | null | undefin
       .filter((value: unknown): value is string => typeof value === 'string' && value.length > 0))];
   if (typeof source.antigravity_session_id === 'string' && source.antigravity_session_id.length > 0 && source.antigravity_session_id.length <= 512)
     state.antigravity_session_id = source.antigravity_session_id;
+  if (source.paragraph_pending === true) state.paragraph_pending = true;
+  if (typeof source.minimax_block_id === 'string' && source.minimax_block_id.length <= 512)
+    state.minimax_block_id = source.minimax_block_id;
+  if (Array.isArray(source.minimax_tool_ids))
+    state.minimax_tool_ids = source.minimax_tool_ids.slice(-512).filter((v: unknown) => typeof v === 'string' && v.length <= 512);
   if (typeof source.minimax_session_id === 'string' && source.minimax_session_id.length > 0 && source.minimax_session_id.length <= 512)
     state.minimax_session_id = source.minimax_session_id;
   if (typeof source.zcode_session_id === 'string' && source.zcode_session_id.length > 0 && source.zcode_session_id.length <= 512)
@@ -349,11 +357,29 @@ export function projectConversationOutput(
     if (native?.method === 'crossnode/minimax' && native.params.event === 'session_started')
       state.minimax_session_id = sid;
     if (!state.minimax_session_id) return state;
-    if (native?.crossnode?.replay !== true && native?.method === 'session/update' &&
-        native.params?.update?.sessionUpdate === 'agent_message_chunk' &&
-        native.params.update.content?.type === 'text' && payload.kind === 'message.delta' &&
-        typeof payload.text === 'string' && native.params.update.content.text === payload.text)
+    const update = native?.method === 'session/update' ? native.params?.update : null;
+    if (!record(update)) return state;
+    if (['tool_call', 'tool_call_update'].includes(update.sessionUpdate)) {
+      const tool = update.toolCallId;
+      const tools = state.minimax_tool_ids ??= [];
+      if (typeof tool === 'string' && tool && tool.length <= 512 && !tools.includes(tool)) {
+        if (tools.length === 512) tools.shift();
+        tools.push(tool);
+        state.paragraph_pending = true;
+      }
+    } else if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text' &&
+        payload.kind === 'message.delta' && typeof payload.text === 'string' && payload.text &&
+        update.content.text === payload.text) {
+      const block = update.messageId ?? update.message_id ?? update.blockId ?? update.content.id;
+      if (typeof block === 'string' && block && block.length <= 512) {
+        if (state.minimax_block_id && state.minimax_block_id !== block) state.paragraph_pending = true;
+        state.minimax_block_id = block;
+      }
+      if (state.paragraph_pending && state.text && !/\n[ \t]*\n$/.test(state.text) && !/^\s*\n/.test(payload.text))
+        append(state, state.text.endsWith('\n') ? '\n' : '\n\n');
+      delete state.paragraph_pending;
       append(state, payload.text);
+    }
     return state;
   }
   if (provider === 'zcode') {

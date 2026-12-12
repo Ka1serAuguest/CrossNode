@@ -57,7 +57,7 @@ const descriptions: Record<string, string> = {
   swarm_read_board:
     'Read Swarm message board history by sequence range or filter (sender, mentions_me) and advance delivered_seq.',
   swarm_inspect_evidence:
-    "Paginated read-only inspection of another Swarm member's recorded operations, diffs, command output, and sanitized last_error in this Swarm.",
+    "Paginated read-only inspection of another Swarm member's recorded operations, diffs, command output, recent_reads (transient paths, hashes and line ranges), and sanitized last_error in this Swarm.",
   swarm_models:
     'List available models and reasoning effort options for your own profile, or pass target_name to inspect any managed Swarm member (including cross-vendor workers).',
   swarm_spawn:
@@ -69,7 +69,7 @@ const descriptions: Record<string, string> = {
   swarm_kill:
     'Terminate an idle, stopped, or failed managed member (does not cascade to helpers). Worktrees with unlanded changes require worktree_action: keep_branch or force_discard. Preserve idempotency_key.',
   swarm_schedule:
-    'Create, list, or cancel autonomous Swarm timers/cron wake-ups (action:"create"|"list"|"cancel"). For create, provide prompt, idempotency_key, optional target_name (default "coordinator"; depth-1 workers may only target themselves or "coordinator"), and exactly one of delay_seconds (5..86400), interval_seconds (15..86400), or 5-field cron.',
+    'Create, list, or cancel autonomous Swarm timers/cron wake-ups (action:"create"|"list"|"cancel"). For create, provide prompt, idempotency_key, optional target_name (default "coordinator"; depth-1 workers may only target themselves or "coordinator"), and exactly one of delay_seconds (5..86400), interval_seconds (15..86400), or 5-field cron. Delay accepts cancel_on_message (never, any, or sender name). Repeating jobs accept max_runs, exact_timing (disable jitter), and is_daemon (continue until cancelled unless bounded).',
   swarm_overview_update:
     'Coordinator only: update the Swarm title, goal, structured workstreams, or recorded decisions on the shared Overview card. Preserve idempotency_key.',
   swarm_land_plan:

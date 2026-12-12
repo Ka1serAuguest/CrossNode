@@ -2330,6 +2330,7 @@ export class SwarmService {
       }
     };
     return {
+      recentReads: grants => host.swarmReads?.(grants) ?? [],
       getOperation: toSnapshot,
       listOperationsByGrant: (grantId: string, limit: number): HostOperationSnapshot[] => {
         try {
@@ -3810,6 +3811,8 @@ export class SwarmService {
           ) {
             fail('INVALID_REQUEST', `Cannot schedule a wake-up for killed member "${targetName}".`);
           }
+          if (args.cancel_on_message && !['any', 'never'].includes(args.cancel_on_message))
+            this.store.getMember(swarm.id, args.cancel_on_message);
           const created = this.store.schedules.create(
             swarm.id,
             member.name,
@@ -3824,6 +3827,9 @@ export class SwarmService {
                 : {}),
               ...(args.cron !== undefined ? { cron: args.cron } : {}),
               ...(args.max_runs !== undefined ? { max_runs: args.max_runs } : {}),
+              ...(args.is_daemon !== undefined ? { is_daemon: args.is_daemon } : {}),
+              ...(args.exact_timing !== undefined ? { exact_timing: args.exact_timing } : {}),
+              ...(args.cancel_on_message !== undefined ? { cancel_on_message: args.cancel_on_message } : {}),
             },
             this.nowMs(),
           );
@@ -4989,28 +4995,48 @@ export class SwarmService {
 
         case 'swarm.member_message':
           return await this.memberMessage(params);
+        case 'swarm.schedule.create': {
+          const { swarm_id, ...input } = swarmOwnerProcedures[method].parse(params);
+          const swarm = this.store.getSwarm(swarm_id);
+          if (swarm.status !== 'active') fail('INVALID_REQUEST', 'Schedules require an active Swarm.');
+          const target = this.store.getMember(swarm_id, input.target_name ?? SWARM_COORDINATOR_NAME);
+          if (['killed', 'killing'].includes(target.member_state))
+            fail('INVALID_REQUEST', 'Cannot schedule a killed member.');
+          if (input.cancel_on_message && !['any', 'never'].includes(input.cancel_on_message))
+            this.store.getMember(swarm_id, input.cancel_on_message);
+          const { schedule, replayed } = this.store.schedules.create(swarm_id, '__owner__',
+            { ...input, target_name: target.name }, this.nowMs());
+          if (!replayed) {
+            this.emit('swarm.schedule.created', { swarm_id, project_id: swarm.project_id, schedule });
+            this.armNextScheduleTimer();
+          }
+          return { schedule, snapshot: this.snapshotWithBadges(swarm_id) };
+        }
+        case 'swarm.schedule.pause':
+        case 'swarm.schedule.resume':
         case 'swarm.schedule.cancel': {
-          const input = swarmOwnerProcedures['swarm.schedule.cancel'].parse(params);
+          const input = swarmOwnerProcedures[method].parse(params);
+          const operation = method.replace('swarm.schedule.', 'owner_schedule_');
           const swarm = this.store.getSwarm(input.swarm_id);
           const existing = this.store.schedules.get(swarm.id, input.schedule_id);
-          const cancelRequestHash = hash(
+          const requestHash = hash(
             canonical({
-              operation: 'owner_schedule_cancel',
+              operation,
               swarm_id: swarm.id,
               schedule_id: existing.id,
             }),
           );
-          const cancelled = this.store.runInSavepoint('owner_schedule_cancel', () => {
+          const result = this.store.runInSavepoint(operation, () => {
             const priorIntent = this.store.lookupIntent(
               swarm.id,
               '__owner__',
               input.idempotency_key,
             );
             if (priorIntent) {
-              if (priorIntent.request_hash !== cancelRequestHash) {
+              if (priorIntent.request_hash !== requestHash) {
                 fail(
                   'IDEMPOTENCY_CONFLICT',
-                  `Idempotency key "${input.idempotency_key}" was already used for another swarm.schedule.cancel request.`,
+                  `Idempotency key "${input.idempotency_key}" was already used for another schedule request.`,
                 );
               }
               return {
@@ -5020,33 +5046,33 @@ export class SwarmService {
               };
             }
             const wasActive = existing.status === 'active' || existing.status === 'paused';
-            const updated = this.store.schedules.cancel(
-              swarm.id,
-              existing.id,
-              'owner',
-              this.nowMs(),
-            );
+            if (method === 'swarm.schedule.resume' && swarm.status !== 'active')
+              fail('INVALID_REQUEST', 'Resume the Swarm first.');
+            const updated = method === 'swarm.schedule.cancel'
+              ? this.store.schedules.cancel(swarm.id, existing.id, 'owner', this.nowMs())
+              : this.store.schedules.setOwnerPaused(swarm.id, existing.id, method === 'swarm.schedule.pause', this.nowMs());
             this.store.recordIntent(
               swarm.id,
               '__owner__',
               input.idempotency_key,
-              'owner_schedule_cancel',
-              cancelRequestHash,
+              operation,
+              requestHash,
               { schedule_id: updated.id, status: updated.status },
             );
             return { replayed: false as const, wasActive, schedule: updated };
           });
-          if (!cancelled.replayed && cancelled.wasActive) {
-            this.emit('swarm.schedule.cancelled', {
+          if (!result.replayed && result.wasActive) {
+            this.emit(method === 'swarm.schedule.cancel' ? 'swarm.schedule.cancelled' :
+              method === 'swarm.schedule.pause' ? 'swarm.schedule.paused' : 'swarm.schedule.resumed', {
               swarm_id: swarm.id,
               project_id: swarm.project_id,
-              schedule: cancelled.schedule,
-              cancelled_by: 'owner',
+              schedule: result.schedule,
+              ...(method === 'swarm.schedule.cancel' ? { cancelled_by: 'owner' } : {}),
             });
             this.armNextScheduleTimer();
           }
           return {
-            schedule: cancelled.schedule,
+            schedule: result.schedule,
             snapshot: this.snapshotWithBadges(swarm.id),
           };
         }
@@ -5499,7 +5525,9 @@ export class SwarmService {
         }
       }
     }
-    const schedulingPriority = this.computeSchedulingPriority(member);
+    const schedulingPriority = member.role !== 'coordinator' && this.store.schedules.hasPendingRun(
+      swarmId, member.name, member.delivered_seq,
+    ) ? 'P1' : this.computeSchedulingPriority(member);
     const permissionMode = member.permission === 'workspace_full' ? 'full_access' : 'read_only';
     const modes: Array<'read' | 'edit' | 'execute'> =
       member.permission === 'workspace_full' ? ['read', 'edit', 'execute'] : ['read'];
@@ -7249,6 +7277,8 @@ export class SwarmService {
       const dueSchedules = this.store.schedules.due(nowMs);
       for (const sched of dueSchedules) {
         if (this.closed) break;
+        const current = this.store.schedules.get(sched.swarm_id, sched.id);
+        if (current.status !== 'active' || current.run_count !== sched.run_count) continue;
         let swarm: SwarmRecord;
         try {
           swarm = this.store.getSwarm(sched.swarm_id);
@@ -7319,7 +7349,7 @@ export class SwarmService {
             {
               idempotency_key: `sched_${sched.id}_run_${nextRunNumber}`,
               kind: 'directive',
-              priority: 'normal',
+              priority: 'urgent',
               body,
               mentions: [target.name],
               artifact_ids: [],
@@ -7355,7 +7385,7 @@ export class SwarmService {
             seq: fired.routed.message.seq,
             sender: null,
             kind: 'directive',
-            priority: 'normal',
+            priority: 'urgent',
             target_name: target.name,
             epoch: swarm.epoch,
           });

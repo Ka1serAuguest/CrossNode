@@ -20,6 +20,9 @@ export interface SwarmScheduleRecord {
   status: SwarmScheduleStatus;
   run_count: number;
   max_runs: number;
+  cancel_on_message: string;
+  is_daemon: boolean;
+  exact_timing: boolean;
   next_run_at: string | null;
   last_run_at: string | null;
   last_board_seq: number | null;
@@ -38,13 +41,17 @@ export interface SwarmScheduleCreateInput {
   interval_seconds?: number;
   cron?: string;
   max_runs?: number;
+  cancel_on_message?: string;
+  is_daemon?: boolean;
+  exact_timing?: boolean;
 }
 
 export const SWARM_SCHEDULE_MAX_ACTIVE = 20;
 export const SWARM_SCHEDULE_DEFAULT_REPEATING_RUNS = 20;
 
-/** Owner and protocol names that can never create schedules. */
-const OWNER_ACTOR = '__owner__';
+function jitter(exact?: boolean): number {
+  return exact ? 0 : Math.floor(Math.random() * 1001);
+}
 
 interface CronField {
   values: Set<number>;
@@ -192,6 +199,15 @@ export class SwarmScheduleStore {
         UNIQUE(swarm_id, created_by, idempotency_key)
       );
       CREATE INDEX IF NOT EXISTS swarm_schedules_due ON swarm_schedules(status, next_run_at);`);
+    const columns = new Set(db.prepare('PRAGMA table_info(swarm_schedules)').all().map(row => row.name));
+    for (const [name, spec] of Object.entries({
+      cancel_on_message: "TEXT NOT NULL DEFAULT 'never'",
+      exact_timing: 'INTEGER NOT NULL DEFAULT 0',
+      is_daemon: 'INTEGER NOT NULL DEFAULT 0',
+      owner_paused: 'INTEGER NOT NULL DEFAULT 0',
+    })) {
+      if (!columns.has(name)) db.exec(`ALTER TABLE swarm_schedules ADD COLUMN ${name} ${spec}`);
+    }
   }
 
   private map(row: Record<string, unknown>): SwarmScheduleRecord {
@@ -210,6 +226,9 @@ export class SwarmScheduleStore {
       status: String(row.status) as SwarmScheduleStatus,
       run_count: Number(row.run_count),
       max_runs: Number(row.max_runs),
+      cancel_on_message: String(row.cancel_on_message),
+      exact_timing: !!row.exact_timing,
+      is_daemon: !!row.is_daemon,
       next_run_at: str(row.next_run_at),
       last_run_at: str(row.last_run_at),
       last_board_seq: int(row.last_board_seq),
@@ -226,7 +245,6 @@ export class SwarmScheduleStore {
     input: SwarmScheduleCreateInput,
     now: number,
   ): { schedule: SwarmScheduleRecord; replayed: boolean } {
-    if (createdBy === OWNER_ACTOR) fail('SCOPE_DENIED', 'Owner schedules are not supported.');
     const trigger = triggerOf(input);
     const requestHash = hash(canonical({ swarm_id: swarmId, created_by: createdBy, ...input }));
     const existing = this.db
@@ -251,19 +269,22 @@ export class SwarmScheduleStore {
           ? now + input.interval_seconds! * 1000
           : nextCronRun(input.cron!, new Date(now))?.getTime();
     if (first === undefined) fail('INVALID_REQUEST', 'This cron expression never fires.');
-    const maxRuns = input.max_runs ?? (trigger === 'delay' ? 1 : SWARM_SCHEDULE_DEFAULT_REPEATING_RUNS);
+    const maxRuns = trigger === 'delay' ? 1 : input.max_runs ??
+      (input.is_daemon ? Number.MAX_SAFE_INTEGER : SWARM_SCHEDULE_DEFAULT_REPEATING_RUNS);
     const id = 'sched_' + randomUUID().replaceAll('-', '').slice(0, 16);
     const at = new Date(now).toISOString();
     this.db
       .prepare(
         `INSERT INTO swarm_schedules(id, swarm_id, idempotency_key, request_hash, name, prompt, target_name, trigger,
-          delay_seconds, interval_seconds, cron, status, run_count, max_runs, next_run_at, created_by, created_at, updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,'active',0,?,?,?,?,?)`,
+          delay_seconds, interval_seconds, cron, status, run_count, max_runs, next_run_at, created_by, created_at, updated_at,
+          cancel_on_message, exact_timing, is_daemon)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,'active',0,?,?,?,?,?,?,?,?)`,
       )
       .run(
         id, swarmId, input.idempotency_key, requestHash, input.name ?? null, input.prompt, input.target_name, trigger,
         input.delay_seconds ?? null, input.interval_seconds ?? null, input.cron?.trim() ?? null, maxRuns,
-        new Date(first).toISOString(), createdBy, at, at,
+        new Date(first + (trigger === 'delay' ? 0 : jitter(input.exact_timing))).toISOString(), createdBy, at, at,
+        input.cancel_on_message ?? 'never', Number(!!input.exact_timing), Number(!!input.is_daemon),
       );
     return { schedule: this.get(swarmId, id), replayed: false };
   }
@@ -321,6 +342,27 @@ export class SwarmScheduleStore {
     return this.get(swarmId, scheduleId);
   }
 
+  setOwnerPaused(swarmId: string, id: string, paused: boolean, now: number): SwarmScheduleRecord {
+    const result = this.db.prepare(`UPDATE swarm_schedules SET owner_paused = ?, status = ?, updated_at = ?
+      WHERE swarm_id = ? AND id = ? AND status IN ('active','paused')`)
+      .run(Number(paused), paused ? 'paused' : 'active', new Date(now).toISOString(), swarmId, id);
+    if (!result.changes) fail('INVALID_REQUEST', 'Cannot change a finished schedule.');
+    return this.get(swarmId, id);
+  }
+
+  // Called in the board insert transaction, after idempotency checks.
+  onMessage(swarmId: string, sender: string | null, at: string): void {
+    this.db.prepare(`UPDATE swarm_schedules SET status = 'cancelled', cancelled_by = ?, next_run_at = NULL, updated_at = ?
+      WHERE swarm_id = ? AND trigger = 'delay' AND status IN ('active','paused')
+      AND cancel_on_message != 'never' AND (cancel_on_message = 'any' OR cancel_on_message = ?)`)
+      .run(sender ?? 'owner', at, swarmId, sender);
+  }
+
+  hasPendingRun(swarmId: string, target: string, delivered: number): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM swarm_schedules WHERE swarm_id = ? AND target_name = ?
+      AND last_board_seq > ? LIMIT 1`).get(swarmId, target, delivered);
+  }
+
   /** Active schedules due at `now`, oldest first. */
   due(now: number, limit = 50): SwarmScheduleRecord[] {
     return this.db
@@ -333,7 +375,7 @@ export class SwarmScheduleStore {
 
   pausedSwarmIds(): string[] {
     return this.db
-      .prepare("SELECT DISTINCT swarm_id FROM swarm_schedules WHERE status = 'paused'")
+      .prepare("SELECT DISTINCT swarm_id FROM swarm_schedules WHERE status = 'paused' AND owner_paused = 0")
       .all()
       .map((row) => String(row.swarm_id));
   }
@@ -346,7 +388,12 @@ export class SwarmScheduleStore {
     const runCount = current.run_count + 1;
     let next: number | null = null;
     if (runCount < current.max_runs) {
-      if (current.trigger === 'interval') next = now + current.interval_seconds! * 1000;
+      if (current.trigger === 'interval') {
+        // Keep the original cadence. Coalesce missed ticks without accumulating jitter.
+        const period = current.interval_seconds! * 1000;
+        const start = Date.parse(current.created_at);
+        next = start + (Math.floor((now - start) / period) + 1) * period;
+      }
       else if (current.trigger === 'cron') next = nextCronRun(current.cron!, new Date(now))?.getTime() ?? null;
     }
     const at = new Date(now).toISOString();
@@ -355,7 +402,7 @@ export class SwarmScheduleStore {
         `UPDATE swarm_schedules SET run_count = ?, last_run_at = ?, last_board_seq = ?, next_run_at = ?,
           status = ?, updated_at = ? WHERE id = ?`,
       )
-      .run(runCount, at, boardSeq, next === null ? null : new Date(next).toISOString(),
+      .run(runCount, at, boardSeq, next === null ? null : new Date(next + jitter(current.exact_timing)).toISOString(),
         next === null ? 'completed' : 'active', at, scheduleId);
     return this.get(current.swarm_id, scheduleId);
   }
@@ -370,7 +417,7 @@ export class SwarmScheduleStore {
   /** Swarm active again: paused schedules resume; an overdue one fires once on the next tick. */
   resumeSwarm(swarmId: string, now: number): void {
     this.db
-      .prepare("UPDATE swarm_schedules SET status = 'active', updated_at = ? WHERE swarm_id = ? AND status = 'paused'")
+      .prepare("UPDATE swarm_schedules SET status = 'active', updated_at = ? WHERE swarm_id = ? AND status = 'paused' AND owner_paused = 0")
       .run(new Date(now).toISOString(), swarmId);
   }
 

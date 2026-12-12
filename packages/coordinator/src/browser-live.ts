@@ -4,7 +4,8 @@ import type {
   BrowserUploadProgress,
   WebAiHubSiteKey,
 } from '../../contracts/src/browser-target.ts';
-import { verificationVisible } from './browser-web-ai-hub.ts';
+import { dispatchComposerFiles, ownerUploadPayload } from './browser-actions.ts';
+import { applyWebAiAppMode, webAiRecipe, verificationVisible } from './browser-web-ai-hub.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CDPSession, Page } from 'playwright-core';
 import { z } from 'zod';
@@ -117,7 +118,7 @@ export interface BrowserLiveFrame {
   state: BrowserLiveState;
 }
 
-const point = { x: z.number().finite().min(0).max(1600), y: z.number().finite().min(0).max(1200) };
+const point = { x: z.number().finite().min(0).max(2560), y: z.number().finite().min(0).max(1600) };
 const button = z.enum(['left', 'middle', 'right']).default('left');
 export const browserOwnerActionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('move'), ...point }).strict(),
@@ -163,6 +164,19 @@ export const browserViewportSchema = z.object({
   height: z.number().int().min(240).max(1200),
   device_scale_factor: z.number().finite().min(1).max(3),
 }).strict();
+type StageInput<K extends 'sync_viewport' | 'attach_files'> = z.infer<
+  (typeof import('./task-browser-contracts.ts').taskBrowserProcedures)[`task_browsers.${K}`]
+>;
+export type StageViewport = StageInput<'sync_viewport'>;
+export type StageFiles = StageInput<'attach_files'>;
+
+export function stageMetrics(input: Pick<StageViewport, 'width' | 'height' | 'device_scale_factor'>) {
+  const width = Math.max(160, Math.min(2560, Math.round(input.width)));
+  const height = Math.max(120, Math.min(1600, Math.round(input.height)));
+  const maxScale = Math.floor(100 * Math.sqrt(16_000_000 / (width * height))) / 100;
+  return { width, height, device_scale_factor: Math.max(1, Math.min(3, maxScale, input.device_scale_factor)) };
+}
+
 export type BrowserViewport = z.infer<typeof browserViewportSchema>;
 type Input = z.infer<typeof browserOwnerInputSchema>;
 type Listener = (frame: BrowserLiveFrame) => void | Promise<void>;
@@ -205,6 +219,7 @@ export class BrowserLive {
   private ownerExpires = 0;
   private automaticOwner = false;
   private deviceScaleFactor = 1;
+  private stageAppMode?: boolean;
   private viewportChanging = false;
   private viewportChangedAt = Date.now();
   private devtools?: Promise<CDPSession>;
@@ -539,6 +554,7 @@ export class BrowserLive {
     this.verificationProbe = verificationVisible(this.page).then(visible => {
       if (this.closed || epoch !== this.docEpoch || visible === this.verificationAttention) return;
       this.verificationAttention = visible;
+      this.refreshAppMode();
       this.record(visible ? 'human_attention_required' : 'verification.cleared', {});
       this.emitState();
     }).catch(() => { /* A navigation can replace the execution context. */ })
@@ -758,6 +774,7 @@ export class BrowserLive {
     this.pickerBaseline = null;
     if (this.loadPhase === 'error') this.loadPhase = this.loading ? 'loading' : 'idle';
     if (hadPendingConfirmation) this.emitState();
+    this.refreshAppMode();
     this.requestFrame();
     void this.refreshTitle();
     void this.refreshNavigationHistory().finally(() => this.emitState());
@@ -765,6 +782,7 @@ export class BrowserLive {
   private documentCommitted = () => {
     const hadPendingConfirmation = Boolean(this.pendingSendConfirmation);
     this.docEpoch++;
+    this.refreshAppMode();
     this.pendingSendConfirmation = undefined;
     this.approvedSend = undefined;
     this.lastNavigationAt = Date.now();
@@ -1487,7 +1505,48 @@ export class BrowserLive {
 
   /** Owner display sizing is independent of input ownership. It cannot interrupt a gesture. */
   configureViewport(value: BrowserViewport): Promise<BrowserLiveState> {
-    const p = browserViewportSchema.parse(value);
+    return this.configureDisplay(browserViewportSchema.parse(value));
+  }
+
+  private refreshAppMode() {
+    if (this.stageAppMode === undefined || this.navigationMode !== 'public_web' || this.closed) return;
+    void applyWebAiAppMode(this.page, this.stageAppMode && !this.verificationAttention).catch(() => {});
+  }
+
+  syncViewport(input: StageViewport, appMode: boolean) {
+    return this.configureDisplay({ viewer_id: input.viewer_id, ...stageMetrics(input) }, input.color_scheme, appMode);
+  }
+
+  attachFiles(input: StageFiles) {
+    const assertCurrent = () => {
+      this.assertOwner(input.owner_id, input.control_epoch);
+      if (this.navigationMode !== 'public_web' || !webAiRecipe(this.page.url()) || this.currentAttention())
+        fail('SCOPE_DENIED', 'Attachments require an available Web AI composer.');
+      if (this.pageRevision !== input.page_revision || this.viewportEpoch !== input.viewport_epoch)
+        fail('BROWSER_PAGE_CHANGED', 'The attachment destination changed.');
+    };
+    assertCurrent();
+    const payload = ownerUploadPayload(input.files);
+    return this.enqueue(async () => {
+      await this.checkVerification();
+      assertCurrent();
+      const recipe = webAiRecipe(this.page.url())!;
+      const editor = await this.page.locator(recipe.editor).filter({ visible: true }).first().elementHandle({ timeout: 2500 });
+      try {
+        assertCurrent();
+        await dispatchComposerFiles(editor, payload.length, input.mode === 'paste', assertCurrent,
+          staging => staging.setInputFiles(payload, { timeout: 5000 }));
+        this.pageRevision++;
+        this.renewOwner();
+        this.requestFrame(true);
+        return this.state();
+      } finally {
+        await editor.dispose().catch(() => {});
+      }
+    });
+  }
+
+  private configureDisplay(p: BrowserViewport, scheme?: 'light' | 'dark', appMode?: boolean) {
     this.requireOpen();
     const assertReady = () => {
       if (this.keys.size || this.buttons.size || this.mode === 'taking_over' ||
@@ -1498,9 +1557,18 @@ export class BrowserLive {
     return this.enqueue(async () => {
       assertReady();
       const viewport = this.page.viewportSize();
-      if (viewport?.width === p.width && viewport.height === p.height &&
-          this.deviceScaleFactor === p.device_scale_factor) return this.state();
-      await this.applyViewport(p.width, p.height, p.device_scale_factor);
+      if (viewport?.width !== p.width || viewport.height !== p.height ||
+          this.deviceScaleFactor !== p.device_scale_factor)
+        await this.applyViewport(p.width, p.height, p.device_scale_factor);
+      if (scheme) {
+        await this.page.emulateMedia({ colorScheme: scheme });
+        if (this.navigationMode === 'public_web') {
+          this.stageAppMode = appMode;
+          await this.checkVerification();
+          await applyWebAiAppMode(this.page, !!appMode && !this.verificationAttention);
+        }
+        this.requestFrame(true);
+      }
       return this.state();
     });
   }

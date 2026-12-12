@@ -55,11 +55,11 @@ test('MiniMax local OAuth honors logged-out state and reads the regional quota r
   const fetch: typeof globalThis.fetch = async url => {
     calls++;
     assert.equal(new URL(String(url)).pathname, '/backend/account/token_plan/remains_percent');
-    return Response.json({ model_remains: [{ model_name: 'MiniMax', current_interval_used_percent: 18 }] });
+    return Response.json({ model_remains: [{ model_name: 'MiniMax', current_interval_used_percent: '18%', current_interval_total_percent: '100%', current_weekly_used_percent: '32.5%' }] });
   };
   assert.equal((await readMinimaxQuota({ env, fetch })).update.quota.reason, 'auth_required');
   await writeFile(path.join(root, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { current: { accessToken: randomUUID() } } }));
-  assert.equal((await readMinimaxQuota({ env, fetch })).update.quota.windows[0]?.used_percent, 18);
+  assert.deepEqual((await readMinimaxQuota({ env, fetch })).update.quota.windows.map(w => w.used_percent), [18, 32.5]);
   await writeFile(path.join(root, 'auth-state.json'), JSON.stringify({ status: 'anonymous' }));
   assert.equal((await readMinimaxQuota({ env, fetch })).update.quota.reason, 'auth_required');
   assert.equal(calls, 1);

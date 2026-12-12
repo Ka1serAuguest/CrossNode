@@ -439,6 +439,70 @@ async function resolveUploadPaths(ctx: BrowserActionExecutionContext, paths: str
   return result;
 }
 
+export function ownerUploadPayload(files: { name: string; data: string }[]) {
+  let bytes = 0;
+  return files.map(({ name, data }) => {
+    if (SECRET_UPLOAD_BASENAME_RE.test(name.trim()) || /[\\/:\x00-\x1f]/.test(name) || /^[. ]+$|[. ]$/.test(name))
+      fail('SCOPE_DENIED', 'Unsafe attachment name.');
+    const buffer = Buffer.from(data, 'base64');
+    if (buffer.toString('base64') !== data) fail('INVALID_REQUEST', 'Invalid attachment encoding.');
+    bytes += buffer.byteLength;
+    if (bytes > Math.min(maxAttachmentBytes, 8 * 1024 * 1024)) fail('OUTPUT_LIMIT', 'Attachment limit exceeded.');
+    return { name, buffer, mimeType: 'application/octet-stream' };
+  });
+}
+
+export async function dispatchComposerFiles(
+  handle: ElementHandle<Element>, count: number, paste: boolean, assertCurrent: () => void,
+  setFiles: (input: ElementHandle<HTMLInputElement>) => Promise<void>,
+) {
+  // Let Chromium read the authorized paths as native File blobs. No base64 expansion,
+  // clipboard access, or temporary DOM insertion, including for large videos.
+  const staging = await handle.evaluateHandle(el => {
+    const input = el.ownerDocument.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    return input;
+  });
+  try {
+    await setFiles(staging);
+    assertCurrent();
+    await handle.evaluate((el, { input, paste, count }) => {
+      if (!el.isConnected || input.files?.length !== count) throw Error('Upload target detached.');
+      const data = new DataTransfer();
+      const types: Record<string, string> = {
+        jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
+        gif: 'image/gif', avif: 'image/avif', svg: 'image/svg+xml', heic: 'image/heic',
+        pdf: 'application/pdf', md: 'text/markdown', txt: 'text/plain', csv: 'text/csv',
+        json: 'application/json', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
+        mp3: 'audio/mpeg', wav: 'audio/wav', zip: 'application/zip',
+        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      };
+      for (const file of Array.from(input.files)) {
+        data.items.add(new File([file], file.name, {
+          type: types[file.name.split('.').pop()!.toLowerCase()] || file.type || 'application/octet-stream',
+          lastModified: file.lastModified,
+        }));
+      }
+      const init = { bubbles: true, cancelable: true, composed: true };
+      if (paste) {
+        el.dispatchEvent(new ClipboardEvent('paste', { ...init, clipboardData: data }));
+      } else {
+        const rect = el.getBoundingClientRect();
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          el.dispatchEvent(new DragEvent(type, {
+            ...init, dataTransfer: data, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+          }));
+        }
+      }
+    }, { input: staging, paste, count });
+  } finally {
+    await staging.dispose().catch(() => {});
+  }
+}
+
 async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActionStepInput, timeout: number) {
   const epoch = ctx.docEpoch();
   const assertCurrent = () => {
@@ -515,51 +579,9 @@ async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActi
       if (!paths.length) fail('INVALID_REQUEST', 'Provide paths for a drop zone.');
       const paste = mode === 'paste' || (mode === 'auto' && await handle.evaluate(el =>
         (el instanceof HTMLElement && el.isContentEditable) || el.matches('textarea, input[type=text]')));
-      // Let Chromium read the authorized paths as native File blobs. No base64 expansion,
-      // clipboard access, or temporary DOM insertion, including for large videos.
-      const staging = await handle.evaluateHandle(el => {
-        const input = el.ownerDocument.createElement('input');
-        input.type = 'file';
-        input.multiple = true;
-        return input;
-      });
-      try {
+      await dispatchComposerFiles(handle, paths.length, paste, assertCurrent, async staging => {
         await staging.setInputFiles(await recheckPaths(), { timeout });
-        assertCurrent();
-        await handle.evaluate((el, { input, paste, count }) => {
-          if (!el.isConnected || input.files?.length !== count) throw Error('Upload target detached.');
-          const data = new DataTransfer();
-          const types: Record<string, string> = {
-            jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-            gif: 'image/gif', avif: 'image/avif', svg: 'image/svg+xml', heic: 'image/heic',
-            pdf: 'application/pdf', md: 'text/markdown', txt: 'text/plain', csv: 'text/csv',
-            json: 'application/json', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
-            mp3: 'audio/mpeg', wav: 'audio/wav', zip: 'application/zip',
-            docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-          };
-          for (const file of Array.from(input.files)) {
-            data.items.add(new File([file], file.name, {
-              type: types[file.name.split('.').pop()!.toLowerCase()] || file.type || 'application/octet-stream',
-              lastModified: file.lastModified,
-            }));
-          }
-          const init = { bubbles: true, cancelable: true, composed: true };
-          if (paste) {
-            el.dispatchEvent(new ClipboardEvent('paste', { ...init, clipboardData: data }));
-          } else {
-            const rect = el.getBoundingClientRect();
-            for (const type of ['dragenter', 'dragover', 'drop']) {
-              el.dispatchEvent(new DragEvent(type, {
-                ...init, dataTransfer: data, clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
-              }));
-            }
-          }
-        }, { input: staging, paste, count: paths.length });
-      } finally {
-        await staging.dispose().catch(() => {});
-      }
+      });
     }
     progress('done');
   } catch (error) {

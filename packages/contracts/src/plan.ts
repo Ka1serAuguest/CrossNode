@@ -121,8 +121,32 @@ export function extractPlanFromToolResult(
 export function extractPlanUpdate(
   provider: string,
   native: unknown,
+  current?: Plan | null,
 ): Omit<Plan, 'id' | 'sequence'> | undefined {
   if (!isRec(native)) return undefined;
+  if (native.crossnode?.replay === true) return undefined;
+  if (provider === 'antigravity' && native.method === 'session/update') {
+    const call = native.params?.update;
+    if (isRec(call) && ['tool_call', 'tool_call_update'].includes(call.sessionUpdate) && call.status !== 'failed') {
+      const name = str(call.name || call.title).replace(/^Run /, '');
+      const input = call.rawInput ?? call.args;
+      if (!isRec(input)) return undefined;
+      if (name === 'update_steps' && Array.isArray(input.steps)) {
+        const items = normalizeItems(input.steps.map((step: unknown) => isRec(step)
+          ? { text: str(step.title ?? step.text ?? step.description ?? step.content), status: parseStatus(step.status) }
+          : { text: str(step), status: 'pending' as const }));
+        if (items.length || !input.steps.length) return { items };
+      }
+      if (name === 'update_focus') {
+        const focus = str(input.focus ?? input.title ?? input.description ?? input.task);
+        if (focus && current?.items.length) return {
+          explanation: focus,
+          items: current.items.map(item => item.status === 'in_progress' ? { ...item, activeText: focus } : item),
+        };
+        if (focus) return { explanation: focus, items: normalizeItems([{ text: focus, status: 'in_progress' }]) };
+      }
+    }
+  }
   if (provider === 'claude' && native.type === 'assistant' && !native.parent_tool_use_id) {
     const content: unknown[] = Array.isArray(native.message?.content) ? native.message.content : [];
     const block = content.findLast(
@@ -251,7 +275,7 @@ export function buildPlanFromEvents(
       (event.kind === 'host.tool_result' || payload.kind === 'host.tool_result') &&
       payload.tool === 'plan_update'
         ? extractPlanFromToolResult(payload)
-        : extractPlanUpdate(provider, payload.native);
+        : extractPlanUpdate(provider, payload.native, plan);
     if (!update) continue;
     plan = applyPlanUpdate(plan, event.sequence, update);
   }

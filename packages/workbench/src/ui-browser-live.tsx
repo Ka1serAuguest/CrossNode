@@ -1,3 +1,4 @@
+import { fileBase64 } from './lib-chat-attachments.ts';
 import { t as tr, useLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { client, newId, read, toApiError, type Data } from './lib-api.ts';
@@ -124,6 +125,7 @@ export function LiveBrowser({
   base,
   browserId,
   initialState,
+  stageAppMode,
   agentEnabled = true,
   opening = false,
   active = true,
@@ -138,6 +140,7 @@ export function LiveBrowser({
   base: TaskBrowserBase;
   browserId: string;
   initialState: LiveState | null;
+  stageAppMode?: boolean;
   agentEnabled?: boolean;
   active?: boolean;
   opening?: boolean;
@@ -206,7 +209,7 @@ export function LiveBrowser({
   const wsRequests = useRef<BrowserStreamRequests | null>(null);
   if (!wsRequests.current) wsRequests.current = new BrowserStreamRequests();
   const [viewportMode, setViewportMode] = useState<BrowserViewportPresetId>(
-    () => matchBrowserViewportPreset(initialState?.width, initialState?.height) ?? 'fit',
+    () => stageAppMode !== undefined ? 'fit' : matchBrowserViewportPreset(initialState?.width, initialState?.height) ?? 'fit',
   );
   const viewportModeRef = useRef(viewportMode);
   viewportModeRef.current = viewportMode;
@@ -805,6 +808,17 @@ export function LiveBrowser({
       browserDeviceScale(window.devicePixelRatio),
     );
     if (!target) return;
+    if (stageAppMode !== undefined) {
+      const theme = document.documentElement.dataset.theme;
+      const dark = theme === 'dark' || (theme !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+      const size = viewportModeRef.current === 'fit' && rect
+        ? { width: rect.width, height: rect.height } : target;
+      const next = await client.call('task_browsers.sync_viewport', {
+        ...paramsRef.current, viewer_id: ownerId, ...target, ...size, color_scheme: dark ? 'dark' : 'light',
+      });
+      if (alive.current && next) acceptState(next);
+      return;
+    }
     const current = stateRef.current;
     const currentScale = typeof current?.device_scale_factor === 'number' && Number.isFinite(current.device_scale_factor)
       ? current.device_scale_factor
@@ -833,7 +847,7 @@ export function LiveBrowser({
     } finally {
       if (inFlightViewportRef.current === targetKey) inFlightViewportRef.current = null;
     }
-  }, [acceptState, ownerId]);
+  }, [acceptState, ownerId, stageAppMode]);
   const selectViewportMode = (id: BrowserViewportPresetId) => {
     viewportModeRef.current = id;
     setViewportMode(id);
@@ -870,16 +884,23 @@ export function LiveBrowser({
         }
       }, 150);
     };
+    const theme = new MutationObserver(fit);
+    const media = window.matchMedia('(prefers-color-scheme: dark)');
+    if (stageAppMode !== undefined) {
+      theme.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+      media.addEventListener('change', fit);
+    }
     const observer = new ResizeObserver(fit);
     observer.observe(element);
     window.addEventListener('resize', fit);
     watchRatio();
     fit();
     return () => {
+      theme.disconnect(); media.removeEventListener('change', fit);
       disposed = true; clearTimeout(timer); observer.disconnect(); window.removeEventListener('resize', fit);
       ratioQuery?.removeEventListener('change', onRatio);
     };
-  }, [fitViewport, pageVisible, active, retry, viewportMode]);
+  }, [fitViewport, pageVisible, active, retry, viewportMode, stageAppMode]);
 
   const point = (event: { clientX: number; clientY: number }, clamp = false) => {
     const frame = lastFrame.current, element = canvas.current;
@@ -888,6 +909,24 @@ export function LiveBrowser({
   };
   const owned = state?.mode === 'owner' && state.owner_id === ownerId && !blocked.current && phase === 'live';
   const interactive = phase === 'live' && !opening;
+  const attach = async (files: File[], mode: 'paste' | 'drop') => {
+    const frame = lastFrame.current;
+    if (!interactive || !frame || stageAppMode === undefined || !files.length) return;
+    try {
+      if (files.length > 8 || files.reduce((n, file) => n + file.size, 0) > 8 * 1024 * 1024)
+        throw new Error(tr('最多 8 个文件，共 8 MiB', 'Up to 8 files, 8 MiB total'));
+      const payload = await Promise.all(files.map(async file => ({ name: file.name, data: await fileBase64(file) })));
+      if (!alive.current) return;
+      const control = await callControl('take', { automatic: true });
+      if (!control || !alive.current) return;
+      acceptState(control);
+      const next = await client.call('task_browsers.attach_files', {
+        ...paramsRef.current, owner_id: ownerId, control_epoch: control.control_epoch,
+        viewport_epoch: frame.viewport_epoch, page_revision: frame.page_revision, mode, files: payload,
+      });
+      if (alive.current && next) acceptState(next);
+    } catch (failure) { setError(message(failure)); }
+  };
   const controlMode: BrowserControlMode = state?.mode === 'taking_over'
     ? 'taking_over'
     : owned
@@ -1309,7 +1348,18 @@ export function LiveBrowser({
       onRepick={() => void startPicker()}
       onCancel={() => void cancelPicker()}
     />
-    <div className="task-browser-viewport" ref={viewport} data-control={owned ? 'owner' : 'agent'} data-picking={picking ? 'true' : 'false'}
+    <div className="task-browser-viewport"
+      onDragOver={event => {
+        if (stageAppMode !== undefined && event.dataTransfer.types.includes('Files')) {
+          event.preventDefault(); event.stopPropagation(); event.dataTransfer.dropEffect = 'copy';
+        }
+      }}
+      onDrop={event => {
+        if (stageAppMode === undefined || !event.dataTransfer.files.length) return;
+        event.preventDefault(); event.stopPropagation();
+        void attach(Array.from(event.dataTransfer.files), 'drop');
+      }}
+      ref={viewport} data-control={owned ? 'owner' : 'agent'} data-picking={picking ? 'true' : 'false'}
       onPointerDown={(event) => pointer(event, 'down')}
       onPointerMove={(event) => pointer(event, 'move')}
       onPointerUp={(event) => pointer(event, 'up')}
@@ -1381,6 +1431,8 @@ export function LiveBrowser({
         }}
         onPaste={(event) => {
           event.preventDefault(); event.stopPropagation();
+          if (stageAppMode !== undefined && event.clipboardData.files.length)
+            return void attach(Array.from(event.clipboardData.files), 'paste');
           const text = event.clipboardData.getData('text/plain');
           sendText(text);
         }} />

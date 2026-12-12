@@ -51,9 +51,13 @@ function windowsFrom(body: unknown) {
     if (typeof model !== 'string' || !/^[\w .()+-]{1,60}$/.test(model)) continue;
     for (const weekly of [false, true]) {
       const prefix = weekly ? 'current_weekly_' : 'current_interval_';
-      const field = (suffix: string) => numeric(row[prefix + suffix]);
+      const field = (suffix: string) => {
+        const value = row[prefix + suffix];
+        return numeric(suffix.endsWith('_percent') && typeof value === 'string'
+          ? value.trim().replace(/%$/, '') : value);
+      };
       const limit = field('total_count');
-      const remaining = field('usage_count'); // The plan endpoint reports unused requests here.
+      const remaining = field('remains_count') ?? field('usage_count'); // The plan endpoint reports unused requests here.
       const counted = limit && remaining !== undefined && remaining <= limit;
       const left = field('remaining_percent');
       const spent = field('used_percent');

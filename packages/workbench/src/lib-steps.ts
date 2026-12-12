@@ -210,6 +210,16 @@ export function describeTool(rawName: string, input: unknown): Shape {
     : [];
   const join = (list: string[]) => list.join(', ');
   switch (name) {
+    case 'update_focus':
+    case 'Run update_focus':
+      return { kind: 'tool', verb: tr('当前重点', 'Focus'), target: str(a.focus ?? a.title ?? a.description ?? a.task), files: [] };
+    case 'update_steps':
+    case 'Run update_steps': {
+      const steps = Array.isArray(a.steps) ? a.steps : [];
+      const current = steps.find(step => isRec(step) && step.status === 'in_progress');
+      return { kind: 'tool', verb: tr('更新计划', 'Update plan'),
+        target: current ? str(current.title ?? current.text ?? current.description) : String(steps.length), files: [] };
+    }
     case 'Read':
       return { kind: 'read', verb: tr('读取', 'Read'), target: str(a.file_path), files: str(a.file_path) ? [str(a.file_path)] : [] };
     case 'files_read':

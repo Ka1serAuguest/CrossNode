@@ -48,7 +48,7 @@ import { bumpMemorySignal, consumeHistoryJump, historyJumpStore, requestHistoryJ
 import { providerLabel } from './lib-agent-switch.ts';
 import {
   buildScheduleCancelParams,
-  buildScheduleCreateSendParams,
+  buildScheduleCreateParams,
   emptySwarmScheduleDraft,
   formatDurationSeconds,
   parseSwarmSchedules,
@@ -3335,11 +3335,6 @@ function OrchestrateTopology({
   );
 }
 
-/**
- * Self-scheduled wake-ups: what is armed, a live countdown to the next fire, a one-click cancel,
- * and a compact creator. The backend has no owner create procedure, so the creator hands
- * `@coordinator` a structured directive (`swarm.send`) that it executes with `swarm_schedule`.
- */
 function SchedulesSection({
   data,
   scope,
@@ -3442,6 +3437,16 @@ function SchedulesSection({
                     </span>
                   ) : null}
                   {scheduleCanCancel(view) ? (
+                    <Button small variant="quiet" disabled={!!action.busy} onClick={() => {
+                      const method = view.status === 'paused' ? 'swarm.schedule.resume' : 'swarm.schedule.pause';
+                      void action.run(method, () => mutate(method, buildScheduleCancelParams({
+                        swarmId: data.swarm.id, scheduleId: view.id, idempotencyKey: newId('swsch'),
+                      }), tr('更新定时唤醒', 'Update schedule'), scope), tr('已更新', 'Updated')).then(onChanged);
+                    }}>
+                      {view.status === 'paused' ? tr('恢复', 'Resume') : tr('暂停', 'Pause')}
+                    </Button>
+                  ) : null}
+                  {scheduleCanCancel(view) ? (
                     <Button
                       small
                       variant="quiet"
@@ -3541,6 +3546,26 @@ function SchedulesSection({
                 ))}
               </Select>
             </Field>
+            {draft.trigger === 'delay' ? (
+              <Field label={tr('收到消息时取消', 'Cancel on message')}>
+                <Select value={draft.cancelOnMessage ?? 'never'} onChange={event => {
+                  const cancelOnMessage = event.currentTarget.value;
+                  setDraft(previous => ({ ...previous, cancelOnMessage }));
+                }}>
+                  <option value="never">{tr('从不', 'Never')}</option>
+                  <option value="any">{tr('任意消息', 'Any message')}</option>
+                  {targets.map(t => <option key={t.name} value={t.name}>{t.label}</option>)}
+                </Select>
+              </Field>
+            ) : <>
+            <label><input type="checkbox" checked={!!draft.exactTiming} onChange={event => {
+              const exactTiming = event.currentTarget.checked;
+              setDraft(previous => ({ ...previous, exactTiming }));
+            }} /> {tr('精确定时', 'Exact timing')}</label>
+            <label><input type="checkbox" checked={!!draft.daemon} onChange={event => {
+              const daemon = event.currentTarget.checked;
+              setDraft(previous => ({ ...previous, daemon }));
+            }} /> {tr('常驻任务', 'Standing job')}</label>
             <Field
               label={tr('最多运行次数（可选）', 'Max runs (optional)')}
               error={issueOf('maxRuns')}
@@ -3558,6 +3583,7 @@ function SchedulesSection({
                 }}
               />
             </Field>
+            </>}
           </div>
           <Field label={tr('名称（可选）', 'Name (optional)')} error={issueOf('name')}>
             <input
@@ -3594,8 +3620,8 @@ function SchedulesSection({
                     'create-schedule',
                     () =>
                       mutate(
-                        'swarm.send',
-                        buildScheduleCreateSendParams({
+                        'swarm.schedule.create',
+                        buildScheduleCreateParams({
                           swarmId: data.swarm.id,
                           draft,
                           idempotencyKey: newId('swsch'),
@@ -3603,7 +3629,7 @@ function SchedulesSection({
                         tr('新建定时唤醒', 'Create scheduled wake-up'),
                         scope,
                       ),
-                    tr('已发给主控创建', 'Sent to the coordinator'),
+                    tr('定时唤醒已创建', 'Schedule created'),
                   )
                   .then((result) => {
                     if (!result) return;
@@ -3618,12 +3644,6 @@ function SchedulesSection({
             <Button small variant="quiet" onClick={() => setCreatorOpen(false)}>
               {tr('收起', 'Close')}
             </Button>
-            <span className="swarm-schedule-creator-note">
-              {tr(
-                '作为结构化指令发给 @coordinator，由它用 swarm_schedule 创建。',
-                'Sent to @coordinator as a structured directive; it creates the schedule with swarm_schedule.',
-              )}
-            </span>
           </div>
         </div>
       ) : null}

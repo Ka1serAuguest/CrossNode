@@ -47,6 +47,8 @@ test('Host advertises installed shell and direct native commands preserve stderr
     (await host.invoke(fixture.token, { protocol_version: '0.1', tool, arguments: args }) as {data:any}).data;
   const info = await call('workspace_info');
   assert.deepEqual(info.node_command.default_shell, await commandShell());
+  assert.ok(info.node_command.available_shells.some((shell: { executable: string }) =>
+    shell.executable === info.node_command.default_shell.executable));
   assert.match(info.node_command.native_command_guidance, /directly/);
   for (const exit of [0, 7]) {
     const started = await call('commands_exec', { executable: process.execPath,

@@ -4738,6 +4738,10 @@ export class Conversations {
         const nextRuntimeOptions: InferenceOptions = {
           ...freshConversation.runtime_options,
         };
+        if (profileChanged) {
+          delete nextRuntimeOptions.model_provider;
+          delete nextRuntimeOptions.subagent_policy;
+        }
         if (resolvedNextModel !== undefined) nextRuntimeOptions.model = resolvedNextModel;
         else delete nextRuntimeOptions.model;
         if (resolvedNextEffort !== undefined) nextRuntimeOptions.reasoning_effort = resolvedNextEffort;

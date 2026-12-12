@@ -52,7 +52,7 @@ import {
 } from '../../contracts/src/permissions.ts';
 import type { ToolScope } from '../../contracts/src/tool-scope.ts';
 import { resolveNodeCommand } from './node-command.ts';
-import { commandShell } from './command-shell.ts';
+import { commandShell, availableShells } from './command-shell.ts';
 import { commandEffect, commandWriteConflict } from './command-conflicts.ts';
 import type { CommandEffect } from './command-conflicts.ts';
 import { DurableToolReceipts } from './durable-tool-receipts.ts';
@@ -97,6 +97,15 @@ function canRequestExternalWriteApproval(grant: Grant): boolean {
 }
 
 export class Host {
+  private readonly recentSwarmReads: Array<{
+    grant_id: string; path: string; sha256: string; start_line?: number; end_line?: number;
+  }> = [];
+
+  swarmReads(grants: ReadonlySet<string>) {
+    return this.recentSwarmReads.filter(read => grants.has(read.grant_id)).slice(-64)
+      .map(({ grant_id: _grant, ...receipt }) => receipt);
+  }
+
   config: HostConfig;
   files: Files;
   checkouts: HostCheckouts;
@@ -1799,6 +1808,7 @@ export class Host {
             requires_approval: false,
             platform: os.platform(),
             default_shell: await commandShell(),
+            available_shells: await availableShells(),
             native_command_guidance: 'For a single native tool such as ffmpeg or ffprobe, pass its absolute executable or bare PATH name and args directly to commands_exec. Names resolve on this execution node; shell scripts require an explicit shell. Normal stderr is not failure. In a PowerShell script, capture and check each native LASTEXITCODE immediately before filtering output; preserve failures of subsequent PowerShell commands too.',
           },
           command_profiles: grant.command_profiles,
@@ -2034,9 +2044,17 @@ export class Host {
             hash: typeof outcome.file.hash === 'string' ? outcome.file.hash : null,
           });
         }
-        this.store.event(grant.id, null, 'files.read', {
-          files: auditFiles,
-        });
+        if (grant.swarm) {
+          for (const file of files) {
+            if (typeof file.hash !== 'string' || typeof file.path !== 'string' || path.isAbsolute(file.path)) continue;
+            const range = file.range as { start_line: number; end_line: number } | undefined;
+            this.recentSwarmReads.push({ grant_id: grant.id, path: file.path, sha256: file.hash,
+              ...(range ? { start_line: range.start_line, end_line: range.end_line } : {}) });
+          }
+          if (this.recentSwarmReads.length > 512) this.recentSwarmReads.splice(0, this.recentSwarmReads.length - 512);
+        } else {
+          this.store.event(grant.id, null, 'files.read', { files: auditFiles });
+        }
         return this.evidence({ files });
       }
       case 'changes_preview': {

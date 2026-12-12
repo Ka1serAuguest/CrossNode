@@ -61,7 +61,16 @@ const REDIRECT_ENTRIES: readonly RedirectEntry[] = [
   [['workflow', 'run_workflow'], { mcpTools: ['swarm_spawn', 'swarm_overview_update'], guidance: 'Orchestrate multi-track parallel work via Crossnode MCP `swarm_overview_update` + `swarm_spawn`.' }],
   [['agent', 'task', 'subagent', 'spawn_agent', 'invoke_subagent'], { mcpTools: ['swarm_spawn', 'swarm_models'], guidance: SWARM_GUIDANCE }],
 
+  [['ask_question', 'ask_user_question', 'request_user_input'], { mcpTools: ['ask_user_questions'], guidance: 'Open the clarification wizard with questions and choices. Unattended workers report blockers via swarm_post.' }],
+  [['schedule', 'cron_create', 'cron_list', 'cron_delete'], { mcpTools: ['swarm_schedule'], guidance: 'In a Swarm use action create, list or cancel. To create pass idempotency_key, prompt, and one of delay_seconds, interval_seconds or cron.' }],
+  [['todo_write', 'update_steps', 'update_focus', 'update_plan', 'write_todos'], { mcpTools: ['plan_update'], guidance: 'Publish the complete current plan and mark the active item in_progress.' }],
   // Web / Browser
+  [['browser_open', 'browser_navigate', 'open_browser_url'], { mcpTools: ['browser_open'], guidance: 'Open the URL on the task browser.' }],
+  [['browser_snapshot', 'browser_get_dom', 'browser_read'], { mcpTools: ['browser_snapshot'], guidance: 'Inspect the page and use the returned element refs.' }],
+  [['browser_screenshot', 'browser_take_screenshot'], { mcpTools: ['browser_screenshot'], guidance: 'Capture the task browser page.' }],
+  [['browser_click', 'browser_type', 'browser_fill', 'browser_scroll', 'browser_press_key', 'browser_action', 'browser_upload_file', 'browser_wait_for'], { mcpTools: ['browser_action'], guidance: 'Use the matching action with a browser_snapshot ref or selector.' }],
+  [['browser_list_tabs', 'browser_tabs'], { mcpTools: ['browser_tabs'], guidance: 'List task browser tabs before opening another.' }],
+  [['browser_evaluate', 'browser_eval'], { mcpTools: ['browser_eval'], guidance: 'Inspect the active page using the task browser.' }],
   [['web_fetch', 'fetch_url', 'read_url_content'], { mcpTools: ['browser_open', 'browser_snapshot'], guidance: 'Inspect web pages via Crossnode MCP `browser_open` + `browser_snapshot`.' }],
   [['web_search'], { mcpTools: ['browser_open', 'browser_snapshot'], guidance: 'Browse web pages via Crossnode MCP `browser_open` + `browser_snapshot` (or enable native web_search in your agent profile).' }],
 

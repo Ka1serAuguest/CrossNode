@@ -444,6 +444,34 @@ export function matchWebAiSiteKey(url: string): WebAiHubSiteKey | undefined {
   return undefined;
 }
 
+export const WEB_AI_APP_CSS = `
+  :root { scrollbar-width: thin; scrollbar-color: #989da5 transparent; }
+  @media (prefers-color-scheme: dark) {
+    :root { scrollbar-color: #646971 transparent; }
+  }
+  [data-testid="download-desktop-app-banner"],
+  [data-testid="get-mobile-app-banner"],
+  a[aria-label="Download desktop app"],
+  a[aria-label="Get mobile app"] { display: none !important; }
+`;
+
+export async function applyWebAiAppMode(page: Page, enabled: boolean) {
+  const url = page.url();
+  if (!matchWebAiSiteKey(url)) return;
+  const css = enabled && !/\/(?:login|signin|auth|challenge)(?:[/?#]|$)/i.test(url) ? WEB_AI_APP_CSS : '';
+  // Check the document again inside the same task that inserts the style.
+  await page.evaluate(({ url, css }) => {
+    if (location.href !== url) return;
+    const previous = document.querySelector('style[data-crossnode-web-ai]');
+    if (!css) { previous?.remove(); return; }
+    if (previous || !document.head) return;
+    const style = document.createElement('style');
+    style.dataset.crossnodeWebAi = '';
+    style.textContent = css;
+    document.head.appendChild(style);
+  }, { url, css });
+}
+
 export function webAiRecipe(
   url: string,
   options?: {

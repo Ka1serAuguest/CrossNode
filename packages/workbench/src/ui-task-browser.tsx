@@ -1070,6 +1070,7 @@ export function TaskBrowserWorkspace({
             recent_previews: [],
             services: [],
             auto_open: true,
+            app_mode: true,
             service_ids: [],
             web_enabled: true,
             capabilities: undefined,
