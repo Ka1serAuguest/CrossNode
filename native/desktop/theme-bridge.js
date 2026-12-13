@@ -54,6 +54,7 @@
       ...(typeof dock?.setBrowserDock === 'function' ? { setBrowserDock: dock.setBrowserDock } : {}),
       ...(typeof dock?.getBrowserDock === 'function' ? { getBrowserDock: dock.getBrowserDock } : {}),
       ...(typeof dock?.closeBrowserViewer === 'function' ? { closeBrowserViewer: dock.closeBrowserViewer } : {}),
+      ...(dock?.embeddedBrowser ? { embeddedBrowser: dock.embeddedBrowser } : {}),
       ...(dock?.nativeBrowser ? { nativeBrowser: true } : {}),
       ...(typeof dock?.setBrowserView === 'function' ? { setBrowserView: dock.setBrowserView } : {}),
       ...(typeof dock?.releaseBrowserView === 'function' ? { releaseBrowserView: dock.releaseBrowserView } : {}),

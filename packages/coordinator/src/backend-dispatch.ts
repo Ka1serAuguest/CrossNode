@@ -222,6 +222,7 @@ export async function dispatchManagementProcedure(
       return backend.taskBrowsers.resetWebAiProfile(host, p.target);
     if (method === 'task_browsers.confirm_send')
       return backend.taskBrowsers.confirmSend(host, p.target, p.browser_id, p.confirmation_id, p.decision);
+    if (method === 'task_browsers.prepare_native') return backend.taskBrowsers.prepareNative(host, p.target, p);
     if (method === 'task_browsers.open') return backend.taskBrowsers.open(host, p.target, p);
     if (method === 'task_browsers.open_file') return backend.taskBrowsers.openFile(host, p.target, p);
     if (method === 'task_browsers.prewarm') return backend.taskBrowsers.prewarm(host, p.target, p);

@@ -1,0 +1,143 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { client, newId, type Data } from './lib-api.ts';
+import { t as tr } from './lib-i18n.ts';
+import { browserAddress } from './lib-browser-input.ts';
+import {
+  embeddedBrowser, nativeOccluded, nativePlacement, syncNativeSlot, type NativeState,
+} from './lib-browser-native.ts';
+import { BrowserModeBadge, BrowserToolbar, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
+import type { TaskBrowserBase } from './ui-browser-live.tsx';
+import { Button } from './ui-kit.tsx';
+
+type LiveState = Data<'task_browsers.state'>;
+
+// Create hidden so the controller cannot cover the loading card or another tab.
+// The coordinator navigates exactly once, after binding the blank target.
+export async function prepareEmbeddedBrowser(base: TaskBrowserBase, id: string,
+  source: { url: string; profile_id?: string; profile_mode?: 'named' }) {
+  const bridge = embeddedBrowser()!;
+  const prepared = await client.call('task_browsers.prepare_native', { ...base, id, ...source });
+  return bridge.ensure({ ...prepared, bounds: { x: 0, y: 0, width: 1, height: 1 } });
+}
+
+export function NativeEmbeddedBrowser({ base, browserId, active, initialState, appWindow, appUrlOpen }: {
+  base: TaskBrowserBase; browserId: string; active?: boolean; initialState: LiveState | null;
+  appWindow?: boolean; appUrlOpen?: boolean;
+}) {
+  const bridge = embeddedBrowser()!;
+  const slot = useRef<HTMLDivElement>(null);
+  const addressInput = useRef<HTMLInputElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const [owner] = useState(() => newId('native-viewer'));
+  const [control, setControl] = useState(initialState);
+  const [state, setState] = useState<NativeState>();
+  const [popup, setPopup] = useState('');
+  const [editing, setEditing] = useState(false);
+  const [address, setAddress] = useState('');
+  const [error, setError] = useState(false);
+  const owned = control?.mode === 'owner' && control.owner_id === owner;
+  const url = state?.url || initialState?.url || '';
+  const params = useRef({ ...base, browser_id: browserId, owner_id: owner });
+  const request = (action: 'take' | 'return' | 'disconnect', epoch?: number) =>
+    client.call('task_browsers.control', { ...params.current, action, control_epoch: epoch, automatic: true });
+
+  useEffect(() => {
+    if (initialState) setControl(old => !old || old.control_epoch <= initialState.control_epoch ? initialState : old);
+  }, [initialState]);
+  useLayoutEffect(() => {
+    const element = slot.current;
+    if (!element || !active) return;
+    let disposed = false;
+    const fail = () => { if (!disposed) setError(true); };
+    const sync = syncNativeSlot(bridge, browserId, fail);
+    const update = () => {
+      if (disposed) return;
+      if (nativeOccluded(document) || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+        sync(null);
+        return;
+      }
+      sync(nativePlacement(element.getBoundingClientRect(), window.innerWidth, window.innerHeight));
+    };
+    const offState = bridge.onState(event => {
+      if (event.browser_id === browserId) setState(event);
+    });
+    const offPopup = bridge.onPopup(event => {
+      if (event.browser_id !== browserId) return;
+      try { setPopup(event.open ? new URL(event.url).host : ''); }
+      catch { setPopup(''); }
+    });
+    const offFocus = bridge.onFocus(event => {
+      if (event.browser_id === browserId)
+        void request('take').then(next => { if (!disposed) setControl(next); }).catch(fail);
+    });
+    const resize = new ResizeObserver(update);
+    resize.observe(element);
+    const changes = new MutationObserver(update);
+    changes.observe(document.body, { subtree: true, childList: true, attributes: true,
+      attributeFilter: ['role', 'hidden', 'class', 'style', 'data-native-browser-occluded'] });
+    window.addEventListener('resize', update);
+    window.addEventListener('scroll', update, true);
+    window.addEventListener('pagehide', hide);
+    document.addEventListener('visibilitychange', update);
+    document.addEventListener('transitionend', update);
+    function hide() { sync(null); }
+    update();
+    return () => {
+      disposed = true;
+      hide();
+      offFocus(); offPopup(); offState();
+      resize.disconnect(); changes.disconnect();
+      window.removeEventListener('resize', update);
+      window.removeEventListener('scroll', update, true);
+      window.removeEventListener('pagehide', hide);
+      document.removeEventListener('visibilitychange', update);
+      document.removeEventListener('transitionend', update);
+      void request('disconnect').catch(() => {});
+    };
+  }, [active, bridge, browserId]);
+
+  useEffect(() => {
+    if (!active || !owned) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void request('take').then(setControl).catch(() => setError(true));
+    }, 10000);
+    return () => window.clearInterval(timer);
+  }, [active, owned]);
+
+  const navigate = (action: () => Promise<void>) => {
+    setError(false);
+    void request('take').then(next => { setControl(next); return action(); }).catch(() => setError(true));
+  };
+  const handoff = () => {
+    panel.current?.focus({ preventScroll: true });
+    void request('return', control?.control_epoch).then(setControl).catch(() => setError(true));
+  };
+  const showChrome = !appWindow || appUrlOpen;
+  return <div ref={panel} tabIndex={-1} className="task-browser-live" data-presentation="native"
+    data-app-window={appWindow ? '1' : undefined}
+    onKeyDown={event => handleBrowserPaneShortcut(event, addressInput)}>
+    {showChrome && <BrowserToolbar address={editing ? address : url} currentUrl={url} inputRef={addressInput}
+      canGoBack={Boolean(state?.can_go_back ?? initialState?.can_go_back)}
+      canGoForward={Boolean(state?.can_go_forward ?? initialState?.can_go_forward)}
+      isLoading={Boolean(state?.loading ?? initialState?.loading)} canStop disabled={false}
+      onAddressChange={setAddress} onEditingChange={value => { if (value) setAddress(url); setEditing(value); }}
+      onBack={() => navigate(() => bridge.goBack(browserId))}
+      onForward={() => navigate(() => bridge.goForward(browserId))}
+      onReload={() => navigate(() => bridge.reload(browserId))}
+      onStop={() => navigate(() => bridge.stop(browserId))}
+      onSubmit={raw => { setEditing(false); navigate(() => bridge.navigate(browserId, browserAddress(raw, url))); }} />}
+    {(owned || showChrome || error) && <div className="task-browser-control">
+      <BrowserModeBadge mode={control?.mode ?? 'idle'} />
+      <span className="task-browser-controller" title={state?.title}>{error ? tr('浏览器连接异常', 'Browser connection interrupted') : state?.title}</span>
+      {owned && <Button small variant="quiet" onClick={handoff}>{tr('交还 Agent', 'Return to Agent')}</Button>}
+    </div>}
+    <div ref={slot} className="task-browser-viewport">
+      {popup && <div className="embedded-browser-popup">
+        {tr('登录弹窗', 'Sign-in window')} <bdi dir="ltr">{popup}</bdi>
+        <button type="button" onClick={() => void bridge.closePopup(browserId).catch(() => setError(true))}>
+          {tr('关闭', 'Close')}
+        </button>
+      </div>}
+    </div>
+  </div>;
+}

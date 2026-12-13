@@ -16,6 +16,7 @@ use std::{
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(windows)]
 mod browser_dock;
+mod embedded_browser;
 #[cfg(windows)]
 mod updater;
 #[cfg(windows)]
@@ -479,6 +480,10 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             .arg(args.get(i + 1).ok_or("--config requires a path")?);
     }
     let control_root = desktop_control_root(&data_root, packaged);
+    let data_directory =
+        desktop_owner_webview_dir(&control_root, explicit_config.as_deref(), native_test || smoke)?;
+    let embedded_root = data_directory.with_file_name("embedded-browser-profiles");
+    command.env("CROSSNODE_EMBEDDED_BROWSER_ROOT", &embedded_root);
     std::fs::create_dir_all(&control_root)?;
     let log = control_root.join("desktop-host.log");
     *log_path = Some(log.clone());
@@ -577,12 +582,22 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
     });
     let setup_state = state.clone();
     let smoke_path = control_root.join("desktop-smoke.json");
-    let data_directory =
-        desktop_owner_webview_dir(&control_root, explicit_config.as_deref(), native_test || smoke)?;
+
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke])
+        .invoke_handler(tauri::generate_handler![updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke,
+            embedded_browser::embedded_browser_ensure,
+            embedded_browser::embedded_browser_set_bounds,
+            embedded_browser::embedded_browser_set_visible,
+            embedded_browser::embedded_browser_navigate,
+            embedded_browser::embedded_browser_go_back,
+            embedded_browser::embedded_browser_go_forward,
+            embedded_browser::embedded_browser_reload,
+            embedded_browser::embedded_browser_stop,
+            embedded_browser::embedded_browser_close_popup,
+            embedded_browser::embedded_browser_close
+        ])
         .setup(move |app| {
         let _ = wake_app.set(app.handle().clone());
         let window_state_file = match &explicit_config {
@@ -592,6 +607,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         let saved_size = if smoke || native_test { None } else { window_state::load(&window_state_file) };
         let initial_bg = window_state::initial_background_color(saved_size);
         app.manage(browser_dock::ShellWindows::default());
+        app.manage(embedded_browser::EmbeddedBrowserManager::new(embedded_root));
         let monitor = app.cursor_position().ok()
             .and_then(|point| app.monitor_from_point(point.x, point.y).ok().flatten())
             .or_else(|| app.primary_monitor().ok().flatten());
@@ -712,6 +728,18 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             .permission("core:window:allow-toggle-maximize")
             .permission("core:window:allow-close")
             .permission("core:window:allow-start-dragging"))?;
+        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-embedded-browser")
+            .local(false).webview("main").remote(format!("{origin}/*"))
+            .permission("allow-embedded-browser-ensure")
+            .permission("allow-embedded-browser-set-bounds")
+            .permission("allow-embedded-browser-set-visible")
+            .permission("allow-embedded-browser-navigate")
+            .permission("allow-embedded-browser-go-back")
+            .permission("allow-embedded-browser-go-forward")
+            .permission("allow-embedded-browser-reload")
+            .permission("allow-embedded-browser-stop")
+            .permission("allow-embedded-browser-close-popup")
+            .permission("allow-embedded-browser-close"))?;
         app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-dock")
             .local(false).webview("main")
             .remote(format!("{origin}/*"))
@@ -730,6 +758,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         folder_drop::install(&window, origin.clone());
         let _ = allowed_origin.set(origin);
         browser_dock::watch_main(&window);
+        embedded_browser::watch_main(&window);
         if !smoke {
             win_frame::install_process_failed_recovery(
                 &window,

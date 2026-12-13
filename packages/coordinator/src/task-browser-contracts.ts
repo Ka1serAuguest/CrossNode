@@ -39,9 +39,15 @@ export const taskBrowserProcedures = {
     confirmation_id: id,
     decision: z.enum(['approve', 'reject']),
   }),
+  'task_browsers.prepare_native': scope.extend({
+    id, url: z.string().min(1).max(2000),
+    profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
+    profile_id: id.optional(),
+  }),
   'task_browsers.open': scope
     .extend({
       id,
+      native: z.object({ cdp_url: z.string().max(64), target_hint: id }).strict().optional(),
       service_id: id.optional(),
       profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
       profile_id: id.optional(),

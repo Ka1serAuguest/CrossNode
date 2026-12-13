@@ -138,6 +138,16 @@ fn main() {
     generate_sealed_keys();
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "embedded_browser_ensure",
+            "embedded_browser_set_bounds",
+            "embedded_browser_set_visible",
+            "embedded_browser_navigate",
+            "embedded_browser_go_back",
+            "embedded_browser_go_forward",
+            "embedded_browser_reload",
+            "embedded_browser_stop",
+            "embedded_browser_close_popup",
+            "embedded_browser_close",
             "set_browser_dock",
             "get_browser_dock",
             "close_browser_viewer",

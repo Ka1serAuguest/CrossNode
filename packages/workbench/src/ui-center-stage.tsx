@@ -209,7 +209,7 @@ export function BrowserSiteBar({
         <span>{tr(describeAttention(reason), 'Sign in or complete verification.')}</span>
       </div>}
       <ErrorNote error={action.error} onDismiss={action.clear}/>
-      {menu === 'add' && <form className="browser-site-menu" onSubmit={event => {
+      {menu === 'add' && <form className="browser-site-menu" data-native-browser-occluded="true" onSubmit={event => {
         event.preventDefault();
         if (!custom) return;
         saveSites(mergeCustomWebAiSites(prefs.customSites, custom));
@@ -221,7 +221,7 @@ export function BrowserSiteBar({
         {prefs.customSites.map(site => <Button key={site.id} small variant="quiet"
           onClick={() => saveSites(prefs.customSites.filter(item => item.id !== site.id))}>× {site.label}</Button>)}
       </form>}
-      {menu === 'settings' && <div className="browser-site-menu">
+      {menu === 'settings' && <div className="browser-site-menu" data-native-browser-occluded="true">
         <label><input type="checkbox" checked={somOn} disabled={readOnly || busy || !list}
           onChange={() => toggleSom(!somOn)} />{tr('角标标注 · SoM', 'Set-of-Mark overlay')}</label>
         <label><input type="checkbox" checked={appMode} disabled={readOnly || busy || !list}

@@ -571,6 +571,7 @@ type KnownResults = {
   'task_browsers.web_ai_profile.status': ReturnType<TaskBrowsers['webAiProfileStatus']>;
   'task_browsers.web_ai_profile.reset': Awaited<ReturnType<TaskBrowsers['resetWebAiProfile']>>;
   'task_browsers.confirm_send': ReturnType<TaskBrowsers['confirmSend']>;
+  'task_browsers.prepare_native': Awaited<ReturnType<TaskBrowsers['prepareNative']>>;
   'task_browsers.open': Awaited<ReturnType<TaskBrowsers['open']>>;
   'task_browsers.open_file': Awaited<ReturnType<TaskBrowsers['openFile']>>;
   'task_browsers.prewarm': Awaited<ReturnType<TaskBrowsers['prewarm']>>;

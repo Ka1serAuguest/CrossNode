@@ -124,6 +124,10 @@
 .task-browser-list-error { padding: 8px; flex: none; max-height: 140px; overflow: auto; }
 .task-browser-viewport { position: relative; flex: 1; min-height: 180px; min-width: 0; background: var(--paper-2); overflow: hidden; overscroll-behavior: contain; }
 .task-browser-viewport { touch-action: none; }
+.embedded-browser-popup { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 10px; font-size: 12px; color: var(--ink-2); }
+.embedded-browser-popup bdi { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--ink); }
+.embedded-browser-popup button { padding: 2px 6px; font: inherit; color: inherit; background: transparent; border: none; border-radius: 4px; cursor: pointer; }
+.embedded-browser-popup button:hover { background: var(--hover); }
 .task-browser-viewport[data-picking='true'] { cursor: crosshair; }
 .task-browser-pick-bar { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; font-size: 12px; background: var(--paper-2); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); flex: none; }
 .task-browser-pick-head { display: grid; gap: 4px; min-width: 0; flex: 1 1 220px; }
