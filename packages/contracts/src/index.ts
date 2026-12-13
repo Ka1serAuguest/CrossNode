@@ -722,7 +722,7 @@ export const toolSchemas = {
       cwd: z.string().min(1).max(32768).optional(),
       timeout_ms: z.number().int().min(100).max(86400000).nullable().default(120000),
       max_output_bytes: z.number().int().min(1024).max(1048576).default(262144),
-      wait_ms: z.number().int().min(0).max(30000).default(0),
+      wait_ms: z.number().int().min(0).max(300000).default(0),
       idempotency_key: id,
       response_detail: responseDetailSchema.optional(),
     })

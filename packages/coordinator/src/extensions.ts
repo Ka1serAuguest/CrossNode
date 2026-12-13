@@ -655,7 +655,6 @@ export class ManagedExtensions {
         definition.transport.type === 'http' ? 'remote_http_service' : 'connector_node',
       service_origin:
         definition.transport.type === 'http' ? new URL(definition.transport.url).origin : null,
-      allowed_tools: definition.allowed_tools,
       tool_count: tools.length,
       tool_names: tools.map((tool) => tool.name),
       approval: definition.approval,

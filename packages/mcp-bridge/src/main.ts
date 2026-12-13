@@ -162,7 +162,7 @@ const descriptions: Record<string, string> = {
   commands_start:
     'Run an authorized command profile on the execution node. Pass wait_ms (up to 600000 ms for builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id; read output via commands_output.',
   commands_exec:
-    'Run a command on the execution node: either pass one-line/multi-statement script (with optional shell:"default"|"pwsh"|"powershell"|"cmd"|"bash"|"sh") OR pass executable + args (mutually exclusive; supports cwd; refused in read_only). Pass wait_ms (up to 600000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes (completions piggyback on subsequent tool calls or poll commands_status up to 300000 ms). Preserve idempotency_key.',
+    'Run a command on the execution node: either pass one-line/multi-statement script (with optional shell:"default"|"pwsh"|"powershell"|"cmd"|"bash"|"sh") OR pass executable + args (mutually exclusive; supports cwd; refused in read_only). Pass wait_ms (up to 300000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes (completions piggyback on subsequent tool calls or poll commands_status up to 300000 ms). Preserve idempotency_key.',
   commands_cancel: 'Cancel an owned live command operation.',
   operations_get:
     'Read a compact operation receipt for this session or authorized branch history (response_detail:full for full result; changes_get for diffs; commands_output for logs).',

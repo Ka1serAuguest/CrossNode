@@ -4032,6 +4032,10 @@ export class Backend {
         actor,
         shotOpts as Parameters<Browsers['screenshot']>[3],
       );
+            if (artifact?.id) {
+              if (!grant.artifact_ids) grant.artifact_ids = [];
+              if (!grant.artifact_ids.includes(artifact.id)) grant.artifact_ids.push(artifact.id);
+            }
       if (artifact.bytes > MAX_IMAGE_BYTES)
         fail('OUTPUT_LIMIT', 'Browser screenshot exceeds 1 MiB. Reduce the browser viewport.');
       const image = await this.artifacts.read(host, artifact.id, 0, MAX_IMAGE_BYTES);

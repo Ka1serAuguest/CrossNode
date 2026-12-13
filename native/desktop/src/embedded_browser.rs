@@ -609,6 +609,7 @@ mod win {
             unsafe {
                 let options = CoreWebView2EnvironmentOptions::default();
                 options.set_additional_browser_arguments(args);
+                options.set_enable_tracking_prevention(false);
                 let options: ICoreWebView2EnvironmentOptions = options.into();
                 CreateCoreWebView2EnvironmentWithOptions(
                     None,

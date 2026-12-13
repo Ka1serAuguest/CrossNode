@@ -668,8 +668,12 @@ test('Module 3: commands_exec script mode, extensions_list summary & filtering, 
   );
   assert.equal(toolSchemas.commands_exec.safeParse({ idempotency_key: 'k2' }).success, false);
   assert.equal(
-    toolSchemas.commands_exec.safeParse({ script: 'echo hi', shell: 'default', idempotency_key: 'k3' }).success,
+    toolSchemas.commands_exec.safeParse({ script: 'echo hi', shell: 'default', wait_ms: 300_000, idempotency_key: 'k3' }).success,
     true,
+  );
+  assert.equal(
+    toolSchemas.commands_exec.safeParse({ script: 'echo hi', wait_ms: 300_001, idempotency_key: 'k3b' }).success,
+    false,
   );
   assert.equal(
     toolSchemas.commands_status.safeParse({ operation_id: 'op_1', wait_ms: 300_000 }).success,
@@ -919,6 +923,7 @@ test('Module 3: commands_exec script mode, extensions_list summary & filtering, 
   assert.equal('tools' in sumMcp, false);
   assert.equal(sumMcp.tool_count, 2);
   assert.deepEqual(sumMcp.tool_names, ['query_docs', 'fetch_item']);
+  assert.equal('allowed_tools' in sumMcp, false, 'summary mode must not duplicate allowed_tools alongside tool_names');
 
   // Filter by kind and extension_id before pagination.
   const onlyMcp = (await managed.invoke(
