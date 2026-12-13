@@ -1,0 +1,289 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer, request } from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import type { Page } from 'playwright-core';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { createFixture } from '../scripts/fixture.ts';
+import { Host } from '../packages/p0-host/src/host.ts';
+import { Artifacts } from '../packages/coordinator/src/artifacts.ts';
+import { Browsers } from '../packages/coordinator/src/browsers.ts';
+import { nativeCdpPort } from '../packages/coordinator/src/browser-embedded.ts';
+import { SharedBrowserProxy } from '../packages/coordinator/src/browser-shared-proxy.ts';
+import {
+  nativePlacement, nativeOccluded, syncNativeSlot, type EmbeddedBrowser,
+} from '../packages/workbench/src/lib-browser-native.ts';
+
+test('CDP accepts only an explicit local HTTP origin', () => {
+  for (const host of ['127.0.0.1', 'localhost']) assert.equal(nativeCdpPort('http://' + host + ':9222'), 9222);
+  for (const value of ['https://localhost:9222', 'http://localhost', 'http://127.1:9222', 'http://localhost:0',
+    'http://localhost:65536', 'http://localhost:9222/redirect', 'http://localhost:9222@example.org',
+    'ws://127.0.0.1:9222', 'http://example.org:9222', 'http://localhost.example.org:9222', 'http://[::1]:9222'])
+    assert.throws(() => nativeCdpPort(value), { code: 'SCOPE_DENIED' });
+});
+
+test('native slot follows fractional CSS geometry, coalesces updates and hides for overlays', () => {
+  const calls: unknown[] = [];
+  const sync = syncNativeSlot({
+    setBounds: async (...args: unknown[]) => { calls.push(args); },
+    setVisible: async (...args: unknown[]) => { calls.push(args); },
+  } as EmbeddedBrowser, 'tab', () => assert.fail());
+  const rect = nativePlacement({ x: 375.5, y: 45, width: 640, height: 800 }, 1000, 700);
+  assert.deepEqual(rect, { x: 375.5, y: 45, width: 624.5, height: 655 });
+  let menu = false;
+  const doc = {
+    hidden: false,
+    querySelectorAll(selector: string) {
+      for (const token of ['dialog', 'modal-backdrop', 'browser-settings-popover', 'data-native-browser-occluded'])
+        assert.ok(selector.includes(token));
+      return [{ getClientRects: () => [rect], checkVisibility: () => menu }];
+    },
+  };
+  const update = () => sync(nativeOccluded(doc as unknown as Document) ? null : rect);
+  update(); update();
+  menu = true; update(); update();
+  menu = false; update();
+  doc.hidden = true; update();
+  const split = { ...rect, width: 360 };
+  sync(split);
+  sync(null);
+  assert.deepEqual(calls, [['tab', rect, true], ['tab', false], ['tab', true], ['tab', false], ['tab', split, true], ['tab', false]]);
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<T>((accept, decline) => { resolve = accept; reject = decline; });
+  return { promise, resolve, reject };
+}
+
+async function targetId(page: Page) {
+  const session = await page.context().newCDPSession(page);
+  try { return (await session.send('Target.getTargetInfo')).targetInfo.targetId; }
+  finally { await session.detach(); }
+}
+
+test('native proxy rejects loopback and cannot switch to a service tenant', async t => {
+  const proxy = await SharedBrowserProxy.open();
+  t.after(() => proxy.close());
+  const { proxy_url, network } = await proxy.registerNative();
+  const service = proxy.registerContext({ mode: 'service', serviceOrigin: 'http://127.0.0.1:8080' });
+  const credentials = Buffer.from(service.settings.username + ':' + service.settings.password).toString('base64');
+  const status = await new Promise<number | undefined>((resolve, reject) => {
+    request(proxy_url, { path: 'http://127.0.0.1:8080/', headers: { 'Proxy-Authorization': 'Basic ' + credentials } },
+      res => { res.resume(); resolve(res.statusCode); }).on('error', reject).end();
+  });
+  assert.equal(status, 502);
+  assert.equal(network.failure()?.code, 'SCOPE_DENIED');
+  network.unregister();
+  assert.equal(proxy.stats().activeContexts, 1);
+});
+
+const desktop = path.resolve(process.env.CARGO_TARGET_DIR ?? 'native/desktop/target', 'release', 'crossnode-desktop.exe');
+
+test('real Edge CDP binds two existing targets, preserves workers and popups and serves Agent tools',
+  { skip: process.platform !== 'win32' || !existsSync(desktop), timeout: 60000 }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'embedded-browser-'));
+    const oldRoot = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+    await mkdir('.crossnode', { recursive: true });
+    const stage = await mkdtemp(path.resolve('.crossnode', 'embedded-test-'));
+    const fixture = await createFixture(path.join(root, 'fixture'));
+    const host = await Host.open(fixture.config);
+    const db = new DatabaseSync(':memory:');
+    const browsers = new Browsers(new Artifacts(db), db, root);
+    let loopbackRequests = 0;
+    const server = createServer((req, res) => {
+      if (req.url === '/blocked') loopbackRequests++;
+      if (req.url === '/login') {
+        res.setHeader('Content-Type', 'text/html');
+        return res.end('<script>window.opener.postMessage("login-ok", "*"); onmessage=()=>{ window.opener.postMessage("ack", "*"); window.close() }</script>');
+      }
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<title>Embedded</title><h1>Native fixture</h1><button onclick="document.title=\'Clicked\'">Go</button>');
+    });
+    server.on('upgrade', (req, socket) => {
+      if (req.url === '/blocked') loopbackRequests++;
+      socket.destroy();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    const proxy = await SharedBrowserProxy.open({
+      upstream: { source: 'direct', forTarget: () => null },
+      resolver: async () => [{ address: '93.184.216.34', family: 4 }],
+      dial: async address => {
+        assert.equal(address, '93.184.216.34');
+        return new Promise<net.Socket>((resolve, reject) => {
+          const socket = net.connect(port, '127.0.0.1', () => resolve(socket));
+          socket.once('error', reject);
+        });
+      },
+    });
+    t.mock.method(SharedBrowserProxy, 'open', async () => proxy);
+    const project_id = host.config.workspace.id;
+    const target = { kind: 'conversation' as const, id: 'native-chat' };
+    const profile_id = browsers.profiles.ensureProjectProfile(project_id).id;
+    type Attachment = { cdp_url: string; target_hint: string };
+    const ready = deferred<Attachment[]>();
+    const finish = deferred<void>();
+    const popupClosed = deferred<void>();
+    let popupSeen = false;
+    const nonce = randomUUID();
+    const shell = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks).toString();
+      if (req.url === '/' + nonce) {
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<script>(' + (async function() {
+          const bridge = (window as unknown as { crossnodeDesktop: {
+            embeddedBrowser: EmbeddedBrowser; windowControls: { close(): Promise<void> };
+          } }).crossnodeDesktop;
+          try {
+            bridge.embeddedBrowser.onPopup(event => {
+              void fetch(location.pathname + '/popup', { method: 'POST', body: JSON.stringify(event) });
+            });
+            const inputs = await (await fetch(location.pathname + '/prepare')).json();
+            const tabs = [];
+            for (const input of inputs) {
+              const bounds = { x: input.browser_id === 'tab-a' ? 5 : 415, y: 50, width: 400, height: 380 };
+              tabs.push(await bridge.embeddedBrowser.ensure({ ...input, bounds }));
+              await bridge.embeddedBrowser.setBounds(input.browser_id, bounds, input.browser_id === 'tab-a');
+            }
+            await fetch(location.pathname + '/ready', { method: 'POST', body: JSON.stringify(tabs) });
+          } catch (error) {
+            await fetch(location.pathname + '/error', { method: 'POST', body: String(error) });
+          } finally {
+            await bridge.windowControls.close();
+          }
+        }).toString() + ')()</script>');
+        return;
+      }
+      if (req.url === '/' + nonce + '/root') {
+        process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = body;
+      } else if (req.url === '/' + nonce + '/prepare') {
+        const a = await browsers.prepareNative(host, target, 'tab-a', profile_id);
+        const b = await browsers.prepareNative(host, target, 'tab-b', profile_id);
+        assert.equal(a.user_data_dir, b.user_data_dir);
+        assert.equal(a.proxy_url, b.proxy_url);
+        res.end(JSON.stringify([a, b]));
+        return;
+      } else if (req.url === '/' + nonce + '/popup') {
+        const event = JSON.parse(body);
+        if (event.browser_id === 'tab-a') {
+          if (event.open && event.url.endsWith('/login')) popupSeen = true;
+          if (!event.open) popupClosed.resolve();
+        }
+      } else if (req.url === '/' + nonce + '/ready') {
+        ready.resolve(JSON.parse(body));
+        await finish.promise;
+      } else if (req.url === '/' + nonce + '/error') ready.reject(new Error(body));
+      res.end();
+    });
+    await new Promise<void>(resolve => shell.listen(0, '127.0.0.1', resolve));
+    const endpoint = 'http://127.0.0.1:' + (shell.address() as net.AddressInfo).port + '/' + nonce;
+    const entry = path.join(stage, 'fixture.mjs');
+    await writeFile(entry, [
+      'const desktop_launch = ' + JSON.stringify(endpoint),
+      'await fetch(desktop_launch + "/root", { method: "POST", body: process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT })',
+      'console.log(JSON.stringify({ desktop_launch }))',
+      'process.stdin.on("data", () => process.exit(0))',
+      'process.stdin.on("end", () => process.exit(0))',
+    ].join('\n'));
+    const child = spawn(desktop, ['--native-browser-test', '--config', entry, '--host-entry', entry], { windowsHide: true });
+    const exited = once(child, 'exit');
+    void exited.then(() => ready.reject(new Error('Desktop fixture exited before binding.')));
+    t.after(async () => {
+      const profileRoot = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+      if (oldRoot === undefined) delete process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+      else process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = oldRoot;
+      await browsers.closeAll();
+      finish.resolve();
+      const timer = setTimeout(() => child.kill(), 5000);
+      await exited;
+      clearTimeout(timer);
+      shell.close();
+      server.closeAllConnections();
+      server.close();
+      await host.close();
+      db.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+      await rm(stage, { recursive: true, force: true });
+      if (profileRoot && path.dirname(path.dirname(profileRoot)) === path.resolve('.crossnode') &&
+          /^native-browser-test-[a-f0-9]{32}$/.test(path.basename(path.dirname(profileRoot))))
+        await rm(path.dirname(profileRoot), { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+    });
+    const [first, second] = await ready.promise;
+    assert.equal(first.cdp_url, second.cdp_url);
+    assert.notEqual(first.target_hint, second.target_hint);
+    const options = { channel: 'msedge' as const, url: 'http://fixture.example.test/', navigation_mode: 'public_web' as const,
+      profile_id, width: 800, height: 600, native_target: { project_id, target }, initial_snapshot: false };
+    const attach = (id: string, native: Attachment) => browsers.create(host, { ...options, id, native });
+    await assert.rejects(attach('tab-a', { ...first, cdp_url: 'http://example.org:9222' }), { code: 'SCOPE_DENIED' });
+    await attach('tab-a', first);
+    await attach('tab-b', second);
+    const surface = browsers.live.get('tab-a')!;
+    assert.equal(await targetId(surface.page), first.target_hint);
+    assert.equal(await surface.page.evaluate(() => '__TAURI_INTERNALS__' in window), false);
+    assert.equal(surface.context, browsers.live.get('tab-b')!.context);
+    assert.equal(surface.context, surface.browser.contexts()[0]);
+    assert.equal(surface.browser.contexts().length, 1);
+    assert.equal(surface.context.pages().length, 2);
+    assert.equal(browsers.list(host)[0]?.presentation, 'native');
+    const unsubscribe = await browsers.subscribeFrames(host, 'tab-a', () => assert.fail('unexpected frame'));
+    assert.equal(browsers.liveState(host, 'tab-a').streaming, false);
+    await unsubscribe();
+    const actor = { session_id: 'fixture-agent' };
+    const snapshot = await browsers.snapshot(host, 'tab-a', {}, actor);
+    assert.match(snapshot.text, /Native fixture/);
+    assert.equal((await browsers.evaluate(host, 'tab-a', { expression: 'document.title' }, actor)).value, 'Embedded');
+    await browsers.action(host, 'tab-a', { action: 'click', selector: 'button' }, {}, actor);
+    assert.equal(await surface.page.title(), 'Clicked');
+    const shot = await browsers.screenshot(host, 'tab-a', actor);
+    assert.ok(shot.bytes > 0);
+    await surface.page.evaluate(() => {
+      window.addEventListener('message', event => {
+        document.title = event.data;
+        if (event.data === 'login-ok') (event.source as Window).postMessage('finish', event.origin);
+      });
+      window.open('http://fixture.example.test/login');
+    });
+    await surface.page.waitForFunction(() => document.title === 'ack', undefined, { timeout: 5000, polling: 50 });
+    await popupClosed.promise;
+    assert.equal(popupSeen, true);
+    await surface.page.evaluate(async origin => {
+      await fetch(origin, { mode: 'no-cors' }).catch(() => {});
+      await new Promise<void>(resolve => {
+        const socket = new WebSocket(origin.replace('http:', 'ws:'));
+        socket.onerror = () => resolve();
+        socket.onclose = () => resolve();
+        setTimeout(() => { socket.close(); resolve(); }, 1000);
+      });
+    }, 'http://127.0.0.1:' + port + '/blocked');
+    assert.equal(loopbackRequests, 0);
+    const secure = 'https://fixture.example.test/worker-test';
+    await surface.page.route(secure, route => route.fulfill({ contentType: 'text/html', body: '<title>Worker test</title>' }));
+    await surface.page.goto(secure);
+    assert.equal(await surface.page.evaluate(() =>
+      typeof navigator.serviceWorker?.register === 'function' &&
+      navigator.serviceWorker.register.toString().includes('[native code]')), true);
+    const next = await browsers.navigate(host, 'tab-a', 'http://fixture.example.test/next', {}, actor);
+    assert.equal(next.title, 'Embedded');
+    assert.equal((await browsers.releaseAgent(host, 'tab-a', actor.session_id)).controller_session_id, null);
+    const owner = await browsers.takeControl(host, 'tab-a', 'viewer', true);
+    await assert.rejects(browsers.evaluate(host, 'tab-a', { expression: 'document.title' }, actor), {code:'BROWSER_OWNER_CONTROLLED'});
+    assert.equal((await browsers.returnControl(host, 'tab-a', 'viewer', owner.control_epoch)).mode, 'agent');
+    await browsers.close(host, 'tab-a');
+    assert.equal(surface.browser.isConnected(), true);
+    assert.match((await browsers.snapshot(host, 'tab-b', {}, actor)).text, /Native fixture/);
+    assert.equal(await browsers.live.get('tab-b')!.page.title(), 'Embedded');
+    assert.equal(proxy.stats().activeContexts, 1);
+    await browsers.close(host, 'tab-b');
+    assert.equal(proxy.stats().activeContexts, 0);
+  });

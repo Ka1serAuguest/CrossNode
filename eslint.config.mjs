@@ -74,6 +74,11 @@ export default [
     ignores: ['**/dist/**', '**/node_modules/**', '**/generated/**', '**/target/**', '**/*.d.ts'],
   },
   {
+    files: ['tests/**/*.test.ts'],
+    languageOptions: makeLanguageOptions(false),
+    rules: coreCorrectnessRules,
+  },
+  {
     files: ['packages/workbench/src/**/*.ts'],
     languageOptions: makeLanguageOptions(false),
     plugins: { 'react-hooks': reactHooks },

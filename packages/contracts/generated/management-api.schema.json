@@ -33,6 +33,7 @@
           "task_browsers.web_ai_profile.status",
           "task_browsers.web_ai_profile.reset",
           "task_browsers.confirm_send",
+          "task_browsers.prepare_native",
           "task_browsers.open",
           "task_browsers.open_file",
           "task_browsers.prewarm",
@@ -1109,6 +1110,65 @@
       ],
       "additionalProperties": false
     },
+    "task_browsers.prepare_native": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "conversation",
+                "team_conversation"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "profile_mode": {
+          "type": "string",
+          "enum": [
+            "named",
+            "project",
+            "ephemeral"
+          ]
+        },
+        "profile_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "project_id",
+        "target",
+        "id",
+        "url"
+      ],
+      "additionalProperties": false
+    },
     "task_browsers.open": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -1141,6 +1201,24 @@
         "id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "native": {
+          "type": "object",
+          "properties": {
+            "cdp_url": {
+              "type": "string",
+              "maxLength": 64
+            },
+            "target_hint": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+            }
+          },
+          "required": [
+            "cdp_url",
+            "target_hint"
+          ],
+          "additionalProperties": false
         },
         "service_id": {
           "type": "string",

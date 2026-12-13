@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-embedded-browser-reload"
+description = "Enables the embedded_browser_reload command without any pre-configured scope."
+commands.allow = ["embedded_browser_reload"]
+
+[[permission]]
+identifier = "deny-embedded-browser-reload"
+description = "Denies the embedded_browser_reload command without any pre-configured scope."
+commands.deny = ["embedded_browser_reload"]

@@ -36,7 +36,7 @@ fn destroy_viewer(app:&tauri::AppHandle){
     let viewer=app.try_state::<ShellWindows>().and_then(|registry|registry.0.lock().ok().and_then(|mut all|all.remove(VIEWER)));
     if let Some(viewer)=viewer{let _=viewer.destroy();}
 }
-fn owner_shell(app:&tauri::AppHandle,webview:&tauri::Webview,label:&str)->Result<WebviewWindow,String>{
+pub(crate) fn owner_shell(app:&tauri::AppHandle,webview:&tauri::Webview,label:&str)->Result<WebviewWindow,String>{
     let dock=app.state::<BrowserDock>();
     if webview.label()!=label || webview.window().label()!=label || webview.url().map_err(error)?.origin()!=dock.owner_url.origin(){return Err("DESKTOP_BROWSER_SCOPE_DENIED".into());}
     shell_window(app,label).ok_or_else(||"DESKTOP_WINDOW_CLOSED".into())

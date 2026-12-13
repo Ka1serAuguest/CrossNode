@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-embedded-browser-set-bounds"
+description = "Enables the embedded_browser_set_bounds command without any pre-configured scope."
+commands.allow = ["embedded_browser_set_bounds"]
+
+[[permission]]
+identifier = "deny-embedded-browser-set-bounds"
+description = "Denies the embedded_browser_set_bounds command without any pre-configured scope."
+commands.deny = ["embedded_browser_set_bounds"]

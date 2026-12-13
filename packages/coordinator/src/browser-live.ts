@@ -329,6 +329,8 @@ export class BrowserLive {
   private verificationProbe?: Promise<void>;
   private leaseTimer: ReturnType<typeof setInterval>;
 
+  readonly embedded: boolean;
+
   constructor(
     page: Page,
     browserId: string,
@@ -340,7 +342,9 @@ export class BrowserLive {
     onNewWindow?: (request: NewWindowRequest) => unknown,
     displayOrigin?: string,
     previous?: BrowserLiveState,
+    embedded = false,
   ) {
+    this.embedded = embedded;
     // A restored tab keeps its ID. Fence all observations and input from the prior page.
     if (previous) {
       this.controlEpoch = previous.control_epoch + 1;
@@ -897,7 +901,7 @@ export class BrowserLive {
       watchers: this.viewers.size,
       closed: this.closed,
       navigation_mode: this.navigationMode,
-      presentation: 'stream',
+      presentation: this.embedded ? 'native' : 'stream',
       native_focused: false,
       can_go_back: this.canGoBack,
       can_go_forward: this.canGoForward,
@@ -1400,7 +1404,7 @@ export class BrowserLive {
 
   private renewOwner() {
     const holding = this.keys.size > 0 || this.buttons.size > 0;
-    this.ownerExpires = Date.now() + (this.automaticOwner && !holding
+    this.ownerExpires = Date.now() + (this.automaticOwner && !holding && !this.embedded
       ? AUTOMATIC_OWNER_IDLE_MS : OWNER_LEASE_MS);
   }
 
@@ -2127,7 +2131,7 @@ export class BrowserLive {
     const next = this.streamTransition
       .catch(() => {})
       .then(async () => {
-        const wanted = !this.closed && this.viewers.size > 0;
+        const wanted = !this.embedded && !this.closed && this.viewers.size > 0;
         if (wanted === this.streamRunning) return;
         if (!wanted) {
           this.streamRunning = false;

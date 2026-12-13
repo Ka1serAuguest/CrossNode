@@ -14,6 +14,8 @@ import {
   type TaskBrowserTool,
 } from './lib-task-browser-pref.ts';
 import { Icon } from './ui-icons.tsx';
+import { embeddedBrowser } from './lib-browser-native.ts';
+import { NativeEmbeddedBrowser, prepareEmbeddedBrowser } from './ui-browser-native.tsx';
 import type { TaskBrowserBase, TaskBrowserTarget } from './ui-browser-live.tsx';
 import { browserAddress } from './lib-browser-input.ts';
 import {
@@ -1043,8 +1045,7 @@ export function TaskBrowserWorkspace({
   const closeFeedback=closeIds.map(id=>closingFor(id)).filter((value):value is BrowserClose=>!!value&&value.phase!=='confirmed');
   const current = activeTabs.find((tab) => tab.browser_id === selected);
   const currentPending = !current ? pendingOpens.find((item) => item.id === selected) : undefined;
-  // Every tab renders the unified streamed LiveBrowser (the WebView2 native presentation is retired).
-  const BrowserContents = LiveBrowser;
+  const [fallbackTab, setFallbackTab] = useState('');
   const runningServices = list?.services.filter((service) => service.status === 'running') ?? [];
   const run = async (name: string, work: () => Promise<unknown>) => {
     if (busy) return;
@@ -1676,11 +1677,27 @@ export function TaskBrowserWorkspace({
     void (async () => {
       try {
         const panel = panelRef.current;
-        const tab = await mutate(
+        const bridge = embeddedBrowser();
+        let native: Awaited<ReturnType<typeof prepareEmbeddedBrowser>> | undefined;
+        if (bridge && !viewer && 'url' in source && !isLocalOrService) {
+          try {
+            native = await prepareEmbeddedBrowser(base, id, source);
+          } catch {
+            await bridge.close(id).catch(() => {});
+            setFallbackTab(id);
+          }
+          if (cancelledOpenIds.current.has(id) || !alive.current || currentScope.current !== scopeAtStart) {
+            startedBackendOpenIds.current.delete(id);
+            await bridge.close(id).catch(() => {});
+            return;
+          }
+        }
+        const open = (browserId: string, attachment?: typeof native) => mutate(
           'task_browsers.open',
           {
             ...base,
-            id,
+            id: browserId,
+            ...(attachment ? { native: attachment } : {}),
             ...source,
             width: Math.max(320, Math.min(1600, Math.round(panel?.clientWidth ?? 900))),
             height: Math.max(240, Math.min(1200, Math.round((panel?.clientHeight ?? 900) - 176))),
@@ -1689,6 +1706,15 @@ export function TaskBrowserWorkspace({
           tr('打开任务浏览器', 'Open task browser'),
           { project_id: projectId },
         );
+        const tab = await open(id, native).catch(async failure => {
+          if (!native || !bridge) throw failure;
+          if (toApiError(failure).code !== 'NATIVE_ATTACH_FAILED') throw failure;
+          await bridge.close(id).catch(() => {});
+          if (cancelledOpenIds.current.has(id)) throw failure;
+          const retryId = newId('task-browser');
+          setFallbackTab(retryId);
+          return open(retryId);
+        });
         startedBackendOpenIds.current.delete(id);
         if (!alive.current || currentScope.current !== scopeAtStart) return;
         updatePendingOpens((previous) => previous.filter((item) => item.id !== id));
@@ -1814,6 +1840,7 @@ export function TaskBrowserWorkspace({
     void (async()=>{
       try{
         await mutate('task_browsers.close',{...base,browser_id:browserId},tr('关闭任务浏览器','Close task browser'),{project_id:projectId});
+        if (tab.state?.presentation === 'native') await embeddedBrowser()?.close(browserId).catch(() => {});
         browserCloses.set({...browserCloses.get(),[key]:{scope:preferenceKey,browserId,title:tab.title,phase:'confirmed'}});
         if(alive.current&&currentScope.current===preferenceKey)setList(previous=>{
           if(!previous)return previous;
@@ -2212,6 +2239,9 @@ export function TaskBrowserWorkspace({
             onOpen={site => create({ url: site.url, ...webAiHubOpenParams(site) }, { revealImmediately: true })}
             urlOpen={urlTab === selected} onToggleUrl={() => setUrlTab(urlTab === selected ? null : selected)}
             onReload={() => void reload()} />}
+          {fallbackTab && fallbackTab === selected && <div className="task-browser-list-error" role="status">
+            {tr('内嵌视图暂不可用，已切换到实时画面。', 'Embedded view unavailable. Using live streaming.')}
+          </div>}
           {closeFeedback.length?<div className="task-browser-list-error" aria-live="polite">{closeFeedback.map(item=><div key={item.browserId} data-browser-close={item.browserId} data-close-phase={item.phase}>
             <span>{item.phase==='pending'?tr('正在关闭：','Closing: '):item.phase==='unknown'?tr('关闭结果未确认：','Close outcome unconfirmed: '):tr('关闭失败：','Close failed: ')}{item.title||list?.tabs.find(tab=>tab.browser_id===item.browserId)?.title||tr('网页','Web page')}</span>
             {item.error?<ErrorNote error={item.error}/>:null}
@@ -2464,7 +2494,9 @@ export function TaskBrowserWorkspace({
             })()
           ) : current ? (
             <div className="browser-stage-views" data-count={shownTabs.length}>
-              {shownTabs.map(tab => (
+              {shownTabs.map(tab => {
+                const BrowserContents = tab.state?.presentation === 'native' && embeddedBrowser() ? NativeEmbeddedBrowser : LiveBrowser;
+                return (
                 <BrowserContents key={tab.browser_id} base={base} browserId={tab.browser_id}
             active={browserVisible}
             stageAppMode={webAiAppWindow(tab.url) ? list?.app_mode ?? true : undefined}
@@ -2480,7 +2512,8 @@ export function TaskBrowserWorkspace({
             onOpenTerminal={() => openTerminalForPreview(tab.preview)}
             onOpenPublicTab={(url) => create({ url }, { revealImmediately: true })}
             opening={openingCount > 0 && selected === tab.browser_id} />
-              ))}
+                );
+              })}
             </div>
           ) : null}
           </>:null}

@@ -6,7 +6,7 @@
  * policy selection, socket limits and revocation.
  */
 import http from 'node:http';
-import type { Socket } from 'node:net';
+import { createServer, type Socket } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { fail } from '../../contracts/src/index.ts';
@@ -160,6 +160,9 @@ export class SharedBrowserProxy {
   private server: http.Server;
   private contexts = new Map<string, ContextEntry>();
   private sockets = new Set<Socket>();
+  private nativeProbes = new Map<ContextEntry, { url: string; seen: boolean }>();
+  private nativeSockets = new WeakMap<Socket, ContextEntry>();
+  private nativeListeners = new Map<string, ReturnType<typeof createServer>>();
   private owners = new WeakMap<Socket, ContextEntry>();
   private dns = new Map<string, { until: number; addresses: Array<{ address: string; family: number }> }>();
   private options: SharedBrowserProxyOptions;
@@ -219,6 +222,36 @@ export class SharedBrowserProxy {
     proxy.port = (proxy.server.address() as { port: number }).port;
     proxy.server.unref();
     return proxy;
+  }
+
+  // WebView2 cannot pass per-context proxy credentials through --proxy-server.
+  // Bind the accepted socket to a public-only tenant before HTTP parsing. This
+  // listener cannot select a service tenant, even with a Proxy-Authorization header.
+  async registerNative() {
+    const network = this.registerContext({ mode: 'public_web' });
+    const entry = this.contexts.get(network.token)!;
+    const probe = { url: 'http://' + randomBytes(16).toString('hex') + '.invalid/', seen: false };
+    this.nativeProbes.set(entry, probe);
+    const listener = createServer(socket => {
+      if (entry.closed) return socket.destroy();
+      this.nativeSockets.set(socket, entry);
+      this.server.emit('connection', socket);
+    });
+    this.nativeListeners.set(network.token, listener);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        listener.once('error', reject);
+        listener.listen(0, '127.0.0.1', () => resolve());
+      });
+      listener.unref();
+      const address = listener.address();
+      if (!address || typeof address === 'string' || entry.closed)
+        fail('BROWSER_CLOSED', 'Native proxy unavailable.');
+      return { network, proxy_url: 'http://127.0.0.1:' + address.port, probe };
+    } catch (error) {
+      network.unregister();
+      throw error;
+    }
   }
 
   registerContext(policy: SharedProxyContextPolicy): SharedProxyRegistration {
@@ -300,6 +333,9 @@ export class SharedBrowserProxy {
   private unregister(token: string) {
     const entry = this.contexts.get(token);
     if (!entry) return;
+    this.nativeProbes.delete(entry);
+    this.nativeListeners.get(token)?.close();
+    this.nativeListeners.delete(token);
     this.contexts.delete(token);
     entry.closed = true;
     for (const socket of entry.sockets.keys()) socket.destroy();
@@ -397,8 +433,8 @@ export class SharedBrowserProxy {
     forward: (engine: Engine) => void,
     reject: (status: number) => void,
   ) {
-    const entry = this.authenticate(req.headers['proxy-authorization']);
-    if (!entry) return reject(407);
+    const entry = this.nativeSockets.get(client) ?? this.authenticate(req.headers['proxy-authorization']);
+    if (!entry || entry.closed) return reject(407);
     const owner = this.owners.get(client);
     // A connection belongs to one tenant for its whole life.
     if (owner && owner !== entry) return void client.destroy();
@@ -408,6 +444,11 @@ export class SharedBrowserProxy {
       entry.sockets.set(client, null);
     }
     const value = req.url ?? '';
+    const probe = this.nativeProbes.get(entry);
+    if (kind === 'http' && probe && value === probe.url) {
+      probe.seen = true;
+      return reject(204);
+    }
     const blocked = (error: unknown) => {
       if (!isPolicyRejection(error)) return;
       try {

@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import { CrossnodeError, type Grant } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { Host } from '../../p0-host/src/host.ts';
+import { nativeCdpPort, type NativeAttachment } from './browser-embedded.ts';
 import type { Browsers } from './browsers.ts';
 import type { Services } from './services.ts';
 import type { BrowserTaskTarget } from './task-browser-contracts.ts';
@@ -652,6 +653,7 @@ export class TaskBrowsers {
     if (typeof this.browsers.closeProfile === 'function') {
       await this.browsers.closeProfile(record.id).catch(() => {});
     }
+    await this.browsers.embedded?.forget(record.id);
     await rm(record.user_data_dir, { recursive: true, force: true }).catch(() => {});
     return {
       reset: true,
@@ -893,11 +895,21 @@ export class TaskBrowsers {
     if (p.profile_mode === 'named' && record.scope !== 'named') fail('INVALID_REQUEST', 'Expected a named profile.');
     return record.id;
   }
+  async prepareNative(host: Host, target: BrowserTaskTarget, p: {
+    id: string; url: string; profile_mode?: 'named' | 'project' | 'ephemeral'; profile_id?: string;
+  }) {
+    this.assertTarget(host, target);
+    publicBrowserTarget(p.url);
+    if (this.db.prepare('SELECT 1 FROM task_browser_tabs WHERE browser_id=?').get(p.id))
+      fail('VERSION_CONFLICT', 'Browser ID already exists.');
+    return this.browsers.prepareNative(host, target, p.id, this.resolveProfile(host, p));
+  }
   async open(
     host: Host,
     target: BrowserTaskTarget,
     p: {
       id: string;
+      native?: NativeAttachment;
       service_id?: string;
       url?: string;
       width?: number;
@@ -927,6 +939,7 @@ export class TaskBrowsers {
     target: BrowserTaskTarget,
     p: {
       id: string;
+      native?: NativeAttachment;
       service_id?: string;
       url?: string;
       width?: number;
@@ -943,6 +956,12 @@ export class TaskBrowsers {
     terminalOrigin?: TerminalPreviewOrigin,
   ): Promise<ReturnType<TaskBrowsers['tab']>> {
     this.assertTarget(host, target);
+    if (p.native) {
+      nativeCdpPort(p.native.cdp_url);
+      publicBrowserTarget(p.url ?? '');
+      if (p.service_id || localPreview || ownerPreview || terminalOrigin)
+        fail('SCOPE_DENIED', 'Embedded browsers are restricted to public websites.');
+    }
     if (isFileUrl(p.url) && (!p.service_id || p.service_id === PUBLIC_WEB_SERVICE_ID)) {
       const scopeKey = this.filePreviewScopeKey(host, target);
       if (host.closed || this.settings(host, target)?.enabled === false) {
@@ -1021,6 +1040,7 @@ export class TaskBrowsers {
           host.config.workspace.id,
           target,
           serviceId,
+          ...(p.native ? ['native', p.native.target_hint] : []),
           ...(profileId ? ['profile', profileId] : []),
           localPreview?.file_url ?? url.href,
           p.width ?? 1280,
@@ -1129,6 +1149,7 @@ export class TaskBrowsers {
         ...(profileId ? { profile_id: profileId } : {}),
         ...(p.profile_mode ? { profile_mode: p.profile_mode } : {}),
         ...(terminalOrigin?.forwarded ? { display_origin: terminalOrigin.original_origin } : {}),
+        ...(p.native ? { native: p.native } : {}),
         native_target: { project_id: host.config.workspace.id, target },
         ...(p.initial_snapshot === false ? { initial_snapshot: false } : {}),
         ...(previewScopeKey && localPreview

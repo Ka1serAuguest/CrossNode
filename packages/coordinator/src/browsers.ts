@@ -10,6 +10,7 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { EmbeddedBrowsers, nativeCdpPort, type NativeAttachment } from './browser-embedded.ts';
 import { BrowserLive } from './browser-live.ts';
 import type {
   BrowserActor,
@@ -154,6 +155,7 @@ export interface BrowserCreateOptions {
   profile_id?: string;
   /** Logical origin shown and persisted in redacted history when runtime traffic uses a temporary forward port. */
   display_origin?: string;
+  native?: NativeAttachment;
   native_target?: { project_id: string; target: { kind: 'conversation' | 'team_conversation'; id: string } };
   /** Whether to capture an initial page snapshot after initial commit. Defaults to true. */
   initial_snapshot?: boolean;
@@ -251,6 +253,16 @@ export class Browsers {
   private sharedProxyPromise?: Promise<SharedBrowserProxy>;
   private sharedProxy?: SharedBrowserProxy;
   private daemonPool?: BrowserDaemonPool;
+  readonly embedded = new EmbeddedBrowsers();
+
+  async prepareNative(host: Host, target: NonNullable<BrowserCreateOptions['native_target']>['target'], id: string, profileId: string | null) {
+    if (this.closing || host.closed) fail('CANCELLED', 'Browser owner is closing.');
+    if (this.db.prepare('SELECT 1 FROM browser_instances WHERE id=?').get(id))
+      fail('VERSION_CONFLICT', 'Browser ID already exists.');
+    const { proxy } = await this.ensureSharedInfra();
+    return this.embedded.prepare(proxy, JSON.stringify([host.config.workspace.id, target.kind, target.id]), id, profileId);
+  }
+
   private guardedProfiles = new WeakSet<BrowserContext>();
   artifacts: Artifacts;
   db: DatabaseSync;
@@ -910,6 +922,11 @@ export class Browsers {
       );
     if (this.live.size + this.creating.size >= 24) fail('BUSY', 'Twenty-four browser pages are already running or starting.');
     const mode = p.navigation_mode ?? 'service';
+    if (p.native) {
+      nativeCdpPort(p.native.cdp_url);
+      if (mode !== 'public_web' || !p.native_target || p.native_target.project_id !== host.config.workspace.id)
+        fail('SCOPE_DENIED', 'Embedded browser requires a public task tab.');
+    } else this.embedded.cancel(p.id);
     const origin = (mode === 'public_web' ? publicBrowserTarget(p.url) : new URL(p.url)).origin;
     const createdAt = new Date().toISOString();
     if (p.profile_mode === 'ephemeral' && p.profile_id) {
@@ -981,9 +998,22 @@ export class Browsers {
     };
     signal.addEventListener('abort', abortBrowser, { once: true });
     try {
-      const claimed = usePersistent ? null : await this.claimStandby(host, p, signal, current, beforeNavigate);
+      const claimed = p.native || usePersistent ? null : await this.claimStandby(host, p, signal, current, beforeNavigate);
       let context: BrowserContext, page: Page;
-      if (claimed) {
+      if (p.native) {
+        const { project_id, target } = p.native_target!;
+        const scope = JSON.stringify([project_id, target.kind, target.id]);
+        const lease = await this.embedded.attach(scope, p.id, resolvedProfile?.id ?? null, p.native);
+        browser = lease.browser;
+        context = lease.context;
+        page = lease.page;
+        daemonRelease = lease.release;
+        sharedProxyReg = lease.network;
+        persistentContext = true;
+        current();
+        this.db.prepare("UPDATE browser_instances SET presentation='native' WHERE id=?").run(p.id);
+        await sharedProxyReg.resolve(new URL(p.url).hostname);
+      } else if (claimed) {
         network = claimed.network;
         browser = claimed.browser;
         context = claimed.context;
@@ -1096,7 +1126,8 @@ export class Browsers {
         ax,
         observer,
         interaction: new BrowserLive(page, p.id, origin, (kind, data) => this.event(surface, kind, data), mode,
-          failureProbe, undefined, (request) => this.onNewWindow?.(p.id, request), p.display_origin),
+          failureProbe, undefined, p.native ? undefined : (request) => this.onNewWindow?.(p.id, request), p.display_origin,
+          undefined, Boolean(p.native)),
         events: [],
         sequence: 0,
       };
@@ -1104,6 +1135,9 @@ export class Browsers {
       interaction.setNavigationHook(() => surface.ax.clearForNavigation());
       if (claimed) {
         claimed.claimedSurface = surface;
+      } else if (p.native) {
+        // WebView2 owns the profile, service workers and NewWindowRequested deferrals.
+        this.event(surface, 'browser.embedded', { presentation: 'native' });
       } else if (persistentContext) {
         // Page routes take precedence, but never see the first request of a popup.
         // Deny requests without a managed page route, once per shared profile.
@@ -2149,7 +2183,7 @@ export class Browsers {
       ax: surface.ax,
       observer: surface.observer,
       network: surface.network,
-      sharedProxyReg: surface.isolated_profile ? surface.sharedProxyReg : undefined,
+      sharedProxyReg: surface.isolated_profile && !surface.interaction.embedded ? surface.sharedProxyReg : undefined,
       cleanupListeners: surface.cleanupListeners,
     });
     return { closed: true };
@@ -2220,6 +2254,7 @@ export class Browsers {
     return (this.closing ??= this.closeAllOwned().finally(() => { this.closing = undefined; }));
   }
   private async closeAllOwned() {
+    this.embedded.close();
     const standbyDiscard = this.discardStandby();
     const creating = [...this.creating.values()];
     for (const pending of creating) pending.abort.abort();
@@ -2237,7 +2272,7 @@ export class Browsers {
           ax: surface.ax,
           observer: surface.observer,
           network: surface.network,
-          sharedProxyReg: surface.isolated_profile ? surface.sharedProxyReg : undefined,
+          sharedProxyReg: surface.isolated_profile && !surface.interaction.embedded ? surface.sharedProxyReg : undefined,
           cleanupListeners: surface.cleanupListeners,
         }),
       );

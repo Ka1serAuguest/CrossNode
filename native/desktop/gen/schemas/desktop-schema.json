@@ -189,6 +189,66 @@
           "markdownDescription": "Enables the close_browser_viewer command without any pre-configured scope."
         },
         {
+          "description": "Enables the embedded_browser_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-close",
+          "markdownDescription": "Enables the embedded_browser_close command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_close_popup command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-close-popup",
+          "markdownDescription": "Enables the embedded_browser_close_popup command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_ensure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-ensure",
+          "markdownDescription": "Enables the embedded_browser_ensure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_go_back command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-go-back",
+          "markdownDescription": "Enables the embedded_browser_go_back command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_go_forward command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-go-forward",
+          "markdownDescription": "Enables the embedded_browser_go_forward command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_navigate command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-navigate",
+          "markdownDescription": "Enables the embedded_browser_navigate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_reload command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-reload",
+          "markdownDescription": "Enables the embedded_browser_reload command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_set_bounds command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-set-bounds",
+          "markdownDescription": "Enables the embedded_browser_set_bounds command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_set_visible command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-set-visible",
+          "markdownDescription": "Enables the embedded_browser_set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-stop",
+          "markdownDescription": "Enables the embedded_browser_stop command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_browser_dock command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-browser-dock",
@@ -247,6 +307,66 @@
           "type": "string",
           "const": "deny-close-browser-viewer",
           "markdownDescription": "Denies the close_browser_viewer command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_close command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-close",
+          "markdownDescription": "Denies the embedded_browser_close command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_close_popup command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-close-popup",
+          "markdownDescription": "Denies the embedded_browser_close_popup command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_ensure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-ensure",
+          "markdownDescription": "Denies the embedded_browser_ensure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_go_back command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-go-back",
+          "markdownDescription": "Denies the embedded_browser_go_back command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_go_forward command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-go-forward",
+          "markdownDescription": "Denies the embedded_browser_go_forward command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_navigate command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-navigate",
+          "markdownDescription": "Denies the embedded_browser_navigate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_reload command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-reload",
+          "markdownDescription": "Denies the embedded_browser_reload command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_set_bounds command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-set-bounds",
+          "markdownDescription": "Denies the embedded_browser_set_bounds command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_set_visible command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-set-visible",
+          "markdownDescription": "Denies the embedded_browser_set_visible command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-stop",
+          "markdownDescription": "Denies the embedded_browser_stop command without any pre-configured scope."
         },
         {
           "description": "Denies the get_browser_dock command without any pre-configured scope.",
