@@ -20,6 +20,7 @@ import {
   hubProfileRecord,
   inspectWebAiHubProfile,
   listWebAiRecipes,
+  matchWebAiSiteKey,
   upsertWebAiRecipe,
   webAiRecipe,
 } from './browser-web-ai-hub.ts';
@@ -226,6 +227,28 @@ export class TaskBrowsers {
       const target={kind:'conversation' as const,id:String(ordinary.id)};
       this.assertTarget(host,target);
       return target;
+    }
+    const swarmTables = this.db
+      .prepare(
+        "SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('swarm_member_sessions','swarms')",
+      )
+      .get() as { n?: number } | undefined;
+    if (Number(swarmTables?.n ?? 0) === 2) {
+      const swarmRow = this.db
+        .prepare(
+          `SELECT sw.host_conversation_id AS id
+           FROM swarm_member_sessions sms
+           JOIN swarms sw ON sw.id = sms.swarm_id
+           JOIN conversations c ON c.id = sw.host_conversation_id
+           WHERE sms.session_id = ? AND sw.project_id = ? AND c.project_id = ? AND c.deleted_at IS NULL
+           ORDER BY sms.rowid DESC LIMIT 1`,
+        )
+        .get(grant.session_id, host.config.workspace.id, host.config.workspace.id);
+      if (swarmRow?.id) {
+        const target = { kind: 'conversation' as const, id: String(swarmRow.id) };
+        this.assertTarget(host, target);
+        return target;
+      }
     }
     return null;
   }
@@ -1741,6 +1764,7 @@ export class TaskBrowsers {
         (tab) => tab.active && this.canAccess(host, grant, tab.browser_id),
       );
       const desiredOrigin = args.url ? (() => { try { return new URL(args.url).origin; } catch { return null; } })() : null;
+      const desiredWebAiSite = args.url ? matchWebAiSiteKey(args.url) : undefined;
       const reusable = existingTabs.find((tab) => {
         const metaRow = this.db
           .prepare('SELECT profile_id, owner_session_id FROM task_browser_tabs WHERE browser_id=?')
@@ -1754,7 +1778,10 @@ export class TaskBrowsers {
         if (args.service_id && args.service_id !== PUBLIC_WEB_SERVICE_ID) {
           return tab.service_id === args.service_id;
         }
-        return desiredOrigin && tab.url && (() => { try { return new URL(tab.url).origin === desiredOrigin; } catch { return false; } })();
+        return Boolean(
+          (desiredOrigin && tab.url && (() => { try { return new URL(tab.url).origin === desiredOrigin; } catch { return false; } })()) ||
+          (desiredWebAiSite !== undefined && tab.url && matchWebAiSiteKey(tab.url) === desiredWebAiSite),
+        );
       });
       if (reusable) return reusable;
     }

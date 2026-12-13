@@ -11,6 +11,13 @@ export const webAiHubSites = {
 
 export type WebAiHubSiteKey = keyof typeof webAiHubSites;
 
+/** Additional HTTPS origins reached via official site redirects (e.g. Google Flow labs.google -> flow.google.com). */
+export const webAiHubAlternateOrigins: Readonly<
+  Partial<Record<WebAiHubSiteKey, readonly string[]>>
+> = {
+  flow: ['https://flow.google.com'],
+};
+
 export interface WebAiRecipe {
   site: WebAiHubSiteKey;
   url: string;

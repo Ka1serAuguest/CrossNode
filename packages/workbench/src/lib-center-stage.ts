@@ -54,7 +54,7 @@ export const WEB_AI_SITES: readonly WebAiSite[] = [
     id: 'flow',
     label: 'Google Flow',
     url: 'https://labs.google/fx/tools/flow',
-    hosts: ['labs.google', 'flow.google'],
+    hosts: ['labs.google', 'flow.google', 'flow.google.com'],
     hint: 'Google Flow 视频 / 创意生成工作台',
   },
 ];

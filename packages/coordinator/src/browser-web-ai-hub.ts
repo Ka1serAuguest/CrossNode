@@ -5,6 +5,7 @@ import type { Page } from 'playwright-core';
 import { fail } from '../../contracts/src/index.ts';
 import {
   WEB_AI_HUB_PROFILE,
+  webAiHubAlternateOrigins,
   webAiHubSites,
   type WebAiHubProfileStatus,
   type WebAiHubSiteKey,
@@ -214,6 +215,19 @@ export function validateSafeSelector(raw: string, fieldName: string): string {
   return trimmed;
 }
 
+function matchesWebAiSiteUrl(site: WebAiHubSiteKey, target: URL): boolean {
+  if (target.protocol !== 'https:' || target.username || target.password) return false;
+  const base = new URL(webAiHubSites[site]);
+  if (target.origin === base.origin) {
+    if (site === 'flow') {
+      return /^\/fx\/(?:[a-z-]+\/)?tools\/flow(?:\/|$)/i.test(target.pathname);
+    }
+    return true;
+  }
+  const altOrigins = webAiHubAlternateOrigins[site];
+  return Boolean(altOrigins?.includes(target.origin));
+}
+
 export function validateRecipeUrlForSite(site: WebAiHubSiteKey, rawUrl: string): string {
   let target: URL;
   try {
@@ -221,19 +235,25 @@ export function validateRecipeUrlForSite(site: WebAiHubSiteKey, rawUrl: string):
   } catch {
     fail('INVALID_REQUEST', `Web AI recipe url for ${site} must be a valid HTTPS URL.`);
   }
+  if (matchesWebAiSiteUrl(site, target)) {
+    return target.href;
+  }
   const base = new URL(webAiHubSites[site]);
+  const altOrigins = webAiHubAlternateOrigins[site];
   if (
-    target.protocol !== 'https:' ||
-    target.origin !== base.origin ||
-    target.username ||
-    target.password
+    site === 'flow' &&
+    target.protocol === 'https:' &&
+    target.origin === base.origin &&
+    !target.username &&
+    !target.password
   ) {
-    fail('SCOPE_DENIED', `Web AI recipe url for ${site} must stay on origin ${base.origin}.`);
+    fail(
+      'SCOPE_DENIED',
+      'Google Flow recipe url must remain under /fx/.../tools/flow or https://flow.google.com.',
+    );
   }
-  if (site === 'flow' && !/^\/fx\/(?:[a-z-]+\/)?tools\/flow(?:\/|$)/i.test(target.pathname)) {
-    fail('SCOPE_DENIED', 'Google Flow recipe url must remain under /fx/.../tools/flow.');
-  }
-  return target.href;
+  const allowedOrigins = altOrigins?.length ? `${base.origin} or ${altOrigins.join(', ')}` : base.origin;
+  fail('SCOPE_DENIED', `Web AI recipe url for ${site} must stay on origin ${allowedOrigins}.`);
 }
 
 export function ensureWebAiRecipeTable(db: DatabaseSync): void {
@@ -436,10 +456,7 @@ export function matchWebAiSiteKey(url: string): WebAiHubSiteKey | undefined {
     return undefined;
   }
   for (const site of Object.keys(webAiHubSites) as WebAiHubSiteKey[]) {
-    const base = new URL(webAiHubSites[site]);
-    if (target.origin !== base.origin || target.username || target.password) continue;
-    if (site === 'flow' && !/^\/fx\/(?:[a-z-]+\/)?tools\/flow(?:\/|$)/i.test(target.pathname)) continue;
-    return site;
+    if (matchesWebAiSiteUrl(site, target)) return site;
   }
   return undefined;
 }

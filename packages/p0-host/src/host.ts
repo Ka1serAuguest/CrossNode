@@ -143,6 +143,12 @@ function canReadExternal(grant: Grant): boolean {
     ['ask', 'auto', 'full_access'].includes(grant.permission_mode ?? '')
   );
 }
+function canReadExternalMedia(grant: Grant): boolean {
+  return (
+    canReadExternal(grant) ||
+    (Boolean(grant.swarm) && grant.permission_mode === 'full_access')
+  );
+}
 function canWriteExternalDirectly(grant: Grant): boolean {
   if (isWorkspaceJailed(grant)) return false;
   return grant.id === 'local-owner' || grant.permission_mode === 'full_access';
@@ -213,6 +219,7 @@ export class Host {
   beginOwnerOperation?: () => (() => void);
   private sessionAuthorities = new Map<string, SessionAuthority>();
   private sessionCheckoutLeaseEpochs = new Map<string, number>();
+  private sessionProducedArtifacts = new Map<string, Set<string>>();
   private runningCommandEffects = new Map<string, RunningCommandMeta>();
   private mediaStageTickets = new Map<string, MediaStageTicketEntry>();
   private backgroundCommandsByGrant = new Map<string, Map<string, TrackedBackgroundCommand>>();
@@ -287,7 +294,9 @@ export class Host {
       has_calls: profile.has_calls ?? false,
       has_mcp_extensions: profile.has_mcp_extensions ?? false,
       has_visual_origins: grant.visual_origins.length > 0,
-      has_artifacts: (grant.artifact_ids?.length ?? 0) > 0,
+      has_artifacts:
+        (grant.artifact_ids?.length ?? 0) > 0 ||
+        (this.sessionProducedArtifacts.get(grant.id)?.size ?? 0) > 0,
       swarm_role: profile.swarm_role ?? grant.swarm?.role ?? ('none' as const),
       swarm_depth:
         profile.swarm_depth !== undefined
@@ -601,6 +610,28 @@ export class Host {
       });
     }
   }
+  /** Checks whether `artifactId` was granted initially or produced by this live session. */
+  grantHasArtifact(grant: Pick<Grant, 'id' | 'artifact_ids'>, artifactId: string): boolean {
+    return (
+      (grant.artifact_ids?.includes(artifactId) ?? false) ||
+      (this.sessionProducedArtifacts.get(grant.id)?.has(artifactId) ?? false)
+    );
+  }
+  /** Authorizes a session-produced artifact (e.g. a browser screenshot) in memory
+   * without mutating `config.grants`, preserving immutable `leaseScope` and `grant-v2:*` hashes. */
+  authorizeSessionProducedArtifact(grantId: string, sessionId: string, artifactId: string): void {
+    if (this.closed) fail('STATE_UNKNOWN', 'Host is closed.');
+    const grant = this.config.grants.find((g) => g.id === grantId);
+    if (!grant || grant.session_id !== sessionId)
+      fail('SCOPE_DENIED', 'Session artifact authorization requires its own grant.');
+    if (this.store.revoked(grantId)) fail('GRANT_REVOKED', 'Session capability was revoked.');
+    let set = this.sessionProducedArtifacts.get(grantId);
+    if (!set) {
+      set = new Set<string>();
+      this.sessionProducedArtifacts.set(grantId, set);
+    }
+    set.add(artifactId);
+  }
   /** Shared by workspace_info and a turn's immutable tool discovery hint.
    * Informational only. Every call still passes the current grant checks. */
   toolScopeForGrant(grant: Grant): ToolScope {
@@ -619,6 +650,7 @@ export class Host {
       fail('SCOPE_DENIED','Session authority ownership does not match.');
     this.sessionAuthorities.delete(grantId);
     this.sessionCheckoutLeaseEpochs.delete(grantId);
+    this.sessionProducedArtifacts.delete(grantId);
     this.purgeGrantTransientState(grantId);
     // Multiple finally/stop paths may finish the same execution. Preserve its
     // recorded terminal reason instead of replacing cancellation with completion.
@@ -663,6 +695,7 @@ export class Host {
   }
   private purgeGrantTransientState(grantId: string): void {
     this.backgroundCommandsByGrant.delete(grantId);
+    this.sessionProducedArtifacts.delete(grantId);
     const now = Date.now();
     for (const [ticketId, entry] of this.mediaStageTickets) {
       if (entry.grantId === grantId || entry.expiresAt <= now) {
@@ -1827,18 +1860,37 @@ export class Host {
           result = await this.scopedResourceTool(grant, request.tool, args, checkDocumentGrant);
         } else {
           const input = String(args.path);
-          const nodeAccess = canReadExternal(grant);
-          const projectPath = path.isAbsolute(input) && nodeAccess ? undefined
-            : path.isAbsolute(input) ? path.relative(ctx.root, input) : input;
-          const filename = path.isAbsolute(input) && nodeAccess
-            ? await fs.realpath(input).catch((error: NodeJS.ErrnoException) => {
-              if (error.code === 'ENOENT') fail('NOT_FOUND', 'Document does not exist on the execution node: ' + input);
-              throw error;
-            })
-            : await ctx.files.resolve(projectPath!);
+          const nodeAccess = canReadExternalMedia(grant);
+          const insideCheckout =
+            path.isAbsolute(input) &&
+            inside(
+              process.platform === 'win32' ? ctx.root.toLowerCase() : ctx.root,
+              process.platform === 'win32' ? path.resolve(input).toLowerCase() : path.resolve(input),
+            );
+          const isExternalAbsolute = path.isAbsolute(input) && !insideCheckout;
+          let projectPath: string | undefined;
+          let filename: string;
+          if (isExternalAbsolute) {
+            if (!nodeAccess) fail('SCOPE_DENIED', 'Use an ordinary project-relative path.');
+            filename = await ctx.files.resolveExternalReadFile(input, {
+              protectedDirs: [this.config.state_dir],
+            });
+          } else {
+            projectPath = path.isAbsolute(input) ? path.relative(ctx.root, input) : input;
+            filename = await ctx.files.resolve(projectPath);
+          }
           result = await this.documents.read({ filename, name: path.basename(filename) }, args, checkDocumentGrant);
-          if (projectPath !== undefined && await ctx.files.resolve(projectPath) !== filename)
+          if (isExternalAbsolute) {
+            if (
+              (await ctx.files.resolveExternalReadFile(input, {
+                protectedDirs: [this.config.state_dir],
+              })) !== filename
+            ) {
+              fail('VERSION_CONFLICT', 'The document path changed during reading.');
+            }
+          } else if (projectPath !== undefined && (await ctx.files.resolve(projectPath)) !== filename) {
             fail('VERSION_CONFLICT', 'The document path changed during reading.');
+          }
         }
         checkDocumentGrant();
         const { frames: _frames, content: _content, ...metadata } = result as Record<string, unknown>;
@@ -1863,7 +1915,7 @@ export class Host {
         let expectedSha256: string | undefined;
         let verifyPath: () => Promise<boolean>;
         if (typeof args.artifact_id === 'string') {
-          if (!grant.artifact_ids?.includes(args.artifact_id))
+          if (!this.grantHasArtifact(grant, args.artifact_id))
             fail('SCOPE_DENIED', 'Artifact is not granted to this session.');
           if (!this.scopedResourceTool)
             fail('NOT_FOUND', 'Media attachments require the Coordinator Host.');
@@ -1880,11 +1932,11 @@ export class Host {
           expectedSha256 = loaded.sha256;
           verifyPath = async () => {
             checkMediaGrant();
-            return Boolean(grant.artifact_ids?.includes(loaded.artifact_id));
+            return this.grantHasArtifact(grant, loaded.artifact_id);
           };
         } else {
           const rawPath = String(args.path);
-          const nodeAccess = canReadExternal(grant);
+          const nodeAccess = canReadExternalMedia(grant);
           const insideCheckout =
             path.isAbsolute(rawPath) &&
             inside(
@@ -1973,9 +2025,13 @@ export class Host {
           this.checkGrantLifetime(grant);
           this.checkMode(grant, 'read');
         };
+        const externalAccess = {
+          allowExternal: canReadExternalMedia(grant),
+          protectedDirs: [this.config.state_dir],
+        };
         const result = request.tool === 'images_read'
-          ? await this.media.images(args, checkMediaGrant, ctx.files)
-          : await this.media.video(args, checkMediaGrant, ctx.files);
+          ? await this.media.images(args, checkMediaGrant, ctx.files, externalAccess)
+          : await this.media.video(args, checkMediaGrant, ctx.files, externalAccess);
         if (this.closed) fail('CANCELLED', 'Host closed before media could be returned.');
         if (this.store.revoked(grant.id)) fail('GRANT_REVOKED', 'Session capability was revoked during media reading.');
         this.checkGrantLifetime(grant);
@@ -2036,7 +2092,7 @@ export class Host {
         if (!this.scopedResourceTool)
           fail('NOT_FOUND', 'Resource tools require the Coordinator Host.');
         const artifactId = String(args.artifact_id);
-        if (!grant.artifact_ids?.includes(artifactId))
+        if (!this.grantHasArtifact(grant, artifactId))
           fail('SCOPE_DENIED', 'This artifact is not granted to this Agent session.');
         return this.mutate(
           ctx,
@@ -2044,7 +2100,7 @@ export class Host {
           args,
           async () => {
             const loaded = (await this.scopedResourceTool!(grant, request.tool, args, () => {
-              if (!grant.artifact_ids?.includes(artifactId))
+              if (!this.grantHasArtifact(grant, artifactId))
                 fail('SCOPE_DENIED', 'This artifact is not granted to this Agent session.');
             })) as {
               info: {
@@ -3121,6 +3177,7 @@ export class Host {
     for (const grantId of this.sessionAuthorities.keys()) if(!this.store.revoked(grantId))this.store.revoke(grantId, 'host_closed');
     this.sessionAuthorities.clear();
     this.sessionCheckoutLeaseEpochs.clear();
+    this.sessionProducedArtifacts.clear();
     this.mediaStageTickets.clear();
     this.backgroundCommandsByGrant.clear();
     // Stop session-owned processes before draining HTTP requests which can be

@@ -230,7 +230,7 @@ export interface SwarmServicePorts {
     modes: Array<'read' | 'edit' | 'execute'>;
     command_profiles: string[];
     browser_ids: string[];
-    visual_origins: [];
+    visual_origins: string[];
     artifact_ids: string[];
     approval_tools: [];
     ttl_seconds: number;
@@ -329,6 +329,9 @@ export interface SwarmServicePorts {
     last_session_id: string | null;
     extension_ids?: string[];
     disabled_extension_ids?: string[];
+    browser_ids?: string[];
+    visual_origins?: string[];
+    permission_mode?: string;
   } | null;
   validateAttachments?: (
     projectId: string,
@@ -2854,10 +2857,16 @@ export class SwarmService {
       ...(grant.artifact_ids ?? []),
       ...this.store.listSwarmArtifactIds(swarmId),
     ]);
+    let host: Host | null = null;
+    try {
+      host = this.ports.host(grant.workspace_id);
+    } catch {
+      host = null;
+    }
     const unique: string[] = [];
     const seen = new Set<string>();
     for (const artifactId of artifactIds) {
-      if (!allowed.has(artifactId)) {
+      if (!allowed.has(artifactId) && !host?.grantHasArtifact?.(grant, artifactId)) {
         fail(
           'SCOPE_DENIED',
           `Artifact "${artifactId}" is not authorized for Swarm "${swarmId}".`,
@@ -5611,11 +5620,13 @@ export class SwarmService {
         }
       }
       const turnArtifactIds = [...turnArtifactIdSet];
+      const hostConvCtx =
+        this.ports.resolveHostConversationContext?.(swarm.host_conversation_id) ?? null;
       const grantArtifactIds = [
         ...new Set<string>([
           ...this.store.listSwarmArtifactIds(swarmId),
           ...turnArtifactIds,
-          ...(member.role === 'coordinator' && this.ports.listHostContextArtifactIds
+          ...(this.ports.listHostContextArtifactIds
             ? this.ports.listHostContextArtifactIds(swarm.host_conversation_id)
             : []),
         ]),
@@ -5627,8 +5638,8 @@ export class SwarmService {
         permission_mode: permissionMode,
         modes,
         command_profiles: [],
-        browser_ids: [],
-        visual_origins: [],
+        browser_ids: [...(hostConvCtx?.browser_ids ?? [])],
+        visual_origins: [...(hostConvCtx?.visual_origins ?? [])],
         artifact_ids: grantArtifactIds,
         approval_tools: [],
         ttl_seconds: 3600,
@@ -5861,10 +5872,6 @@ export class SwarmService {
         });
       } else {
         const profile = this.ports.profiles.get(updatedMember.agent_profile_id);
-        const hostConvCtx =
-          updatedMember.role === 'coordinator'
-            ? this.ports.resolveHostConversationContext?.(swarm.host_conversation_id)
-            : null;
         const buildCreateInput = (withResume: string | undefined) => ({
           id: sessionId,
           project_id: swarm.project_id,

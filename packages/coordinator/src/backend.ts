@@ -1380,6 +1380,11 @@ export class Backend {
               ? { extension_ids: conv.settings.extension_ids }
               : {}),
             disabled_extension_ids: conv.settings.disabled_extension_ids,
+            browser_ids: [...(conv.settings.authorization.browser_ids ?? [])],
+            visual_origins: [...(conv.settings.authorization.visual_origins ?? [])],
+            ...(conv.settings.authorization.permission_mode !== undefined
+              ? { permission_mode: conv.settings.authorization.permission_mode }
+              : {}),
           };
         } catch {
           return null;
@@ -3629,13 +3634,17 @@ export class Backend {
         !isCallSidecar &&
         turnRow?.kind === 'message' &&
         (prefs.swarm_auto_bootstrap === 'always' || requestedSwarmRecently);
-      const browserSettings = turnRow?.conversation_id
+      const browserTargetId =
+        turnRow?.conversation_id !== undefined
+          ? String(turnRow.conversation_id)
+          : this.taskBrowsers.targetForGrant(host, grant)?.id;
+      const browserSettings = browserTargetId
         ? this.db.prepare("SELECT enabled FROM task_browser_settings WHERE project_id=? AND kind='conversation' AND target_id=?")
-            .get(grant.workspace_id, turnRow.conversation_id)
+            .get(grant.workspace_id, browserTargetId)
         : undefined;
       const hasTabs = Boolean(host.scopedBrowserInfo?.(grant).length);
       return {
-        ...(turnRow?.conversation_id ? {
+        ...(browserTargetId ? {
           browser_enabled: hasTabs || !browserSettings || Boolean(browserSettings.enabled),
           has_open_browser_tabs: hasTabs,
         } : {}),
@@ -3896,7 +3905,7 @@ export class Backend {
         return this.extensions.invoke(grant, tool, args);
       if (tool === 'media_read') {
         const id = String(args.artifact_id);
-        if (!grant.artifact_ids?.includes(id))
+        if (!host.grantHasArtifact(grant, id))
           fail('SCOPE_DENIED', 'This media attachment is not granted to this Agent session.');
         beforeAction?.();
         const { filename, info } = await this.artifacts.openVerifiedFile(host, id);
@@ -3909,7 +3918,7 @@ export class Backend {
       }
       if (tool === 'documents_read') {
         const id = String(args.artifact_id);
-        if (!grant.artifact_ids?.includes(id))
+        if (!host.grantHasArtifact(grant, id))
           fail('SCOPE_DENIED', 'This document attachment is not granted to this Agent session.');
         beforeAction?.();
         const { filename, info } = await this.artifacts.documentSource(host, id);
@@ -3918,13 +3927,13 @@ export class Backend {
         const document = await host.documents.read({ filename, name: info.name ?? info.path },
           { ...args, expected_hash: info.hash }, () => {
             beforeAction?.();
-            if (!grant.artifact_ids?.includes(id)) fail('SCOPE_DENIED', 'Document attachment authorization changed.');
+            if (!host.grantHasArtifact(grant, id)) fail('SCOPE_DENIED', 'Document attachment authorization changed.');
           });
         return { ...document, artifact_id: id };
       }
       if (tool === 'artifacts_read') {
         const id = String(args.artifact_id);
-        if (!grant.artifact_ids?.includes(id))
+        if (!host.grantHasArtifact(grant, id))
           fail('SCOPE_DENIED', 'This artifact is not granted to this Agent session.');
         return this.artifacts.read(
           host,
@@ -3936,7 +3945,7 @@ export class Backend {
       }
       if (tool === 'artifacts_save') {
         const id = String(args.artifact_id);
-        if (!grant.artifact_ids?.includes(id))
+        if (!host.grantHasArtifact(grant, id))
           fail('SCOPE_DENIED', 'This artifact is not granted to this Agent session.');
         beforeAction?.();
         return this.artifacts.readBytes(host, id);
@@ -4047,10 +4056,9 @@ export class Backend {
         actor,
         shotOpts as Parameters<Browsers['screenshot']>[3],
       );
-            if (artifact?.id) {
-              if (!grant.artifact_ids) grant.artifact_ids = [];
-              if (!grant.artifact_ids.includes(artifact.id)) grant.artifact_ids.push(artifact.id);
-            }
+      if (artifact?.id && grant.id !== 'local-owner') {
+        host.authorizeSessionProducedArtifact(grant.id, grant.session_id, artifact.id);
+      }
       if (artifact.bytes > MAX_IMAGE_BYTES)
         fail('OUTPUT_LIMIT', 'Browser screenshot exceeds 1 MiB. Reduce the browser viewport.');
       const image = await this.artifacts.read(host, artifact.id, 0, MAX_IMAGE_BYTES);

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CrossnodeError, fail, toolSchemas } from '../../contracts/src/index.ts';
 import { MAX_IMAGE_BYTES, MAX_MEDIA_IMAGE_BYTES, MAX_MEDIA_TOTAL_BYTES, normalizeToolResult } from '../../mcp-bridge/src/content.ts';
-import { Files, relativePath } from './files.ts';
+import { Files, inside, relativePath } from './files.ts';
 import { hash } from './hash.ts';
 
 export const MAX_MEDIA_READ_BYTES = 100 * 1024 * 1024;
@@ -20,6 +20,22 @@ export interface MediaStreamSummary {
   height?: number;
   sample_rate?: number;
   channels?: number;
+}
+export interface MediaSidecarTranscript {
+  path: string;
+  excerpt: string;
+  truncated: boolean;
+}
+export interface MediaAudioAnalysis {
+  mean_volume_db: number | null;
+  max_volume_db: number | null;
+  active_segments_ms: Array<{ start_ms: number; end_ms: number }>;
+  silence_count: number;
+  analyzed_duration_ms?: number;
+}
+export interface MediaExternalAccess {
+  allowExternal: boolean;
+  protectedDirs: string[];
 }
 export interface MediaInspectMetadata {
   source_path: string;
@@ -39,6 +55,9 @@ export interface MediaInspectMetadata {
   ext: string;
   mode: 'staged' | 'fallback';
   frames?: MediaFrame[];
+  subtitles_excerpt?: string;
+  sidecar_transcript?: MediaSidecarTranscript;
+  audio_analysis?: MediaAudioAnalysis;
   guidance?: string;
 }
 export interface MediaInspectStaging {
@@ -114,6 +133,137 @@ export interface MediaFrame {
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
   a.mtimeMs === b.mtimeMs && b.nlink === 1 && b.isFile() && !b.isSymbolicLink();
+const MAX_SUBTITLE_EXCERPT_CHARS = 8_000;
+const MAX_SIDECAR_BYTES = 256 * 1024;
+const SIDECAR_EXTENSIONS = ['.srt', '.vtt', '.ass', '.lrc', '.txt'] as const;
+const TEXT_SUBTITLE_CODECS = new Set([
+  'subrip',
+  'srt',
+  'ass',
+  'ssa',
+  'webvtt',
+  'mov_text',
+  'text',
+  'tx3g',
+]);
+const AUDIO_ANALYSIS_LONG_MEDIA_THRESHOLD_MS = 30 * 60 * 1000;
+const AUDIO_ANALYSIS_CAP_SECONDS = 600;
+const AUDIO_ANALYSIS_TIMEOUT_MS = 8_000;
+const SUBTITLE_EXTRACT_TIMEOUT_MS = 5_000;
+const MAX_ACTIVE_SEGMENTS = 200;
+
+export function parseAudioAnalysis(
+  stderr: string,
+  analyzedDurationMs?: number,
+): MediaAudioAnalysis | undefined {
+  const meanMatch = /\bmean_volume:\s*([+-]?\d+(?:\.\d+)?)\s*dB/i.exec(stderr);
+  const maxMatch = /\bmax_volume:\s*([+-]?\d+(?:\.\d+)?)\s*dB/i.exec(stderr);
+  const meanVolumeDb =
+    meanMatch && Number.isFinite(Number(meanMatch[1])) ? Number(meanMatch[1]) : null;
+  const maxVolumeDb =
+    maxMatch && Number.isFinite(Number(maxMatch[1])) ? Number(maxMatch[1]) : null;
+
+  const silences: Array<{ start_ms: number; end_ms: number }> = [];
+  let openSilenceStartMs: number | null = null;
+  let maxSeenMs = 0;
+  const silenceRe = /\bsilence_(start|end):\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = silenceRe.exec(stderr)) !== null) {
+    const kind = match[1];
+    const sec = Number(match[2]);
+    if (!Number.isFinite(sec)) continue;
+    const ms = Math.max(0, Math.round(sec * 1000));
+    if (ms > maxSeenMs) maxSeenMs = ms;
+    if (kind === 'start') {
+      if (openSilenceStartMs === null) openSilenceStartMs = ms;
+    } else if (kind === 'end') {
+      const startMs = openSilenceStartMs ?? 0;
+      silences.push({ start_ms: startMs, end_ms: Math.max(startMs, ms) });
+      openSilenceStartMs = null;
+    }
+  }
+
+  const totalMs =
+    analyzedDurationMs !== undefined && analyzedDurationMs > 0 ? analyzedDurationMs : maxSeenMs;
+  if (openSilenceStartMs !== null) {
+    silences.push({
+      start_ms: openSilenceStartMs,
+      end_ms: Math.max(openSilenceStartMs, totalMs),
+    });
+  }
+
+  if (
+    meanVolumeDb === null &&
+    maxVolumeDb === null &&
+    silences.length === 0 &&
+    !/\bvolumedetect\b/i.test(stderr)
+  ) {
+    return undefined;
+  }
+
+  const activeSegments: Array<{ start_ms: number; end_ms: number }> = [];
+  if (totalMs > 0) {
+    if (silences.length === 0 && maxVolumeDb !== null && maxVolumeDb <= -35) {
+      // Entire clip stayed below the -35 dB silence threshold (e.g. shorter than d=0.6s).
+    } else {
+      silences.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+      let cursor = 0;
+      for (const silence of silences) {
+        const start = Math.min(totalMs, Math.max(0, silence.start_ms));
+        const end = Math.min(totalMs, Math.max(start, silence.end_ms));
+        if (start > cursor && activeSegments.length < MAX_ACTIVE_SEGMENTS) {
+          activeSegments.push({ start_ms: cursor, end_ms: start });
+        }
+        if (end > cursor) cursor = end;
+      }
+      if (totalMs > cursor && activeSegments.length < MAX_ACTIVE_SEGMENTS) {
+        activeSegments.push({ start_ms: cursor, end_ms: totalMs });
+      }
+    }
+  }
+
+  return {
+    mean_volume_db: meanVolumeDb,
+    max_volume_db: maxVolumeDb,
+    active_segments_ms: activeSegments,
+    silence_count: silences.length,
+    ...(analyzedDurationMs !== undefined ? { analyzed_duration_ms: analyzedDurationMs } : {}),
+  };
+}
+
+function buildFallbackMediaGuidance(
+  kind: 'video' | 'audio',
+  opts: {
+    hasAudio: boolean;
+    hasFrames: boolean;
+    hasAudioAnalysis: boolean;
+    hasEmbeddedSubtitles: boolean;
+    hasSidecarTranscript: boolean;
+  },
+): string {
+  const extracted: string[] = [];
+  if (kind === 'video' && opts.hasFrames) extracted.push('evenly spaced overview keyframes');
+  extracted.push(kind === 'audio' ? 'ffprobe audio stream metadata' : 'ffprobe stream metadata');
+  if (opts.hasAudioAnalysis) extracted.push('audio loudness and activity segments (audio_analysis)');
+  if (opts.hasEmbeddedSubtitles) extracted.push('embedded text subtitles (subtitles_excerpt)');
+  if (opts.hasSidecarTranscript) extracted.push('companion transcript/subtitles (sidecar_transcript)');
+  const summary = `Extracted ${extracted.join(', ')}.`;
+  if (kind === 'video' && !opts.hasAudio) {
+    return `${summary} Call video_frames with specific timestamps_ms and crop for fine visual inspection.`;
+  }
+  const visualHint =
+    kind === 'video'
+      ? ' Call video_frames with specific timestamps_ms and crop for fine visual inspection.'
+      : '';
+  const listeningNote =
+    kind === 'audio'
+      ? 'Direct raw audio listening is unavailable in this provider runtime.'
+      : 'Direct audio listening is unavailable in this provider runtime.';
+  const delegationHint =
+    'If verbatim listening to spoken audio, music mood, or SFX is needed, delegate media_read to an Antigravity (gemini) member in Swarm (which has native multimodal audio+video listening via staged_local_path) or run a local transcription tool via commands_exec.';
+  return `${summary} ${listeningNote}${visualHint} ${delegationHint}`;
+}
+
 // A bounded 64-Mpixel source can need up to 256 MiB for one RGBA plane.
 const base = ['-hide_banner', '-nostdin', '-threads', '1', '-max_alloc', '268435456'];
 const tooLarge = () => fail('OUTPUT_LIMIT', 'Requested image dimensions exceed 8192 pixels per side or 32 megapixels. Use detail:"auto" or a smaller crop in original source coordinates.');
@@ -166,9 +316,40 @@ export class Media {
       else this.busy = false;
     }
   }
-  private async source(input: string, video: boolean, files: Files = this.files): Promise<Source> {
+  private async source(
+    input: string,
+    video: boolean,
+    files: Files = this.files,
+    externalAccess?: MediaExternalAccess,
+  ): Promise<Source> {
     this.check();
-    const filename = await files.resolve(input), stat = await fs.lstat(filename);
+    let filename: string;
+    let displayPath: string;
+    let verifyPath: (() => Promise<boolean>) | undefined;
+    const insideRoot =
+      path.isAbsolute(input) &&
+      inside(
+        process.platform === 'win32' ? files.root.toLowerCase() : files.root,
+        process.platform === 'win32' ? path.resolve(input).toLowerCase() : path.resolve(input),
+      );
+    if (path.isAbsolute(input) && !insideRoot) {
+      if (!externalAccess?.allowExternal) {
+        fail('SCOPE_DENIED', 'Use an ordinary project-relative path.');
+      }
+      filename = await files.resolveExternalReadFile(input, {
+        protectedDirs: externalAccess.protectedDirs,
+      });
+      displayPath = filename;
+      verifyPath = async () =>
+        (await files.resolveExternalReadFile(input, {
+          protectedDirs: externalAccess.protectedDirs,
+        })) === filename;
+    } else {
+      const rel = path.isAbsolute(input) ? path.relative(files.root, input) : input;
+      filename = await files.resolve(rel);
+      displayPath = relativePath(rel);
+    }
+    const stat = await fs.lstat(filename);
     if (!stat.isFile() || !stat.size) fail('UNSUPPORTED_MEDIA_TYPE', 'Media must be a nonempty regular file.');
     if (!video && stat.size > 128 * 1024 * 1024) fail('OUTPUT_LIMIT', `Image ${input} exceeds the 128 MiB source-file limit. Export a smaller source or use a cropped source.`);
     const handle = await fs.open(filename, 'r');
@@ -186,7 +367,15 @@ export class Media {
         else if (bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) format = 'matroska';
       }
       if (!format) fail('UNSUPPORTED_MEDIA_TYPE', video ? 'Use an MP4/MOV or WebM/Matroska video container; playlists are unsupported.' : 'Use a PNG, JPEG or WebP image.');
-      return { path: relativePath(input), filename, handle, stat, format, files };
+      return {
+        path: displayPath,
+        filename,
+        handle,
+        stat,
+        format,
+        files,
+        ...(verifyPath ? { verifyPath } : {}),
+      };
     } catch (error) { await handle.close(); throw error; }
   }
   private async verify(source: Source) {
@@ -233,7 +422,12 @@ export class Media {
     }
     fail('MEDIA_PROCESSOR_UNAVAILABLE', `The execution node cannot find ${tool}. Install FFmpeg or set CROSSNODE_${tool.toUpperCase()}_PATH.`);
   }
-  private async run(tool: 'ffmpeg' | 'ffprobe', args: string[], limit: number) {
+  private async run(
+    tool: 'ffmpeg' | 'ffprobe',
+    args: string[],
+    limit: number,
+    options?: { timeoutMs?: number; maxStderrBytes?: number },
+  ) {
     this.check();
     const executable = await this.executable(tool);
     this.check();
@@ -244,7 +438,9 @@ export class Media {
       const stdout: Buffer[] = [], stderr: Buffer[] = [];
       let outputBytes = 0, errorBytes = 0, failure: { code: string; message: string } | undefined;
       const stop = (code: string, message: string) => { failure ??= { code, message }; child.kill(); };
-      const timeout = Math.max(1, Math.min(30000, this.deadline - performance.now()));
+      const timeoutCap = options?.timeoutMs ?? 30000;
+      const stderrLimit = options?.maxStderrBytes ?? 128 * 1024;
+      const timeout = Math.max(1, Math.min(timeoutCap, this.deadline - performance.now()));
       const timer = setTimeout(() => stop('MEDIA_TIMEOUT', 'Media decoding exceeded its process or 45-second call budget. Use fewer timestamps or a smaller source.'), timeout);
       timer.unref();
       child.stdout.on('data', (chunk: Buffer) => {
@@ -253,10 +449,10 @@ export class Media {
         else stdout.push(chunk);
       });
       child.stderr.on('data', (chunk: Buffer) => {
-        const room = Math.max(0, 128 * 1024 - errorBytes);
+        const room = Math.max(0, stderrLimit - errorBytes);
         if (room) stderr.push(chunk.subarray(0, room));
         errorBytes += chunk.length;
-        if (errorBytes > 128 * 1024) stop('OUTPUT_LIMIT', 'Media decoder diagnostics exceeded the output limit.');
+        if (errorBytes > stderrLimit) stop('OUTPUT_LIMIT', 'Media decoder diagnostics exceeded the output limit.');
       });
       child.once('error', (error: NodeJS.ErrnoException) => {
         clearTimeout(timer);
@@ -386,13 +582,18 @@ export class Media {
     }
     return this.outputLimit(source, budget);
   }
-  images(input: unknown, beforeStart?: () => void, filesOverride?: Files) {
+  images(
+    input: unknown,
+    beforeStart?: () => void,
+    filesOverride?: Files,
+    externalAccess?: MediaExternalAccess,
+  ) {
     const args = toolSchemas.images_read.parse(input);
     return this.guarded(async () => {
       beforeStart?.();
       const frames: MediaFrame[] = [];
       for (const path of args.paths) {
-        const source = await this.source(path, false, filesOverride);
+        const source = await this.source(path, false, filesOverride, externalAccess);
         try {
           const budget = this.imageBudget(frames, args.paths.length, args);
           let dimensions: Awaited<ReturnType<Media['dimensions']>> | undefined;
@@ -479,11 +680,16 @@ export class Media {
       } finally { await source.handle.close(); }
     });
   }
-  video(input: unknown, beforeStart?: () => void, filesOverride?: Files) {
+  video(
+    input: unknown,
+    beforeStart?: () => void,
+    filesOverride?: Files,
+    externalAccess?: MediaExternalAccess,
+  ) {
     const args = toolSchemas.video_frames.parse(input);
     return this.guarded(async () => {
       beforeStart?.();
-      const source = await this.source(args.path, true, filesOverride);
+      const source = await this.source(args.path, true, filesOverride, externalAccess);
       try {
         const dimensions = await this.dimensions(source), frames: MediaFrame[] = [];
         for (const timestamp of args.timestamps_ms) {
@@ -499,6 +705,182 @@ export class Media {
         throw error;
       } finally { await source.handle.close(); }
     });
+  }
+  private async extractEmbeddedSubtitles(
+    filename: string,
+    format: Format,
+    streams: readonly MediaStreamSummary[],
+  ): Promise<string | undefined> {
+    const subtitleStream = streams.find(
+      (stream) =>
+        stream.codec_type === 'subtitle' &&
+        TEXT_SUBTITLE_CODECS.has(stream.codec_name.toLowerCase()),
+    );
+    if (!subtitleStream) return undefined;
+    if (this.deadline - performance.now() < 500) return undefined;
+    try {
+      const result = await this.run(
+        'ffmpeg',
+        [
+          ...base,
+          '-loglevel',
+          'error',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-format_whitelist',
+          format,
+          '-f',
+          format,
+          '-probesize',
+          '5242880',
+          '-analyzeduration',
+          '5000000',
+          ...(format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
+          '-i',
+          filename,
+          '-map',
+          `0:${subtitleStream.index}`,
+          '-f',
+          'srt',
+          'pipe:1',
+        ],
+        1024 * 1024,
+        { timeoutMs: SUBTITLE_EXTRACT_TIMEOUT_MS },
+      );
+      const text = result.stdout.toString('utf8').replace(/^\uFEFF/, '').trim();
+      if (!text) return undefined;
+      return text.length > MAX_SUBTITLE_EXCERPT_CHARS
+        ? text.slice(0, MAX_SUBTITLE_EXCERPT_CHARS)
+        : text;
+    } catch (error) {
+      if (this.closed) throw error;
+      return undefined;
+    }
+  }
+  private async readSidecarTranscript(inputSource: {
+    filename: string;
+    displayPath: string;
+    artifactId?: string;
+    files?: Files;
+  }): Promise<MediaSidecarTranscript | undefined> {
+    // Never probe internal artifact storage directories for companion files.
+    if (inputSource.artifactId) return undefined;
+    const files = inputSource.files ?? this.files;
+    const dir = path.dirname(inputSource.filename);
+    const stem = path.basename(inputSource.filename, path.extname(inputSource.filename));
+    if (!stem) return undefined;
+    for (const ext of SIDECAR_EXTENSIONS) {
+      const candidate = path.join(dir, stem + ext);
+      try {
+        const insideRoot = inside(
+          process.platform === 'win32' ? files.root.toLowerCase() : files.root,
+          process.platform === 'win32' ? path.resolve(candidate).toLowerCase() : path.resolve(candidate),
+        );
+        const resolved = insideRoot
+          ? await files.resolve(path.relative(files.root, candidate))
+          : await files.resolveExternalReadFile(candidate);
+        const stat = await fs.lstat(resolved);
+        if (
+          stat.isSymbolicLink() ||
+          !stat.isFile() ||
+          stat.nlink !== 1 ||
+          stat.size <= 0 ||
+          stat.size > MAX_SIDECAR_BYTES
+        ) {
+          continue;
+        }
+        const fh = await fs.open(resolved, 'r');
+        let rawBytes: Buffer;
+        try {
+          if (!same(stat, await fh.stat())) continue;
+          rawBytes = Buffer.alloc(stat.size);
+          let readOffset = 0;
+          while (readOffset < stat.size) {
+            const { bytesRead } = await fh.read(
+              rawBytes,
+              readOffset,
+              stat.size - readOffset,
+              readOffset,
+            );
+            if (!bytesRead) break;
+            readOffset += bytesRead;
+          }
+          if (readOffset !== stat.size) continue;
+        } finally {
+          await fh.close();
+        }
+        const text = rawBytes.toString('utf8').replace(/^\uFEFF/, '').trim();
+        if (!text) continue;
+        const truncated = text.length > MAX_SUBTITLE_EXCERPT_CHARS;
+        const excerpt = truncated ? text.slice(0, MAX_SUBTITLE_EXCERPT_CHARS) : text;
+        let displayPath: string;
+        if (!path.isAbsolute(inputSource.displayPath)) {
+          const displayDir = path.posix.dirname(inputSource.displayPath.replaceAll('\\', '/'));
+          displayPath = displayDir === '.' ? stem + ext : `${displayDir}/${stem}${ext}`;
+        } else {
+          displayPath = resolved;
+        }
+        return { path: displayPath, excerpt, truncated };
+      } catch {
+        // Gracefully ignore missing, inaccessible, or sensitive sidecar candidates.
+      }
+    }
+    return undefined;
+  }
+  private async analyzeAudio(
+    filename: string,
+    format: Format,
+    durationMs: number | null,
+  ): Promise<MediaAudioAnalysis | undefined> {
+    if (this.deadline - performance.now() < 500) return undefined;
+    const capped = durationMs !== null && durationMs > AUDIO_ANALYSIS_LONG_MEDIA_THRESHOLD_MS;
+    const analyzedDurationMs = capped
+      ? AUDIO_ANALYSIS_CAP_SECONDS * 1000
+      : durationMs !== null && durationMs > 0
+        ? durationMs
+        : undefined;
+    try {
+      const result = await this.run(
+        'ffmpeg',
+        [
+          ...base,
+          '-loglevel',
+          'info',
+          '-nostats',
+          '-protocol_whitelist',
+          'file,pipe',
+          '-format_whitelist',
+          format,
+          '-f',
+          format,
+          '-probesize',
+          '5242880',
+          '-analyzeduration',
+          '5000000',
+          ...(format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
+          '-i',
+          filename,
+          ...(capped ? ['-t', String(AUDIO_ANALYSIS_CAP_SECONDS)] : []),
+          '-vn',
+          '-sn',
+          '-dn',
+          '-af',
+          'volumedetect,silencedetect=noise=-35dB:d=0.6',
+          '-f',
+          'null',
+          '-',
+        ],
+        65536,
+        {
+          timeoutMs: AUDIO_ANALYSIS_TIMEOUT_MS,
+          maxStderrBytes: 512 * 1024,
+        },
+      );
+      return parseAudioAnalysis(result.stderr, analyzedDurationMs);
+    } catch (error) {
+      if (this.closed) throw error;
+      return undefined;
+    }
   }
   inspectMedia(
     inputSource: {
@@ -725,7 +1107,7 @@ export class Media {
           };
         }
 
-        // Non-AGY provider fallback: honest stream diagnostics + bounded overview frames.
+        // Non-AGY provider fallback: honest stream diagnostics + bounded overview frames + audio/subtitle enrichment.
         if (spec.kind === 'video') {
           const frames: MediaFrame[] = [];
           if (
@@ -765,24 +1147,64 @@ export class Media {
               frames.push(await this.decode(tempSource, { width, height, alpha }, { detail: 'auto' }, ts, budget));
             }
           }
+          let subtitlesExcerpt: string | undefined;
+          let sidecarTranscript: MediaSidecarTranscript | undefined;
+          let audioAnalysis: MediaAudioAnalysis | undefined;
+          if (hasAudio && spec.format) {
+            subtitlesExcerpt = await this.extractEmbeddedSubtitles(
+              inputSource.filename,
+              spec.format,
+              streams,
+            );
+            sidecarTranscript = await this.readSidecarTranscript(inputSource);
+            audioAnalysis = await this.analyzeAudio(inputSource.filename, spec.format, durationMs);
+          }
           return {
             metadata: {
               ...baseMeta,
               mode: 'fallback',
               ...(frames.length > 0 ? { frames } : {}),
-              guidance:
-                'Extracted evenly spaced overview keyframes and ffprobe stream metadata. Direct audio listening is unavailable in this provider runtime; combine with subtitles/transcripts or call video_frames with specific timestamps_ms and crop for fine visual inspection.',
+              ...(subtitlesExcerpt ? { subtitles_excerpt: subtitlesExcerpt } : {}),
+              ...(sidecarTranscript ? { sidecar_transcript: sidecarTranscript } : {}),
+              ...(audioAnalysis ? { audio_analysis: audioAnalysis } : {}),
+              guidance: buildFallbackMediaGuidance('video', {
+                hasAudio,
+                hasFrames: frames.length > 0,
+                hasAudioAnalysis: Boolean(audioAnalysis),
+                hasEmbeddedSubtitles: Boolean(subtitlesExcerpt),
+                hasSidecarTranscript: Boolean(sidecarTranscript),
+              }),
             },
           };
         }
 
         if (spec.kind === 'audio') {
+          let subtitlesExcerpt: string | undefined;
+          let sidecarTranscript: MediaSidecarTranscript | undefined;
+          let audioAnalysis: MediaAudioAnalysis | undefined;
+          if (spec.format) {
+            subtitlesExcerpt = await this.extractEmbeddedSubtitles(
+              inputSource.filename,
+              spec.format,
+              streams,
+            );
+            sidecarTranscript = await this.readSidecarTranscript(inputSource);
+            audioAnalysis = await this.analyzeAudio(inputSource.filename, spec.format, durationMs);
+          }
           return {
             metadata: {
               ...baseMeta,
               mode: 'fallback',
-              guidance:
-                'Extracted ffprobe audio stream metadata. Direct raw audio listening is unavailable in this provider runtime; inspect companion transcripts or subtitle files when spoken content is required.',
+              ...(subtitlesExcerpt ? { subtitles_excerpt: subtitlesExcerpt } : {}),
+              ...(sidecarTranscript ? { sidecar_transcript: sidecarTranscript } : {}),
+              ...(audioAnalysis ? { audio_analysis: audioAnalysis } : {}),
+              guidance: buildFallbackMediaGuidance('audio', {
+                hasAudio: true,
+                hasFrames: false,
+                hasAudioAnalysis: Boolean(audioAnalysis),
+                hasEmbeddedSubtitles: Boolean(subtitlesExcerpt),
+                hasSidecarTranscript: Boolean(sidecarTranscript),
+              }),
             },
           };
         }
