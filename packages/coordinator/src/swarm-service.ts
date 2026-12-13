@@ -84,7 +84,6 @@ import {
   type SwarmRestartLocalProcessProof,
   type SwarmRestartRecoveryDecision,
   type SwarmScheduleRecord,
-  type SwarmSendDelivery,
   type SwarmSnapshot,
   type SwarmWatchdogMemberProbe,
   type SwarmWatchdogSchedulerInfo,
@@ -591,10 +590,6 @@ export class SwarmService {
   private pendingMainTurnTitleHint = new Map<string, string>();
   private pendingMainTurnSessionId = new Map<string, string>();
   private hostParentSessionBySwarm = new Map<string, string>();
-  /** Swarms whose owner explicitly started with a new context; consumed by the first main turn. */
-  private readonly pendingMainTurnContextReset = new Set<string>();
-  /** Swarms whose owner asked for a new context: the Coordinator's next turn never resumes. */
-  private readonly forceFreshCoordinatorContext = new Set<string>();
   private pendingWatchdogNudge = new Map<string, string>();
   private mainAttachedSessions = new Set<string>();
   private shuttingDownSwarms = new Set<string>();
@@ -735,23 +730,6 @@ export class SwarmService {
       return swarm;
     } catch {
       return null;
-    }
-  }
-
-  /**
-   * Whether this conversation's Swarm Coordinator is running a turn right now, including a
-   * watchdog turn that was not attached to the host chat. Such a turn occupies the host
-   * conversation runtime, so a direct conversation turn would collide with it.
-   */
-  isCoordinatorActiveForConversation(conversationId: string): boolean {
-    try {
-      const swarm = this.store.getSwarmByConversation(conversationId);
-      if (!swarm) return false;
-      if (this.inFlightTurns.has(this.memberKey(swarm.id, SWARM_COORDINATOR_NAME))) return true;
-      const coordinator = this.store.getMember(swarm.id, SWARM_COORDINATOR_NAME);
-      return coordinator.member_state === 'working' && Boolean(coordinator.active_session_id);
-    } catch {
-      return false;
     }
   }
 
@@ -2827,37 +2805,13 @@ export class SwarmService {
           ...(result.native_message_id ? { native_message_id: result.native_message_id } : {}),
         });
       } else if (result.status === 'rejected') {
-        if (interruptIfUnsteerable) {
-          this.clearWakeTimer(swarm.id, target.name);
-          this.cancelActiveSessionQuietly(swarm.project_id, target);
-          this.updateMemberStateAndEmit(
-            swarm.id,
-            target.name,
-            {
-              member_state: 'queued',
-              runtime_state: 'cold',
-              active_session_id: null,
-              active_grant_id: null,
-            },
-            swarm.project_id,
-          );
-          this.scheduleWake(swarm.id, target.name, SWARM_COORDINATOR_NAME, 0);
-          receipts.push({
-            target_name: target.name,
-            delivery: 'cancelled_and_requeued',
-            status: 'cancelled_requeued',
-            native_steer: 'supported',
-            reason: result.reason ?? 'STEER_REJECTED',
-          });
-        } else {
-          receipts.push({
-            target_name: target.name,
-            delivery: 'queued_next_turn',
-            status: 'rejected',
-            native_steer: 'supported',
-            reason: result.reason ?? 'STEER_REJECTED',
-          });
-        }
+        receipts.push({
+          target_name: target.name,
+          delivery: 'queued_next_turn',
+          status: 'rejected',
+          native_steer: 'supported',
+          reason: result.reason ?? 'STEER_REJECTED',
+        });
       } else {
         // Honest uncertainty fence: never resend with a new key!
         this.clearWakeTimer(swarm.id, target.name);
@@ -4022,16 +3976,9 @@ export class SwarmService {
               createdSlots.map((slot) => toConversationTurnSwarmSlot(slot)),
             );
           }
-          if (input.new_context) {
-            // The owner asked for a fresh context: never resume the host's last native session.
-            this.pendingMainTurnContextReset.add(created.swarm.id);
-          } else {
-            const hostCtx = this.ports.resolveHostConversationContext?.(
-              input.host_conversation_id,
-            );
-            if (hostCtx?.last_session_id) {
-              this.hostParentSessionBySwarm.set(created.swarm.id, hostCtx.last_session_id);
-            }
+          const hostCtx = this.ports.resolveHostConversationContext?.(input.host_conversation_id);
+          if (hostCtx?.last_session_id) {
+            this.hostParentSessionBySwarm.set(created.swarm.id, hostCtx.last_session_id);
           }
           if (!created.swarm.base_oid) {
             const baseSnap = await this.getWorkspaceSnapshot(
@@ -4095,7 +4042,6 @@ export class SwarmService {
               priority: input.priority,
               interrupt_if_unsteerable: input.interrupt_if_unsteerable,
               authorized_slots: input.authorized_slots,
-              ...(input.new_context ? { new_context: true } : {}),
             }),
           );
           const sendResult = this.store.runInSavepoint('owner_send', () => {
@@ -4111,14 +4057,7 @@ export class SwarmService {
                   `Idempotency key "${input.idempotency_key}" was already used for a different swarm.send request.`,
                 );
               }
-              let replayedSeq: number | null = null;
-              try {
-                const parsed = JSON.parse(existing.result_json) as { message_seq?: unknown };
-                if (typeof parsed.message_seq === 'number') replayedSeq = parsed.message_seq;
-              } catch {
-                /* Non-fatal fallback below. */
-              }
-              return { replayed: true as const, board_seq: replayedSeq };
+              return { replayed: true as const };
             }
             const updated = this.store.openNewEpoch(swarm.id);
             if (updated.status === 'needs_attention') {
@@ -4165,22 +4104,7 @@ export class SwarmService {
             };
           });
           if (sendResult.replayed) {
-            const coord = this.store.getMember(swarm.id, SWARM_COORDINATOR_NAME);
-            const currentSwarm = this.store.getSwarm(swarm.id);
-            const delivery: SwarmSendDelivery = {
-              board_seq: sendResult.board_seq ?? currentSwarm.board_head_seq,
-              dispatched:
-                !this.pendingMainTurnText.has(swarm.id) &&
-                (sendResult.board_seq === null || coord.delivered_seq >= sendResult.board_seq),
-              coordinator_state: coord.member_state,
-              swarm_status: currentSwarm.status,
-            };
-            return { ...this.snapshotWithBadges(swarm.id), delivery };
-          }
-          if (input.new_context) {
-            // Applied inside the Swarm's own serialized dispatch, so it never races a running
-            // Coordinator turn on the same host conversation runtime.
-            this.forceFreshCoordinatorContext.add(swarm.id);
+            return this.snapshotWithBadges(swarm.id);
           }
           let steeredCoordMidTurn = false;
           if (input.priority === 'urgent' && attachments.length === 0) {
@@ -4263,36 +4187,6 @@ export class SwarmService {
               swarm.project_id,
             );
           }
-          // A new-context message is never steered into the old context's running turn.
-          if (input.priority === 'urgent' && attachments.length === 0 && !input.new_context) {
-            await this.deliverUrgentToWorkingTargets(
-              this.store.getSwarm(swarm.id),
-              sendResult.routed.message.seq,
-              [SWARM_COORDINATOR_NAME],
-              input.interrupt_if_unsteerable,
-            );
-          } else if (
-            input.priority === 'urgent' &&
-            attachments.length > 0 &&
-            input.interrupt_if_unsteerable
-          ) {
-            const workingCoord = this.store.getMember(swarm.id, SWARM_COORDINATOR_NAME);
-            if (workingCoord.member_state === 'working' && workingCoord.active_session_id) {
-              this.clearWakeTimer(swarm.id, SWARM_COORDINATOR_NAME);
-              this.cancelActiveSessionQuietly(swarm.project_id, workingCoord);
-              this.updateMemberStateAndEmit(
-                swarm.id,
-                SWARM_COORDINATOR_NAME,
-                {
-                  member_state: 'queued',
-                  runtime_state: 'cold',
-                  active_session_id: null,
-                  active_grant_id: null,
-                },
-                swarm.project_id,
-              );
-            }
-          }
           this.emit('swarm.board.posted', {
             swarm_id: swarm.id,
             project_id: swarm.project_id,
@@ -4309,14 +4203,7 @@ export class SwarmService {
             this.scheduleWake(swarm.id, SWARM_COORDINATOR_NAME, null, 0);
           }
           this.armNextScheduleTimer();
-          const delivery: SwarmSendDelivery = {
-            board_seq: sendResult.routed.message.seq,
-            // A Coordinator dispatch consumes the pending main-chat text.
-            dispatched: !this.pendingMainTurnText.has(swarm.id),
-            coordinator_state: this.store.getMember(swarm.id, SWARM_COORDINATOR_NAME).member_state,
-            swarm_status: this.store.getSwarm(swarm.id).status,
-          };
-          return { ...this.snapshotWithBadges(swarm.id), delivery };
+          return this.snapshotWithBadges(swarm.id);
         }
 
         case 'swarm.snapshot': {
@@ -4717,8 +4604,6 @@ export class SwarmService {
           this.pendingMainTurnTitleHint.delete(swarm.id);
           this.pendingMainTurnSessionId.delete(swarm.id);
           this.hostParentSessionBySwarm.delete(swarm.id);
-          this.pendingMainTurnContextReset.delete(swarm.id);
-          this.forceFreshCoordinatorContext.delete(swarm.id);
           for (const m of members) {
             this.clearWakeTimer(swarm.id, m.name);
             this.pendingTransfer.delete(this.memberKey(swarm.id, m.name));
@@ -5561,19 +5446,14 @@ export class SwarmService {
     let resumeFrom: string | undefined;
     let resumedFromHostParent = false;
     let resumedFromFailedMember = false;
-    // True when this coordinator turn starts a fresh native context even though the host
-    // conversation already has history (explicit new context, or an unresumable host session).
     let hostContextReset = false;
-    const forceFreshContext =
-      member.role === 'coordinator' && this.forceFreshCoordinatorContext.delete(swarmId);
-    const handoff = member.role === 'coordinator' && !forceFreshContext
-      ? this.ports.pendingHandoff?.(swarm.host_conversation_id) : null;
-    if (forceFreshContext || handoff) {
-      // The owner chose a new context: neither the last Coordinator turn nor the host
-      // conversation's session is resumed, and the host chat records the context break.
+    const handoff =
+      member.role === 'coordinator'
+        ? this.ports.pendingHandoff?.(swarm.host_conversation_id)
+        : null;
+    if (handoff) {
       this.hostParentSessionBySwarm.delete(swarmId);
-      this.pendingMainTurnContextReset.delete(swarmId);
-      if (handoff) this.store.updateMemberState(swarmId, memberName, { native_session_id: null });
+      this.store.updateMemberState(swarmId, memberName, { native_session_id: null });
       hostContextReset = true;
     } else if (transfer?.kind === 'native_fork') {
       forkFrom = { session_id: transfer.source_session_id, boundary: transfer.boundary };
@@ -5583,32 +5463,12 @@ export class SwarmService {
       resumedFromFailedMember =
         lastSettled.status === 'failed' || lastSettled.status === 'cancelled';
     } else if (member.role === 'coordinator' && transfer?.kind !== 'self_handoff' && !lastSettled) {
-      if (this.pendingMainTurnContextReset.delete(swarmId)) {
-        hostContextReset = true;
-      }
       const hostParentId = this.hostParentSessionBySwarm.get(swarmId);
       if (hostParentId) {
         this.hostParentSessionBySwarm.delete(swarmId);
-        let resumable = this.isHostSessionResumable(hostParentId, swarm, member);
-        if (
-          !resumable &&
-          this.pendingMainTurnText.has(swarmId) &&
-          this.ports.recoverHostConversationIfInterrupted
-        ) {
-          // An interrupted host turn whose native context is recoverable is reconciled first, so
-          // the coordinator keeps the conversation's context instead of silently starting over.
-          try {
-            await this.ports.recoverHostConversationIfInterrupted(swarm.host_conversation_id);
-          } catch {
-            /* Recovery is best effort; an unresumable host session falls back to a fresh start. */
-          }
-          resumable = this.isHostSessionResumable(hostParentId, swarm, member);
-        }
-        if (resumable) {
+        if (this.isHostSessionResumable(hostParentId, swarm, member)) {
           resumeFrom = hostParentId;
           resumedFromHostParent = true;
-        } else {
-          hostContextReset = true;
         }
       }
     }
@@ -7627,8 +7487,6 @@ export class SwarmService {
     this.pendingMainTurnTitleHint.clear();
     this.pendingMainTurnSessionId.clear();
     this.hostParentSessionBySwarm.clear();
-    this.pendingMainTurnContextReset.clear();
-    this.forceFreshCoordinatorContext.clear();
     this.pendingWatchdogNudge.clear();
     this.mainAttachedSessions.clear();
     this.shuttingDownSwarms.clear();

@@ -19,8 +19,7 @@ import { loadAgent } from './agent-loading.ts';
 import { selectLocalFile } from './file-picker.ts';
 import { listLocalFonts } from './local-fonts.ts';
 import { AgentAccounts, readAgentAccount, agentAccountScope } from './agent-account.ts';
-import type { Conversation, SwarmMainChatDelivery } from './conversations.ts';
-import type { SwarmSendDelivery } from '../../swarm/src/index.ts';
+import type { Conversation } from './conversations.ts';
 import {
   previewAgentProfile,
   probeAgentProfile,
@@ -176,136 +175,6 @@ async function publishConversationSend(backend: Backend, p: any, assertCurrent?:
   }
 }
 
-/**
- * Option A: a normal owner follow-up in a conversation that hosts an open (active /
- * needs_attention) Swarm goes to that Swarm's coordinator, so the owner stays in one
- * continuous chat. A new context restarts the Coordinator's own context inside the Swarm's
- * serialized dispatch. Returns null when the message is not eligible (no open Swarm, a
- * native goal, a fork, a control turn, ...). Shared by `conversations.send`
- * and every server-side sender (queued inputs), so none of them can bypass the Swarm.
- */
-export async function routeOwnerMessageToOpenSwarm(
-  backend: Backend,
-  p: Record<string, any>,
-): Promise<{
-  conversation: Conversation;
-  turn: ReturnType<Backend['conversations']['getTurn']>;
-  swarm_delivery: SwarmMainChatDelivery;
-} | null> {
-  const openSwarm = backend.swarmService.findOpenSwarmForConversation(p.conversation_id);
-  const hasAttachments = Array.isArray(p.attachments) && p.attachments.length > 0;
-  const hasText = typeof p.text === 'string' && p.text.trim().length > 0;
-  const canRouteToOpenSwarm =
-    openSwarm !== null &&
-    (hasText || hasAttachments) &&
-    !p.work_location &&
-    !p.native_goal &&
-    !p.native_goal_id &&
-    !p.native_goal_action &&
-    !p.control &&
-    !p.fork_from &&
-    !p.agent_profile_id;
-  if (!canRouteToOpenSwarm) return null;
-  const convRow = backend.db
-    .prepare('SELECT id, deleted_at, archived_at FROM conversations WHERE id=?')
-    .get(p.conversation_id) as
-    | { id?: unknown; deleted_at?: unknown; archived_at?: unknown }
-    | undefined;
-  if (!convRow) fail('NOT_FOUND', 'Conversation not found.');
-  if (convRow.deleted_at) fail('CONVERSATION_DELETED', '此会话已删除。');
-  if (convRow.archived_at)
-    fail('CONVERSATION_ARCHIVED', '此会话已归档，请取消归档后继续。');
-  const sent = (await backend.swarmService.ownerInvoke('swarm.send', {
-    swarm_id: openSwarm.id,
-    text: typeof p.text === 'string' ? p.text : '',
-    attachments: hasAttachments ? p.attachments : [],
-    from_main_chat: true,
-    preferred_session_id: p.id,
-    await_dispatch: true,
-    ...(p.new_context ? { new_context: true } : {}),
-    idempotency_key: 'main_send_' + p.idempotency_key,
-  })) as { delivery?: SwarmSendDelivery } | undefined;
-  const hasPreferredTurn = Boolean(
-    backend.db
-      .prepare('SELECT 1 FROM conversation_turns WHERE id=? AND conversation_id=?')
-      .get(p.id, p.conversation_id),
-  );
-  const swarmDelivery = mainChatSwarmDelivery(openSwarm.id, hasPreferredTurn, sent?.delivery);
-  // Waiting on the board, the chat's latest turn is returned only as a valid anchor; the
-  // explicit delivery status tells the UI to keep the new bubble instead of dropping it.
-  const turnId = hasPreferredTurn
-    ? p.id
-    : backend.conversations.activePathLastTurnId(p.conversation_id);
-  if (!turnId) fail('BUSY', swarmDelivery.message);
-  return {
-    conversation: backend.conversations.get(p.conversation_id),
-    turn: backend.conversations.getTurn(turnId),
-    swarm_delivery: swarmDelivery,
-  };
-}
-
-const COORDINATOR_UNAVAILABLE_STATES = new Set([
-  'failed',
-  'stopped',
-  'unknown',
-  'waiting_for_user',
-  'killing',
-  'killed',
-]);
-
-/** Explicit main-chat delivery state for a message handed to the open Swarm. */
-export function mainChatSwarmDelivery(
-  swarmId: string,
-  dispatched: boolean,
-  delivery: SwarmSendDelivery | undefined,
-): SwarmMainChatDelivery {
-  const boardSeq = delivery?.board_seq ?? null;
-  const coordinatorState = delivery?.coordinator_state ?? 'unknown';
-  if (dispatched || delivery?.dispatched) {
-    return { status: 'dispatched', swarm_id: swarmId, board_seq: boardSeq, coordinator_state: coordinatorState,
-      message: '已交给 Swarm 主控处理。' };
-  }
-  const swarmStatus = delivery?.swarm_status ?? 'active';
-  if (COORDINATOR_UNAVAILABLE_STATES.has(coordinatorState) || swarmStatus !== 'active') {
-    return { status: 'coordinator_unavailable', swarm_id: swarmId, board_seq: boardSeq, coordinator_state: coordinatorState,
-      message: coordinatorState === 'unknown'
-        ? '消息已记录到 Swarm 看板，但主控状态未知（已隔离）。请先在 Swarm 面板确认主控状态，再唤醒它处理。'
-        : swarmStatus !== 'active'
-          ? `消息已记录到 Swarm 看板，但 Swarm 当前为「${swarmStatus}」，主控不会自动处理。请在 Swarm 面板恢复后再继续。`
-          : `消息已记录到 Swarm 看板，但主控当前为「${coordinatorState}」，不会自动处理。请在 Swarm 面板唤醒或重启主控。` };
-  }
-  return { status: 'queued_on_board', swarm_id: swarmId, board_seq: boardSeq, coordinator_state: coordinatorState,
-    message: coordinatorState === 'working'
-      ? '主控正在执行本轮，消息已在 Swarm 看板排队，主控会在合适的时机读取。'
-      : '消息已在 Swarm 看板排队，主控即将读取。' };
-}
-
-/**
- * Lets Conversations route server-side sends (queued inputs, background continuations,
- * usage-limit continuations) and new queued inputs through the open Swarm, exactly like
- * an owner `conversations.send`. Installed once by the backend.
- */
-export function installOpenSwarmConversationRouter(backend: Backend): void {
-  backend.conversations.openSwarmRouter = {
-    owns: (conversationId) => backend.swarmService.findOpenSwarmForConversation(conversationId) !== null,
-    isCoordinatorBusy: (conversationId) => backend.swarmService.isCoordinatorActiveForConversation(conversationId),
-    send: (input) => routeOwnerMessageToOpenSwarm(backend, input),
-    post: async (input) => {
-      const openSwarm = backend.swarmService.findOpenSwarmForConversation(input.conversation_id);
-      if (!openSwarm) fail('NOT_FOUND', 'The Swarm for this conversation is no longer open.');
-      await backend.swarmService.ownerInvoke('swarm.send', {
-        swarm_id: openSwarm.id,
-        text: input.text,
-        attachments: input.attachments,
-        priority: input.priority,
-        interrupt_if_unsteerable: input.interrupt_if_unsteerable,
-        from_main_chat: true,
-        idempotency_key: 'main_input_' + input.idempotency_key,
-      });
-    },
-  };
-}
-
 export async function dispatchManagementProcedure(
   backend: Backend,
   method: keyof typeof procedures,
@@ -330,8 +199,6 @@ export async function dispatchManagementProcedure(
     }
     if (method === 'terminals.preview') return backend.terminalPreviews.open(p);
   }
-  if (method === 'task_browsers.open_interactive_login')
-    return backend.dispatchProject(method, p, requestId);
   if (method.startsWith('task_browsers.')) {
     const host = backend.requireOpen(p.project_id);
     if (method === 'task_browsers.list') return backend.taskBrowsers.list(host, p.target);

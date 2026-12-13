@@ -52,12 +52,6 @@ import { SharedBrowserProxy, type SharedProxyRegistration } from './browser-shar
 import { BrowserDaemonPool, BrowserProfileStore, type BrowserProfileRecord } from './browser-daemon.ts';
 import { diagnoseBrowserLaunchFailure } from './browser-runtime-installer.ts';
 export type { BrowserActionStepInput, BrowserBatchStepOutcome, BrowserEmulateInput, BrowserEvalInput, BrowserScreenshotOptions, BrowserProfileRecord };
-interface InteractiveLogin {
-  ownerId: string;
-  host: Host;
-  abort: AbortController;
-  tabs: Map<string, { surface: Surface; state: BrowserLiveState }>;
-}
 interface Surface {
   channel: BrowserCreateOptions['channel'];
   id: string;
@@ -235,7 +229,6 @@ const snapshotOptionsSchema = z
 
 export class Browsers {
   live = new Map<string, Surface>();
-  private logins = new Map<string, InteractiveLogin>();
   onTabClosed?: (id: string) => void;
   onNewWindow?: (browserId: string, request: NewWindowRequest) => unknown;
   private creating = new Map<string, { projectId: string; abort: AbortController; done: Promise<unknown> }>();
@@ -319,33 +312,6 @@ export class Browsers {
       },
       proxy: this.sharedProxy?.stats() ?? null,
     };
-  }
-  activeInteractiveLogins(): Array<{
-    profile_id: string;
-    owner_browser_id: string;
-    project_id: string;
-    url: string;
-    title: string;
-  }> {
-    const items: Array<{
-      profile_id: string;
-      owner_browser_id: string;
-      project_id: string;
-      url: string;
-      title: string;
-    }> = [];
-    for (const [profileId, login] of this.logins) {
-      const ownerTab = login.tabs.get(login.ownerId);
-      const state = ownerTab?.state;
-      items.push({
-        profile_id: profileId,
-        owner_browser_id: login.ownerId,
-        project_id: login.host.config.workspace.id,
-        url: state?.display_url ?? state?.url ?? ownerTab?.surface.origin ?? '',
-        title: state?.title?.trim() || '',
-      });
-    }
-    return items;
   }
   activeCreations(): Array<{ browser_id: string; project_id: string }> {
     const items: Array<{ browser_id: string; project_id: string }> = [];
@@ -916,13 +882,12 @@ export class Browsers {
   }
   private startTab(
     host: Host, p: BrowserCreateOptions, signal?: AbortSignal, beforeNavigate?: () => void | Promise<void>,
-    restore?: { surface: Surface; state: BrowserLiveState },
   ) {
     if (this.closing || host.closed) fail('CANCELLED', 'Browser owner is closing.');
     if (this.creating.has(p.id)) fail('VERSION_CONFLICT', 'Browser creation is already in progress.');
     const abort = new AbortController();
     const combined = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
-    const done = this.createOwned(host, p, combined, beforeNavigate, restore);
+    const done = this.createOwned(host, p, combined, beforeNavigate);
     this.creating.set(p.id, { projectId: host.config.workspace.id, abort, done });
     void done.finally(() => this.creating.delete(p.id)).catch(() => {});
     return done;
@@ -932,14 +897,13 @@ export class Browsers {
     p: BrowserCreateOptions,
     signal: AbortSignal,
     beforeNavigate?: () => void | Promise<void>,
-    restore?: { surface: Surface; state: BrowserLiveState },
   ) {
     const current = () => {
       signal.throwIfAborted();
       if (host.closed) fail('CANCELLED', 'Browser owner is closing.');
     };
     current();
-    if (!restore && this.db.prepare('SELECT 1 FROM browser_instances WHERE id=?').get(p.id))
+    if (this.db.prepare('SELECT 1 FROM browser_instances WHERE id=?').get(p.id))
       fail(
         'VERSION_CONFLICT',
         'Browser IDs cannot be reused; existing grants bind the original browser identity.',
@@ -970,10 +934,9 @@ export class Browsers {
       } else {
         resolvedProfile = this.profiles.ensureProjectProfile(host.config.workspace.id);
       }
-      if (this.logins.has(resolvedProfile.id)) fail('BROWSER_PROFILE_BUSY', 'Finish interactive sign-in first.');
       this.profiles.touch(resolvedProfile.id);
     }
-    if (!restore) this.db
+    this.db
       .prepare(
         'INSERT INTO browser_instances(id,project_id,origin,status,created_at,updated_at,navigation_mode,profile_id,restorable) VALUES(?,?,?,?,?,?,?,?,?)',
       )
@@ -1133,9 +1096,9 @@ export class Browsers {
         ax,
         observer,
         interaction: new BrowserLive(page, p.id, origin, (kind, data) => this.event(surface, kind, data), mode,
-          failureProbe, undefined, (request) => this.onNewWindow?.(p.id, request), p.display_origin, restore?.state),
-        events: restore?.surface.events ?? [],
-        sequence: restore?.surface.sequence ?? 0,
+          failureProbe, undefined, (request) => this.onNewWindow?.(p.id, request), p.display_origin),
+        events: [],
+        sequence: 0,
       };
       interaction = surface.interaction;
       interaction.setNavigationHook(() => surface.ax.clearForNavigation());
@@ -1228,7 +1191,7 @@ export class Browsers {
       const routeSource = network?.routeSource ?? sharedProxyReg?.routeSource;
       if (routeSource) this.event(surface,'network.route',{mode,route:routeSource,
         ...(mode === 'public_web' ? { pinned_public_addresses:true } : { pinned_service_origin:origin })});
-      if (!restore) host.shutdownHooks.add(async () => {
+      host.shutdownHooks.add(async () => {
         await this.close(host, p.id);
       });
       if (!claimed) timing?.mark('route_setup');
@@ -1328,73 +1291,7 @@ export class Browsers {
   ) {
     return this.get(host, id).interaction.resolveSendConfirmation(confirmationId, decision);
   }
-  async openInteractiveLogin(host: Host, id: string) {
-    if (this.closing || host.closed) fail('CANCELLED', 'Browser owner is closing.');
-    const surface = this.get(host, id);
-    const profileId = surface.profile_id;
-    if (surface.navigation_mode !== 'public_web' || !profileId)
-      fail('INVALID_REQUEST', 'Interactive sign-in requires a persistent public web tab.');
-    const profile = this.profiles.get(profileId);
-    if (!profile || profile.archived_at) fail('NOT_FOUND', 'Browser profile is unavailable.');
-    if (profile.project_id && profile.project_id !== host.config.workspace.id)
-      fail('SCOPE_DENIED', 'Browser profile belongs to another project.');
-    const pool = this.daemonPool;
-    if (!pool || this.logins.has(profileId) ||
-        this.db.prepare("SELECT 1 FROM browser_instances WHERE profile_id=? AND status='creating'").get(profileId))
-      fail('BROWSER_PROFILE_BUSY', 'Wait for this profile to finish opening.');
-    // Chromium locks the whole directory. Pause all its tabs before releasing that lock.
-    const login: InteractiveLogin = { ownerId: id, host, abort: new AbortController(), tabs: new Map() };
-    for (const tab of this.live.values()) {
-      if (tab.profile_id !== profileId) continue;
-      if (tab.project_id !== surface.project_id || tab.navigation_mode !== 'public_web')
-        fail('BROWSER_PROFILE_BUSY', 'This profile is in use by another project or service.');
-      const state = tab.interaction.state();
-      publicBrowserTarget(state.url);
-      login.tabs.set(tab.id, { surface: tab, state });
-    }
-    this.logins.set(profileId, login);
-    try {
-      const target = login.tabs.get(id)!.state.url;
-      await Promise.all([...login.tabs.values()].map(({ surface: tab }) => {
-        this.live.delete(tab.id);
-        this.db.prepare("UPDATE browser_instances SET status='creating' WHERE id=?").run(tab.id);
-        return this.closeSurfaceResources(tab.id, tab.project_id, {
-          ...tab, sharedProxyReg: undefined,
-        });
-      }));
-      const window = await pool.openInteractiveLogin(profileId, target, surface.channel, login.abort.signal);
-      void window.closed.then(() => this.restoreLoginTabs(profileId, login));
-      return { id, opened: true };
-    } catch (error) {
-      this.restoreLoginTabs(profileId, login);
-      throw error;
-    }
-  }
-  private restoreLoginTabs(profileId: string, login: InteractiveLogin) {
-    if (this.logins.get(profileId) !== login) return;
-    this.logins.delete(profileId);
-    for (const [id, tab] of login.tabs) {
-      if (this.closing || login.host.closed || this.profiles.get(profileId)?.archived_at) {
-        this.terminal(id, 'closed');
-        continue;
-      }
-      const { state, surface } = tab;
-      // Only this internal handback may rebind the existing ID. No URLs come from the RPC.
-      void this.startTab(login.host, {
-        id, profile_id: profileId, navigation_mode: 'public_web', channel: surface.channel,
-        url: state.url, width: state.width, height: state.height, initial_snapshot: false,
-      }, undefined, undefined, tab).catch(() => this.terminal(id, 'failed'));
-    }
-  }
-  private cancelLogin(profileId: string) {
-    const login = this.logins.get(profileId);
-    if (!login) return;
-    this.logins.delete(profileId);
-    login.abort.abort();
-    for (const id of login.tabs.keys()) this.terminal(id, 'closed');
-  }
   async closeProfile(profileId: string): Promise<void> {
-    this.cancelLogin(profileId);
     await this.daemonPool?.closeProfile(profileId);
   }
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
@@ -2227,17 +2124,6 @@ export class Browsers {
     };
   }
   async close(host: Host, id: string) {
-    for (const [profileId, login] of this.logins) {
-      if (!login.tabs.has(id)) continue;
-      if (login.host !== host) fail('SCOPE_DENIED', 'Browser belongs to another project.');
-      login.tabs.delete(id);
-      this.terminal(id, 'closed');
-      if (id === login.ownerId) {
-        login.abort.abort();
-        await this.daemonPool?.closeProfile(profileId);
-      }
-      return { closed: true };
-    }
     const creating = this.creating.get(id);
     if (creating) {
       if (creating.projectId !== host.config.workspace.id) fail('SCOPE_DENIED', 'Browser belongs to another project.');
@@ -2334,7 +2220,6 @@ export class Browsers {
     return (this.closing ??= this.closeAllOwned().finally(() => { this.closing = undefined; }));
   }
   private async closeAllOwned() {
-    for (const id of this.logins.keys()) this.cancelLogin(id);
     const standbyDiscard = this.discardStandby();
     const creating = [...this.creating.values()];
     for (const pending of creating) pending.abort.abort();

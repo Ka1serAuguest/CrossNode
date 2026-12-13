@@ -51,14 +51,6 @@ export const MANAGED_CHROMIUM_REVISION: {
   },
 };
 
-// Chrome Headless Shell cannot display an interactive window, even with headless: false.
-const windowsDesktopBuild: ManagedChromiumBuild = {
-  url: 'https://storage.googleapis.com/chrome-for-testing-public/' + REVISION + '/win64/chrome-win64.zip',
-  executable: 'chrome-win64/chrome.exe',
-  size: 207073013,
-  sha256: '220021ecfdad08c116fc71a153e65e3861ba841c531afc4f7acc7bd5d44b41db',
-};
-
 export interface BrowserExecutableResolution {
   executablePath?: string;
   channel?: 'chrome' | 'msedge';
@@ -89,7 +81,6 @@ export interface ResolveBrowserOptions {
   bundledMacosPath?: string;
   /** Skip OS-installed browsers (e.g. when enterprise proxy policy overrides --proxy-server). */
   skipSystemBrowsers?: boolean;
-  visible?: boolean;
 }
 
 export function resolvePlatformKey(
@@ -102,13 +93,8 @@ export function resolvePlatformKey(
   return null;
 }
 
-const managedDirectory = (stateDir: string, key: BrowserPlatformKey, visible?: boolean) =>
-  path.join(stateDir, 'runtime', 'chromium', MANAGED_CHROMIUM_REVISION.revision, visible ? key + '-desktop' : key);
-
-function managedBuild(key: BrowserPlatformKey, visible?: boolean) {
-  if (visible) return key === 'win64' ? windowsDesktopBuild : undefined;
-  return MANAGED_CHROMIUM_REVISION.platforms[key];
-}
+const managedDirectory = (stateDir: string, key: BrowserPlatformKey) =>
+  path.join(stateDir, 'runtime', 'chromium', MANAGED_CHROMIUM_REVISION.revision, key);
 
 function systemBrowsers(
   platform: NodeJS.Platform,
@@ -171,14 +157,15 @@ export function resolveBrowserExecutable(options: ResolveBrowserOptions = {}): B
     platformKey,
   });
   const configured = env.CROSSNODE_BROWSER_EXECUTABLE;
-  if (configured && exists(configured) && !(options.visible && /headless[-_]shell/i.test(configured)))
-    return found(configured, 'env');
-  const build = key && managedBuild(key, options.visible);
-  if (options.stateDir && key && build) {
-    const cached = path.join(managedDirectory(options.stateDir, key, options.visible), build.executable);
+  if (configured && exists(configured)) return found(configured, 'env');
+  if (options.stateDir && key) {
+    const cached = path.join(
+      managedDirectory(options.stateDir, key),
+      MANAGED_CHROMIUM_REVISION.platforms[key].executable,
+    );
     if (exists(cached)) return found(cached, 'managed_cache');
   }
-  if (platform === 'darwin' && !options.visible) {
+  if (platform === 'darwin') {
     const bundled =
       options.bundledMacosPath ??
       fileURLToPath(new URL('../../../dist/native/browser/chrome-headless-shell', import.meta.url));
@@ -224,9 +211,9 @@ export async function ensureManagedChromium(
   if (resolved.executablePath || env.CROSSNODE_BROWSER_AUTO_DOWNLOAD === '0') return resolved;
   const key = resolvePlatformKey(options.platform ?? process.platform, options.arch ?? process.arch);
   // Without a published build the Playwright channel remains the only option.
-  if (!key || !managedBuild(key, options.visible)) return resolved;
+  if (!key) return resolved;
   options.signal?.throwIfAborted();
-  const directory = managedDirectory(options.stateDir, key, options.visible);
+  const directory = managedDirectory(options.stateDir, key);
   let download = downloads.get(directory);
   if (!download || download.abort.signal.aborted) {
     const abort = new AbortController();
@@ -262,7 +249,7 @@ async function install(
   options: EnsureChromiumOptions,
   abort: AbortSignal,
 ): Promise<string> {
-  const pinned = managedBuild(key, options.visible)!;
+  const pinned = MANAGED_CHROMIUM_REVISION.platforms[key];
   const expected = options.integrity ?? pinned;
   const signal = AbortSignal.any([abort, AbortSignal.timeout(15 * 60_000)]);
   const parent = path.dirname(directory);

@@ -26,13 +26,6 @@ export const dashboardContextCategorySchema = z.object({
   quality: z.enum(['reported', 'estimated']),
 }).strict();
 export const dashboardContextBreakdownSchema = z.object({
-  auto_compact: z.object({
-    enabled: z.boolean(),
-    threshold_tokens: count.nullable(),
-    source: z.enum(['native', 'host']),
-    ineffective: z.boolean().optional(),
-    pending_restart: z.boolean().optional(),
-  }).strict().optional(),
   basis: z.enum(['native', 'estimated']),
   categories: z.array(dashboardContextCategorySchema).max(32),
   details: z.object({

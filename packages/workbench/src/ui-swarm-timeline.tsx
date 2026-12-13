@@ -93,7 +93,10 @@ function describeRow({ node, ask, reply, child }: Entry) {
 
 export function SwarmTimeline({ messages, links, runs, members, onJumpToMessage, onSelectMember }: SwarmTimelineProps) {
   const locale = useLocale();
-  const model = useMemo(() => buildSwarmTimelineModel({ messages, links, runs, members }), [messages, links, runs, members, locale]);
+  const model = useMemo(() => {
+    void locale;
+    return buildSwarmTimelineModel({ messages, links, runs, members });
+  }, [messages, links, runs, members, locale]);
   const rows = useMemo(() => timelineEntries(model), [model]);
   const canvas = useRef<HTMLDivElement>(null);
   const [anchors, setAnchors] = useState<number[]>([]);

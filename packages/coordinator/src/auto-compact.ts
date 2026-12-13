@@ -1,5 +1,13 @@
 import type { AutoCompactOption } from '../../agent-host/src/inference-options.ts';
-import type { DashboardContextBreakdown, DashboardUpdate } from '../../contracts/src/dashboard.ts';
+import type { DashboardUpdate } from '../../contracts/src/dashboard.ts';
+
+export interface AutoCompactReading {
+  enabled: boolean;
+  threshold_tokens: number | null;
+  source: 'native' | 'host';
+  ineffective?: boolean;
+  pending_restart?: boolean;
+}
 
 export type AutoCompactTriggerFn = (input: {
   conversation_id: string;
@@ -98,8 +106,8 @@ export class AutoCompactController {
     configured: AutoCompactOption | null | undefined;
     runtimeLaunchedWith?: AutoCompactOption | null;
     hasActiveRuntime?: boolean;
-    nativeReported?: DashboardContextBreakdown['auto_compact'];
-  }): NonNullable<DashboardContextBreakdown['auto_compact']> {
+    nativeReported?: AutoCompactReading;
+  }): AutoCompactReading {
     const state = this.states.get(input.conversationId);
     const key = autoCompactKey(input.configured);
     const ineffective = !!state && state.ineffective_key === key && key.startsWith('window:');

@@ -58,7 +58,7 @@
 .center-stage-field span { flex: 0 0 58px; }
 .center-stage-foot, .browser-attention { justify-content: space-between; }
 .browser-attention { background: var(--paper-2); padding: 4px 10px; overflow-wrap: anywhere; }
-.browser-attention .btn, .center-stage-foot .btn { flex: none; }
+.center-stage-foot .btn { flex: none; }
 .browser-stage-layout { flex: none; }
 .browser-stage-views {
   flex: 1; display: grid; min-width: 0; min-height: 0;

@@ -658,16 +658,6 @@ export interface SwarmMemberActivitySummary {
   last_activity_at: string;
 }
 
-/** What `swarm.send` did with an owner message (returned next to the snapshot). */
-export interface SwarmSendDelivery {
-  /** Board seq of the owner directive. */
-  board_seq: number;
-  /** True when a Coordinator turn has picked the message up. */
-  dispatched: boolean;
-  coordinator_state: SwarmMemberState;
-  swarm_status: SwarmStatus;
-}
-
 export interface SwarmProfileBadgeSummary {
   agent_profile_id: string;
   name: string;
@@ -744,11 +734,6 @@ export const swarmOwnerProcedures = {
         .max(32)
         .default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
       authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
-      /**
-       * The owner chose "new context" in the host conversation: the coordinator must start a fresh
-       * native session instead of resuming the host conversation's last (possibly broken) session.
-       */
-      new_context: z.boolean().optional(),
       idempotency_key: id.optional(),
     })
     .strict()
@@ -766,8 +751,6 @@ export const swarmOwnerProcedures = {
       authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
       from_main_chat: z.boolean().optional(),
       await_dispatch: z.boolean().optional(),
-      /** The Coordinator's next turn starts a fresh native context (the owner chose "new context"). */
-      new_context: z.boolean().optional(),
       idempotency_key: id,
     })
     .strict()

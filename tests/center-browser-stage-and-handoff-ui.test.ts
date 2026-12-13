@@ -77,8 +77,7 @@ test('only the browser dock owns the site strip and persistent live views', () =
   assert.match(dock, /appUrlOpen=\{urlTab === tab.browser_id\}/);
   assert.match(panelSource, /browser-sites-list/);
   assert.match(panelSource, /data-tone="gate"/);
-  assert.match(panelSource, /rpc\('task_browsers.open_interactive_login', \{ project_id: projectId, id \}\)/);
-  assert.match(panelSource, /setLoginHint\(tr/);
+  assert.doesNotMatch(panelSource, /open_interactive_login/);
   assert.match(liveSource, /data-app-window/, 'the live view marks its app-window presentation');
   assert.match(liveSource, /showChrome = !appWindow \|\| appUrlOpen/, 'the chrome collapses unless the URL pill is open');
   assert.match(
@@ -157,11 +156,10 @@ test('profile sizes read as human units', () => {
   assert.equal(formatProfileBytes(5 * 1024 * 1024), '5.0 MB');
 });
 
-test('the panel uses registered task browser procedures plus optional interactive login', () => {
+test('the panel uses only registered task browser procedures', () => {
   const methods = [...new Set([...panelSource.matchAll(/'(task_browsers\.[a-z_.]+)'/g)].map(match => match[1]!))];
   assert.ok(methods.length >= 6, 'the panel talks to the task browser API');
   for (const method of methods) {
-    if (method === 'task_browsers.open_interactive_login') continue;
     assert.ok(schema.includes('"' + method + '"'), method + ' is not a registered procedure');
   }
   for (const required of [

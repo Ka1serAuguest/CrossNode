@@ -121,7 +121,6 @@ import type { Verifications } from '../../coordinator/src/verifications.ts';
 import type { SquadStore } from '../../squads/src/store.ts';
 import type { FeedbackStore } from '../../squads/src/feedback.ts';
 import type { SquadService } from '../../coordinator/src/squad-service.ts';
-import type { SwarmUrgentDeliveryReceipt } from '../../coordinator/src/swarm-service.ts';
 import type {
   SwarmMemberMessageResult,
   SwarmMemberSessionsResult,
@@ -141,7 +140,6 @@ import type {
   SwarmReadBoardResult,
   SwarmRecord,
   SwarmScheduleRecord,
-  SwarmSendDelivery,
   SwarmSnapshot,
   SwarmTimelineRun,
 } from '../../swarm/src/index.ts';
@@ -712,7 +710,7 @@ type KnownResults = {
   'files.external_capabilities': Awaited<ReturnType<typeof externalCapabilities>>;
   'files.open_external': Awaited<ReturnType<typeof openProjectFileExternally>>;
   'swarm.start': SwarmSnapshot;
-  'swarm.send': SwarmSnapshot & { delivery?: SwarmSendDelivery };
+  'swarm.send': SwarmSnapshot;
   'swarm.snapshot': SwarmSnapshot;
   'swarm.list': { swarms: SwarmRecord[] };
   'swarm.pause': SwarmSnapshot;

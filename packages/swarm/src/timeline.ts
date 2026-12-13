@@ -43,10 +43,15 @@ export function listSwarmTimelineRuns(
     throw error;
   }
   const turns = new Map<string, number>();
-  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_turns'").get()) {
-    for (const turn of db.prepare(
-      'SELECT t.id,t.sequence FROM conversation_turns t JOIN swarm_member_sessions s ON s.session_id=t.id WHERE s.swarm_id=?',
-    ).all(swarmId)) turns.set(asString(turn.id), Number(turn.sequence));
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_turns'").get()) {
+      for (const turn of db.prepare(
+        'SELECT t.id,t.sequence FROM conversation_turns t JOIN swarm_member_sessions s ON s.session_id=t.id WHERE s.swarm_id=?',
+      ).all(swarmId)) turns.set(asString(turn.id), Number(turn.sequence));
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/no such (table|column)/i.test(message)) throw error;
   }
   return rows.map((row) => {
     const status = asString(row.status);

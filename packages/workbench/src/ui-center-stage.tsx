@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { client, mutate, read, toApiError, type Data } from './lib-api.ts';
+import { mutate, read, type Data } from './lib-api.ts';
 import { useLiveResource } from './lib-live-resource.ts';
 import { t as tr, useLocale } from './lib-i18n.ts';
 import { Button, ErrorNote, useAction } from './ui-kit.tsx';
@@ -39,10 +39,6 @@ type ProfileStatus = {
 
 const RECIPE_FIELDS = ['editor', 'send', 'stop', 'response', 'upload'] as const;
 
-// Optional on older coordinators. Keep this one procedure outside the durable intent queue.
-type LoginRpc = (method: 'task_browsers.open_interactive_login', params: { project_id: string; id: string }) => Promise<unknown>;
-const rpc = client.call.bind(client) as unknown as LoginRpc;
-
 export function BrowserSiteBar({
   base, list, tabs, current, onSelect, onOpen, onReload, readOnly, onToggleUrl, urlOpen,
 }: {
@@ -67,7 +63,6 @@ export function BrowserSiteBar({
   const [menu, setMenu] = useState<'settings' | 'add' | null>(null);
   const [url, setUrl] = useState('');
   const [label, setLabel] = useState('');
-  const [loginHint, setLoginHint] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const [recipeSite, setRecipeSite] = useState<'grokbot' | 'chatgpt' | 'gemini' | 'flow'>('grokbot');
   const [recipesOpen, setRecipesOpen] = useState(false);
@@ -186,23 +181,6 @@ export function BrowserSiteBar({
       ),
     );
 
-  const login = (id: string) => {
-    setMenu(null);
-    setLoginHint('');
-    void action.run('login', async () => {
-      try {
-        await rpc('task_browsers.open_interactive_login', { project_id: projectId, id });
-        onReload();
-      } catch (error) {
-        const failure = toApiError(error);
-        setLoginHint(tr('无法打开独立窗口，请在当前页面登录。', 'Window unavailable. Sign in on the current page.') + ' ' + failure.message);
-      }
-    });
-  };
-  const loginButton = (id?: string) => (
-    <Button small variant="quiet" icon="external" disabled={!id || readOnly || busy}
-      onClick={() => id && login(id)}>{tr('独立窗口登录', 'Sign in in visible window')}</Button>
-  );
   const gates = tabs.flatMap(tab => {
     const gate = extractSendConfirmation(tab.attention);
     return gate ? [{ tab, gate }] : [];
@@ -229,10 +207,6 @@ export function BrowserSiteBar({
       </div>
       {needsLogin && <div className="browser-attention" role="status">
         <span>{tr(describeAttention(reason), 'Sign in or complete verification.')}</span>
-        {loginButton(current.browser_id)}
-      </div>}
-      {loginHint && <div className="browser-attention" role="status">{loginHint}
-        <Button small variant="quiet" onClick={() => setLoginHint('')}>{tr('关闭', 'Dismiss')}</Button>
       </div>}
       <ErrorNote error={action.error} onDismiss={action.clear}/>
       {menu === 'add' && <form className="browser-site-menu" onSubmit={event => {
@@ -248,7 +222,6 @@ export function BrowserSiteBar({
           onClick={() => saveSites(prefs.customSites.filter(item => item.id !== site.id))}>× {site.label}</Button>)}
       </form>}
       {menu === 'settings' && <div className="browser-site-menu">
-        {loginButton(current?.browser_id)}
         <label><input type="checkbox" checked={somOn} disabled={readOnly || busy || !list}
           onChange={() => toggleSom(!somOn)} />{tr('角标标注 · SoM', 'Set-of-Mark overlay')}</label>
         <label><input type="checkbox" checked={appMode} disabled={readOnly || busy || !list}

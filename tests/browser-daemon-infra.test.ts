@@ -22,12 +22,6 @@ import {
   resolveBrowserExecutable,
   resolvePlatformKey,
 } from '../packages/coordinator/src/browser-runtime-installer.ts';
-import { procedures } from '../packages/coordinator/src/contracts.ts';
-import { dispatchManagementProcedure } from '../packages/coordinator/src/backend-dispatch.ts';
-import { dispatchProjectProcedure } from '../packages/coordinator/src/backend-dispatch-project.ts';
-import { Browsers } from '../packages/coordinator/src/browsers.ts';
-import { Artifacts } from '../packages/coordinator/src/artifacts.ts';
-import type { Host } from '../packages/p0-host/src/host.ts';
 import { BrowserDaemonPool, BrowserProfileStore } from '../packages/coordinator/src/browser-daemon.ts';
 import type { BrowserUpstream } from '../packages/coordinator/src/browser-network.ts';
 
@@ -711,74 +705,6 @@ test('persistent profiles share one context, scope the network and sleep when id
   assert.equal(launcher.profiles[2].context.closed, true);
   assert.equal(proxy.stats().activeContexts, 0);
   await last.release();
-});
-
-test('interactive sign-in RPC is Owner-scoped and accepts only an existing persistent public tab', async t => {
-  const method = 'task_browsers.open_interactive_login';
-  const params = { project_id: 'owner', id: 'tab' };
-  const schema = procedures[method];
-  assert.deepEqual(schema.parse(params), params);
-  for (const bad of [{ id: 'tab' }, { project_id: 'owner' }, { ...params, id: '' },
-    { ...params, url: 'https://site.example' }, { ...params, profile_id: 'other' }])
-    assert.equal(schema.safeParse(bad).success, false);
-  const db = new DatabaseSync(':memory:');
-  const browsers = new Browsers(new Artifacts(db), db, await temporary(t));
-  defer(t, () => db.close());
-  const host = { config: { workspace: { id: 'owner' } } } as Host;
-  const backend = {
-    browsers, updates: { assertAvailable: () => {} }, requireOpen: (id: string) => { assert.equal(id, 'owner'); return host; },
-    dispatchProject: () => dispatchProjectProcedure(backend as never, method, params),
-  };
-  const invoke = () => dispatchManagementProcedure(backend as never, method, params);
-  await assert.rejects(invoke(), { code: 'NOT_FOUND' });
-  const tab = { project_id: 'other', navigation_mode: 'public_web', profile_id: 'persistent' };
-  browsers.live.set(params.id, tab as never);
-  await assert.rejects(invoke(), { code: 'NOT_FOUND' });
-  tab.project_id = 'owner';
-  tab.navigation_mode = 'service';
-  await assert.rejects(invoke(), { code: 'INVALID_REQUEST' });
-  tab.navigation_mode = 'public_web';
-  tab.profile_id = '';
-  await assert.rejects(invoke(), { code: 'INVALID_REQUEST' });
-  tab.profile_id = browsers.profiles.ensureProjectProfile('other').id;
-  await assert.rejects(invoke(), { code: 'SCOPE_DENIED' });
-});
-
-test('interactive sign-in exclusively owns the persistent directory until window or pool close', async t => {
-  const stateDir = await temporary(t);
-  const profiles = profileStore(t, stateDir);
-  const proxy = await sharedProxy(t, { resolver: async () => [{ address: '93.184.216.34', family: 4 }] });
-  const launcher = fakeLauncher();
-  const pool = new BrowserDaemonPool({ profiles, proxy, launcher: launcher as any, resolveExecutable });
-  defer(t, () => pool.close());
-  const profile = profiles.ensureProjectProfile('project');
-  const tab = () => pool.acquirePersistentPage({ profileId: profile.id, mode: 'public_web', viewport });
-  const url = 'https://site.example/login';
-  const first = await tab();
-  await assert.rejects(pool.openInteractiveLogin(profile.id, 'http://localhost/'), { code: 'SCOPE_DENIED' });
-  await assert.rejects(pool.openInteractiveLogin(profile.id, url), { code: 'BROWSER_PROFILE_BUSY' });
-  await first.release();
-  const window = await pool.openInteractiveLogin(profile.id, url);
-  const [headless, visible] = launcher.profiles;
-  assert.ok(headless.context.closed);
-  assert.equal(visible.directory, profile.user_data_dir);
-  assert.equal(visible.context.options.headless, false);
-  assert.equal(visible.context.options.viewport, null);
-  assert.equal(visible.context.options.acceptDownloads, false);
-  assert.equal(visible.context.options.proxy.server, headless.context.options.proxy.server);
-  assert.equal(visible.context.pages()[0].url, url);
-  assert.equal(proxy.stats().activeContexts, 1);
-  await assert.rejects(tab(), { code: 'BROWSER_PROFILE_BUSY' });
-  await assert.rejects(pool.openInteractiveLogin(profile.id, url), { code: 'BROWSER_PROFILE_BUSY' });
-  await visible.context.close();
-  await window.closed;
-  assert.equal(proxy.stats().activeContexts, 0);
-  await (await tab()).release();
-  assert.equal(launcher.profiles[2].context.options.headless, true);
-  const another = await pool.openInteractiveLogin(profile.id, url);
-  await pool.close();
-  await another.closed;
-  assert.equal(proxy.stats().activeContexts, 0);
 });
 
 test('mixed network profiles require an explicit opt-in', async (t) => {

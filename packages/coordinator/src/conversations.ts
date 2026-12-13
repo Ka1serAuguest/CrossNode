@@ -293,19 +293,6 @@ export interface RuntimeHibernateDecision {
 }
 
 /** A durable chat owns messages; each send owns a separate scoped execution. */
-/**
- * How an owner message in a chat coordinated by an open Swarm was delivered. `turn` in the
- * same result is then the Coordinator turn that took it, or the chat's latest turn when the
- * message is waiting on the Swarm board; the UI keeps the sent bubble in either case.
- */
-export interface SwarmMainChatDelivery {
-  status: 'dispatched' | 'queued_on_board' | 'coordinator_unavailable';
-  swarm_id: string;
-  board_seq: number | null;
-  coordinator_state: string;
-  message: string;
-}
-
 export class Conversations {
   private changes?: ConversationChanges;
   readonly db: DatabaseSync;
@@ -334,32 +321,6 @@ export class Conversations {
   private nativeTitleStopped = false;
   canAutoResume?: (conversationId: string) => boolean;
   canAcceptInput?: (conversationId: string) => boolean;
-  /**
-   * Installed by the backend. While an open Swarm owns a conversation's main chat, owner
-   * messages sent from the server side (queued inputs) go to its coordinator exactly like an
-   * owner `conversations.send`; system continuations wait instead of racing the coordinator.
-   */
-  openSwarmRouter?: {
-    owns: (conversationId: string) => boolean;
-    /**
-     * True while the Swarm Coordinator runs a turn on this conversation's runtime, even one
-     * not attached to the chat (watchdog turns), so no direct turn is recorded meanwhile.
-     */
-    isCoordinatorBusy?: (conversationId: string) => boolean;
-    /** Null when this message is not eligible for the Swarm (fork, control, native goal, ...). */
-    send: (
-      input: Record<string, any>,
-    ) => Promise<{ conversation: Conversation; turn: ConversationTurn; swarm_delivery?: SwarmMainChatDelivery } | null>;
-    /** Posts a new owner input straight to the Swarm board (no conversation queue). */
-    post: (input: {
-      conversation_id: string;
-      text: string;
-      attachments: Array<{ artifact_id: string }>;
-      priority: 'normal' | 'urgent';
-      interrupt_if_unsteerable: boolean;
-      idempotency_key: string;
-    }) => Promise<void>;
-  };
   routeInterjectionSend?: (
     input: {
       conversation_id: string;
@@ -3881,20 +3842,6 @@ export class Conversations {
           'SYSTEM_CONTINUATION_MANAGED',
           'Background continuation turns are managed by the server. Send a new owner message instead.',
         );
-      const conversationId =
-        input && typeof input === 'object' && 'conversation_id' in input
-          ? String((input as { conversation_id: unknown }).conversation_id)
-          : '';
-      if (conversationId && this.openSwarmRouter?.owns(conversationId)) {
-        // The Swarm coordinator owns this chat: a server continuation would race it.
-        if (origin === 'system')
-          fail('BUSY', 'An open Swarm coordinates this conversation; the continuation waits until it closes.');
-        const routed = await this.openSwarmRouter.send(input as Record<string, any>);
-        if (routed) {
-          recorded = true;
-          return routed;
-        }
-      }
       return await this.sendIntent(
         input,
         origin,
@@ -4466,8 +4413,7 @@ export class Conversations {
     }
     this.assertWritable(this.row(conversation.id));
     if (conversation.active_session_id || this.pending.has(conversation.id) ||
-        this.interjections.hasOutstanding(conversation.id) || this.branchMutations.has(conversation.id) ||
-        this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id))
+        this.interjections.hasOutstanding(conversation.id) || this.branchMutations.has(conversation.id))
       fail('BUSY', 'Wait for the conversation to become idle.');
     const prepareId = args.prepare_id ?? randomUUID();
     const k = key(prepareId);
@@ -4622,9 +4568,6 @@ export class Conversations {
       ) {
         fail('BUSY', 'This conversation already has a turn in progress. Wait or cancel before switching Agent.');
       }
-      if (this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id)) {
-        fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
-      }
       if (
         this.db
           .prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?')
@@ -4691,9 +4634,6 @@ export class Conversations {
             'BUSY',
             'This conversation already has a turn in progress. Wait or cancel before switching Agent.',
           );
-        }
-        if (this.openSwarmRouter?.isCoordinatorBusy?.(freshConversation.id)) {
-          fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
         }
         if (
           this.db
@@ -5092,10 +5032,6 @@ export class Conversations {
       (!plan && this.branchMutations.has(conversation.id))
     )
       fail('BUSY', 'This conversation already has a turn in progress.');
-    // Checked before any turn row exists: a rejected send must not leave a context-reset turn
-    // behind that blanks the context and speed readings.
-    if (this.openSwarmRouter?.isCoordinatorBusy?.(conversation.id))
-      fail('BUSY', 'Swarm 主控正在后台执行中，请等待本轮结束或先停止它。');
     const profile = conversation.agent_profile;
     if (!profile || profile.archived_at)
       fail('AGENT_PROFILE_ARCHIVED', 'The conversation Agent is no longer available.');

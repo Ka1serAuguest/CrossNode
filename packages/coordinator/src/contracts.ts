@@ -93,7 +93,6 @@ export const procedures = {
   ...usageProcedures,
   ...trashProcedures,
   ...taskBrowserProcedures,
-  'task_browsers.open_interactive_login': project.extend({ id }),
   ...terminalProcedures,
   ...teamPermissionProcedures,
   ...conversationProcedures,

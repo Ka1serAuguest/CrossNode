@@ -107,7 +107,6 @@ export type {
   SwarmProvider,
   SwarmRecord,
   SwarmRuntimeState,
-  SwarmSendDelivery,
   SwarmSnapshot,
   SwarmSpawnInput,
   SwarmStatus,

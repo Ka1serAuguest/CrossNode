@@ -79,7 +79,6 @@ export interface BackgroundTaskItem {
     browser_id: string;
     url: string;
     hostname: string;
-    interactive_login?: boolean;
   } | null;
   service?: {
     service_id: string;
@@ -1004,44 +1003,6 @@ export function listBackgroundTasks(
       team_conversation_id: kind === 'team_conversation' ? targetId : null,
     };
   };
-
-  for (const login of backend.browsers.activeInteractiveLogins()) {
-    if (!includeProject(login.project_id)) continue;
-    claimedBrowserIds.add(login.owner_browser_id);
-    const hostname = extractHostname(login.url);
-    const target = resolveBrowserTarget(login.project_id, login.owner_browser_id);
-    const instanceRow = hasTable(backend, 'browser_instances')
-      ? (backend.db
-          .prepare('SELECT created_at FROM browser_instances WHERE id=?')
-          .get(login.owner_browser_id) as { created_at?: unknown } | undefined)
-      : undefined;
-
-    tasks.push({
-      id: `browser:${login.project_id}:${login.owner_browser_id}`,
-      kind: 'browser',
-      status: 'waiting',
-      title: summarizeOneLine(login.title || hostname || '交互式登录窗口', 60),
-      subtitle: withProjectPrefix(login.project_id, hostname ? `登录中 · ${hostname}` : '等待人工完成登录'),
-      project_id: login.project_id,
-      project_name: projectNames.get(login.project_id) ?? null,
-      started_at: instanceRow?.created_at ? String(instanceRow.created_at) : null,
-      conversation_id: target.conversation_id,
-      browser: {
-        browser_id: login.owner_browser_id,
-        url: login.url,
-        hostname,
-        interactive_login: true,
-      },
-      can_stop: true,
-      navigation: {
-        kind: 'browser',
-        project_id: login.project_id,
-        conversation_id: target.conversation_id,
-        team_conversation_id: target.team_conversation_id,
-        browser_id: login.owner_browser_id,
-      },
-    });
-  }
 
   for (const [browserId, surface] of backend.browsers.live.entries()) {
     if (claimedBrowserIds.has(browserId)) continue;
