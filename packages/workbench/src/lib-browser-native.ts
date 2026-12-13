@@ -28,13 +28,35 @@ export function embeddedBrowser() {
     .crossnodeDesktop?.embeddedBrowser;
 }
 
+export const globalOcclusionSelector =
+  '.modal-backdrop, [aria-modal="true"], [data-native-browser-occluded="true"]';
+export const overlayOcclusionSelector =
+  '[role="dialog"], [role="menu"], [role="listbox"], .browser-settings-popover';
 export const occlusionSelector =
-  '[role="dialog"], [role="menu"], [role="listbox"], .modal-backdrop, .browser-settings-popover, [data-native-browser-occluded="true"]';
+  globalOcclusionSelector + ', ' + overlayOcclusionSelector;
 
-export function nativeOccluded(doc: Pick<Document, 'hidden' | 'querySelectorAll'>) {
+function rectsOverlap(a: NativeBounds, b: NativeBounds): boolean {
+  return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 &&
+    a.x < b.x + b.width && a.x + a.width > b.x &&
+    a.y < b.y + b.height && a.y + a.height > b.y;
+}
+
+export function nativeOccluded(
+  doc: Pick<Document, 'hidden' | 'querySelectorAll'>,
+  slotRect?: NativeBounds | null,
+) {
   if (doc.hidden) return true;
   for (const element of doc.querySelectorAll(occlusionSelector)) {
-    if (element.getClientRects().length && element.checkVisibility({ visibilityProperty: true })) return true;
+    if (!element.getClientRects().length || !element.checkVisibility({ visibilityProperty: true })) continue;
+    const isGlobal = typeof element.matches === 'function' && element.matches(globalOcclusionSelector);
+    if (isGlobal) return true;
+    if (element.classList?.contains('turn-nav-bar-list')) continue;
+    if (slotRect && typeof element.getBoundingClientRect === 'function') {
+      const box = element.getBoundingClientRect();
+      if (rectsOverlap({ x: box.left, y: box.top, width: box.width, height: box.height }, slotRect)) return true;
+      continue;
+    }
+    return true;
   }
   return false;
 }

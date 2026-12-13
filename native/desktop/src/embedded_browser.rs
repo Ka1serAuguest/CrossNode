@@ -22,8 +22,16 @@ mod win {
     use tokio::sync::{Mutex, oneshot};
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
     use windows::{
-        Win32::Foundation::{E_FAIL, RECT},
-        core::{BOOL, HSTRING, Interface, PWSTR, Result as ComResult, w},
+        Win32::{
+            Foundation::{E_FAIL, HWND, RECT},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, HWND_TOP, SW_HIDE, SW_SHOWNA,
+                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
+                WS_CLIPSIBLINGS,
+            },
+        },
+        core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result as ComResult, w},
     };
 
     pub struct EmbeddedBrowserManager {
@@ -148,11 +156,94 @@ mod win {
     fn tab(id: &str) -> Option<Rc<Tab>> {
         TABS.with_borrow(|tabs| tabs.get(id).cloned())
     }
-    struct View(ICoreWebView2Controller);
+    struct OwnedHwnd(HWND);
+    impl OwnedHwnd {
+        fn create(parent: HWND) -> ComResult<Self> {
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    PCWSTR::null(),
+                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(parent),
+                    None,
+                    None,
+                    None,
+                )?;
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOOWNERZORDER | SWP_NOSIZE,
+                );
+                Ok(Self(hwnd))
+            }
+        }
+        fn handle(&self) -> HWND {
+            self.0
+        }
+        fn take(mut self) -> HWND {
+            let h = self.0;
+            self.0 = HWND::default();
+            h
+        }
+    }
+    impl Drop for OwnedHwnd {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                }
+            }
+        }
+    }
+
+    struct View(ICoreWebView2Controller, HWND);
+    impl View {
+        fn set_layout(&self, rect: RECT, visible: bool) -> ComResult<()> {
+            let width = (rect.right - rect.left).max(0);
+            let height = (rect.bottom - rect.top).max(0);
+            unsafe {
+                if visible && width > 0 && height > 0 {
+                    let _ = SetWindowPos(
+                        self.1,
+                        Some(HWND_TOP),
+                        rect.left,
+                        rect.top,
+                        width,
+                        height,
+                        SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
+                    let _ = ShowWindow(self.1, SW_SHOWNA);
+                    self.0.SetBounds(RECT {
+                        left: 0,
+                        top: 0,
+                        right: width,
+                        bottom: height,
+                    })?;
+                    self.0.SetIsVisible(true)?;
+                } else {
+                    self.0.SetIsVisible(false)?;
+                    let _ = ShowWindow(self.1, SW_HIDE);
+                }
+            }
+            Ok(())
+        }
+    }
     impl Drop for View {
         fn drop(&mut self) {
             unsafe {
                 let _ = self.0.Close();
+                if !self.1.is_invalid() {
+                    let _ = DestroyWindow(self.1);
+                }
             }
         }
     }
@@ -187,14 +278,11 @@ mod win {
             let scale = self.window.scale_factor().map_err(|_| E_FAIL)?;
             let bounds = self.bounds.get();
             let show = self.visible.get() && bounds.width >= 1. && bounds.height >= 1.;
-            let popup = self.popup.borrow().as_ref().map(|v| v.0.clone());
-            unsafe {
-                self.main.0.SetBounds(bounds.rect(scale, false))?;
-                self.main.0.SetIsVisible(show && popup.is_none())?;
-                if let Some(view) = popup {
-                    view.SetBounds(bounds.rect(scale, true))?;
-                    view.SetIsVisible(show && bounds.height > 28.)?;
-                }
+            let has_popup = self.popup.borrow().is_some();
+            self.main
+                .set_layout(bounds.rect(scale, false), show && !has_popup)?;
+            if let Some(view) = self.popup.borrow().as_ref() {
+                view.set_layout(bounds.rect(scale, true), show && bounds.height > 28.)?;
             }
             Ok(())
         }
@@ -263,13 +351,16 @@ mod win {
                 return Ok(());
             }
             let deferral = Deferral(args.GetDeferral()?);
+            let parent = tab.window.hwnd().map_err(|_| E_FAIL)?;
+            let host = OwnedHwnd::create(parent)?;
+            let host_handle = host.handle();
             tab.profile.env.CreateCoreWebView2Controller(
-                tab.window.hwnd().map_err(|_| E_FAIL)?,
+                host_handle,
                 &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                     move |result, controller| {
                         let _finish = deferral;
                         result?;
-                        let view = View(controller.ok_or(E_FAIL)?);
+                        let view = View(controller.ok_or(E_FAIL)?, host.take());
                         view.0.SetIsVisible(false)?;
                         let Some(tab) = weak.upgrade() else {
                             return Ok(());
@@ -292,7 +383,7 @@ mod win {
         unsafe {
             let core = view.0.CoreWebView2()?;
             let settings = core.Settings()?;
-            settings.SetAreDefaultContextMenusEnabled(false)?;
+            settings.SetAreDefaultContextMenusEnabled(true)?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetIsWebMessageEnabled(false)?;
             let mut token = 0;
@@ -445,14 +536,16 @@ mod win {
     }
     impl Create {
         fn controller(self, profile: Rc<Profile>) -> ComResult<()> {
-            let hwnd = self.window.hwnd().map_err(|_| E_FAIL)?;
+            let parent = self.window.hwnd().map_err(|_| E_FAIL)?;
+            let host = OwnedHwnd::create(parent)?;
+            let host_handle = host.handle();
             unsafe {
                 profile.env.clone().CreateCoreWebView2Controller(
-                    hwnd,
+                    host_handle,
                     &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
                         move |status, controller| {
                             status?;
-                            let main = View(controller.ok_or(E_FAIL)?);
+                            let main = View(controller.ok_or(E_FAIL)?, host.take());
                             main.0.SetIsVisible(false)?;
                             if self.reply.is_closed() || self.window.hwnd().is_err() {
                                 return Ok(());

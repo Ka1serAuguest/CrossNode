@@ -287,3 +287,40 @@ test('real Edge CDP binds two existing targets, preserves workers and popups and
     await browsers.close(host, 'tab-b');
     assert.equal(proxy.stats().activeContexts, 0);
   });
+
+test('non-overlapping inline listboxes (e.g. turn-nav-bar-list) do not occlude the native browser slot', () => {
+  const slot = { x: 800, y: 80, width: 520, height: 640 };
+  const makeDoc = (el: Record<string, unknown>) => ({
+    hidden: false,
+    querySelectorAll: () => [el] as unknown as NodeListOf<Element>,
+  });
+  // Always-visible turn navigator listbox on chat edge must never hide the browser
+  assert.equal(nativeOccluded(makeDoc({
+    classList: { contains: (c: string) => c === 'turn-nav-bar-list' },
+    matches: () => false,
+    getClientRects: () => [{ width: 24, height: 400 }],
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ left: 760, top: 100, width: 24, height: 400 }),
+  }), slot), false);
+  // Far-away listbox on left sidebar does not overlap slot
+  assert.equal(nativeOccluded(makeDoc({
+    matches: () => false,
+    getClientRects: () => [{ width: 220, height: 300 }],
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ left: 20, top: 80, width: 220, height: 300 }),
+  }), slot), false);
+  // Overlapping popover/menu DOES occlude
+  assert.equal(nativeOccluded(makeDoc({
+    matches: () => false,
+    getClientRects: () => [{ width: 220, height: 180 }],
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ left: 900, top: 90, width: 220, height: 180 }),
+  }), slot), true);
+  // Global modal backdrop or data-native-browser-occluded ALWAYS occludes
+  assert.equal(nativeOccluded(makeDoc({
+    matches: () => true,
+    getClientRects: () => [{ width: 100, height: 100 }],
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+  }), slot), true);
+});

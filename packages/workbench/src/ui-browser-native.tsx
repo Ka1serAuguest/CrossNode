@@ -52,11 +52,12 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
     const sync = syncNativeSlot(bridge, browserId, fail);
     const update = () => {
       if (disposed) return;
-      if (nativeOccluded(document) || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+      const placement = nativePlacement(element.getBoundingClientRect(), window.innerWidth, window.innerHeight);
+      if (nativeOccluded(document, placement) || !element.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
         sync(null);
         return;
       }
-      sync(nativePlacement(element.getBoundingClientRect(), window.innerWidth, window.innerHeight));
+      sync(placement);
     };
     const offState = bridge.onState(event => {
       if (event.browser_id === browserId) setState(event);
