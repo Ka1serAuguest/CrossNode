@@ -7,7 +7,9 @@ import {
   mediaToolMetadata,
   imageToolPreviews,
   toolReceiptImages,
+  toolReceiptMedia,
   type StepImage,
+  type StepMedia,
 } from './lib-media-tools.ts';
 import { browserToolFailure, parseToolResultJson } from './lib-browser-tool-error.ts';
 import { errorPresentation, toolFailurePresentation, type FailurePresentation } from './lib-failure-presentation.ts';
@@ -46,6 +48,8 @@ export type Step = {
   files: string[];
   /** Current-file thumbnail references for explicit image reads; no embedded image data. */
   images?: StepImage[];
+  /** Immutable streaming artifact reference for `media_read` (video/audio/PDF/image); zero base64. */
+  media?: StepMedia;
   detail?: string;
   /** Native thinking block that preceded the visible text of this assistant message. */
   beforeMessageId?: string;
@@ -233,6 +237,15 @@ export function describeTool(rawName: string, input: unknown): Shape {
     }
     case 'images_read':
       return { kind: 'read', verb: tr('查看图片', 'View images'), target: join(paths), files: paths };
+    case 'media_read': {
+      const file = str(a.path);
+      return {
+        kind: 'read',
+        verb: tr('读取媒体', 'Read media'),
+        target: file || str(a.artifact_id),
+        files: file ? [file] : [],
+      };
+    }
     case 'video_frames': {
       const times = Array.isArray(a.timestamps_ms)
         ? a.timestamps_ms.filter((value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0).map(mediaTimestamp)
@@ -360,9 +373,11 @@ export function describeTool(rawName: string, input: unknown): Shape {
         kind: 'command',
         verb: tr('运行命令', 'Run command'),
         action: 'command_start',
-        target: [str(a.profile_id) || str(a.executable), ...(Array.isArray(a.args) ? a.args.map(String) : [])]
-          .filter(Boolean)
-          .join(' '),
+        target:
+          str(a.script) ||
+          [str(a.profile_id) || str(a.executable), ...(Array.isArray(a.args) ? a.args.map(String) : [])]
+            .filter(Boolean)
+            .join(' '),
         files: [],
       };
     case 'commands_status':
@@ -677,8 +692,16 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
   const codexNativeCompleted = new Set<Step>();
   const codexApprovalDecisions = new Set<Step>();
   type HostImageReceipt = NonNullable<ReturnType<typeof toolReceiptImages>>;
-  const hostReceipts: Array<{ tool: string; input: unknown; result: unknown; imageReceipt?: HostImageReceipt }> = [];
+  type HostMediaReceipt = NonNullable<ReturnType<typeof toolReceiptMedia>>;
+  const hostReceipts: Array<{
+    tool: string;
+    input: unknown;
+    result: unknown;
+    imageReceipt?: HostImageReceipt;
+    mediaReceipt?: HostMediaReceipt;
+  }> = [];
   const appliedImageReceipts = new Set<string>();
+  const appliedMediaReceipts = new Set<string>();
   const acpTools = new Map<string, Rec>();
   // Streaming reasoning (ACP `agent_thought_chunk`, generic `reasoning.delta`) arrives as many
   // small events. They accumulate into ONE thinking step that keeps the id of its first chunk, so
@@ -821,9 +844,16 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
       '}'
     );
   };
-  const applyHostReceipt = (tool: string, input: unknown, result: unknown, imageReceipt?: HostImageReceipt) => {
+  const applyHostReceipt = (
+    tool: string,
+    input: unknown,
+    result: unknown,
+    imageReceipt?: HostImageReceipt,
+    mediaReceipt?: HostMediaReceipt,
+  ) => {
     const normalized = tool.replace(/^mcp__crossnode__/, '').replace(/^crossnode_/, '');
     if (imageReceipt && appliedImageReceipts.has(imageReceipt.receiptId)) return true;
+    if (mediaReceipt && appliedMediaReceipts.has(mediaReceipt.receiptId)) return true;
     const operationId = receiptIdentity(input, 'operation_id');
     const idempotencyKey = receiptIdentity(input, 'idempotency_key');
     const matchesInput = (step: Step) => {
@@ -849,6 +879,23 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
           : undefined;
       step.images = imageReceipt.images.map((item) => (sharedCrop ? { ...item, crop: sharedCrop } : item));
       appliedImageReceipts.add(imageReceipt.receiptId);
+    };
+    const attachMediaReceipt = (step: Step) => {
+      if (!mediaReceipt || appliedMediaReceipts.has(mediaReceipt.receiptId) || step.status !== 'ok') return;
+      step.media = mediaReceipt.media;
+      if (
+        mediaReceipt.media.media_kind === 'image' &&
+        (mediaReceipt.media.artifact.mime_type === 'image/png' ||
+          mediaReceipt.media.artifact.mime_type === 'image/jpeg')
+      ) {
+        step.images = [
+          {
+            path: mediaReceipt.media.source_path,
+            artifact: mediaReceipt.media.artifact,
+          },
+        ];
+      }
+      appliedMediaReceipts.add(mediaReceipt.receiptId);
     };
     const candidates = steps.filter((step) => {
       if (operationId)
@@ -889,7 +936,9 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
         ? candidates[0]
         : normalized === 'images_read' && imageReceipt
           ? candidates.find((step) => !step.images?.some((img) => Boolean(img.artifact)))
-          : undefined;
+          : normalized === 'media_read' && mediaReceipt
+            ? candidates.find((step) => !step.media)
+            : undefined;
     if (!candidate) {
       if (normalized === 'images_read' && imageReceipt) {
         const settledCandidate = steps.find(
@@ -904,10 +953,24 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
           return true;
         }
       }
+      if (normalized === 'media_read' && mediaReceipt) {
+        const settledCandidate = steps.find(
+          (step) =>
+            step.toolName === normalized &&
+            step.status === 'ok' &&
+            !step.media &&
+            matchesInput(step),
+        );
+        if (settledCandidate) {
+          attachMediaReceipt(settledCandidate);
+          return true;
+        }
+      }
       return false;
     }
     settle(candidate, result, false);
     attachImageReceipt(candidate);
+    attachMediaReceipt(candidate);
     if (provider === 'codex') codexToolReceipts.add(candidate);
     if (candidate.toolName === normalized && ['commands_output', 'commands_status'].includes(normalized)
       && operationData(result)?.status && candidate.operationId === operationId)
@@ -1023,6 +1086,7 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
       const input = payload.input;
       const result = payload.result;
       const imageReceipt = tool === 'images_read' ? toolReceiptImages(payload.projection) : undefined;
+      const mediaReceipt = tool === 'media_read' ? toolReceiptMedia(payload.projection) : undefined;
       if (imageReceipt && (provider === 'antigravity' || provider === 'minimax' || provider === 'zcode' || provider === 'grok')) {
         // ACP does not expose MCP image blocks or this transport's request ID.
         // Display only the Host's actual returned bytes; never guess a native call by path.
@@ -1031,8 +1095,14 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
         if (step.status === 'ok') step.images = imageReceipt.images;
         continue;
       }
-      if (!applyHostReceipt(tool, input, result, imageReceipt))
-        hostReceipts.push({ tool, input, result, ...(imageReceipt ? { imageReceipt } : {}) });
+      if (!applyHostReceipt(tool, input, result, imageReceipt, mediaReceipt))
+        hostReceipts.push({
+          tool,
+          input,
+          result,
+          ...(imageReceipt ? { imageReceipt } : {}),
+          ...(mediaReceipt ? { mediaReceipt } : {}),
+        });
       continue;
     }
     if (native.type === 'crossnode.error') {
@@ -1459,7 +1529,28 @@ function buildStepsNow(provider: string, events: StepEvent[], finished: boolean)
   // event. Replay them once against the completed call list; if they still do
   // not match, keep the native step unresolved instead of guessing an outcome.
   tagSteps(previousSequence);
-  for (const receipt of hostReceipts) applyHostReceipt(receipt.tool, receipt.input, receipt.result, receipt.imageReceipt);
+  for (const receipt of hostReceipts) {
+    const matched = applyHostReceipt(
+      receipt.tool,
+      receipt.input,
+      receipt.result,
+      receipt.imageReceipt,
+      receipt.mediaReceipt,
+    );
+    if (
+      !matched &&
+      receipt.mediaReceipt &&
+      !appliedMediaReceipts.has(receipt.mediaReceipt.receiptId) &&
+      (provider === 'antigravity' || provider === 'minimax' || provider === 'zcode' || provider === 'grok')
+    ) {
+      const step = addTool('host:' + receipt.mediaReceipt.receiptId, receipt.tool, receipt.input);
+      settle(step, receipt.result, false);
+      if (step.status === 'ok') {
+        step.media = receipt.mediaReceipt.media;
+        appliedMediaReceipts.add(receipt.mediaReceipt.receiptId);
+      }
+    }
+  }
   const folded = foldPolls(steps, finished);
   for (const step of folded) {
     const failure = toolFailurePresentation(step.result, step.input, step.status, true, step.output);

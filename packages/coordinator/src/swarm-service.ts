@@ -2869,6 +2869,91 @@ export class SwarmService {
     return unique;
   }
 
+  private readMemberPlanSummary(
+    swarmId: string,
+    member: SwarmMemberRecord,
+  ): { total: number; completed: number; current_step: string | null } | null {
+    let sessionId: string | null = member.active_session_id ?? null;
+    let status = member.member_state === 'working' ? 'running' : 'succeeded';
+    if (!sessionId) {
+      try {
+        const latest = this.db
+          .prepare(
+            `SELECT session_id, status
+             FROM swarm_member_sessions
+             WHERE swarm_id = ? AND member_name = ?
+             ORDER BY created_at DESC, rowid DESC
+             LIMIT 1`,
+          )
+          .get(swarmId, member.name) as { session_id?: unknown; status?: unknown } | undefined;
+        if (typeof latest?.session_id === 'string' && latest.session_id) {
+          sessionId = latest.session_id;
+          if (typeof latest.status === 'string' && latest.status) {
+            status = latest.status;
+          }
+        }
+      } catch {
+        sessionId = null;
+      }
+    }
+    if (!sessionId) return null;
+    try {
+      const projected = this.readSessionAssistantOutput(sessionId, status);
+      const plan = projected?.output?.plan;
+      if (!plan || !Array.isArray(plan.items) || plan.items.length === 0) return null;
+      const total = plan.items.length;
+      const completed = plan.items.filter((item) => item.status === 'completed').length;
+      const current =
+        plan.items.find((item) => item.status === 'in_progress') ??
+        plan.items.find((item) => item.status === 'pending') ??
+        null;
+      return {
+        total,
+        completed,
+        current_step: current ? current.text : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Read-only busy-worker Swarm board hint attached to non-`swarm_*` Host tool responses.
+   * Never mutates `delivered_seq` or `acked_seq`.
+   */
+  scopedSwarmHint(
+    grant: Grant,
+  ): { unread_count: number; has_urgent: boolean; hint: string } | null {
+    if (this.closed || !grant.swarm || grant.swarm.role !== 'worker') return null;
+    try {
+      const swarm = this.store.getSwarm(grant.swarm.swarm_id);
+      if (swarm.project_id !== grant.workspace_id) return null;
+      const member = this.store.getMember(swarm.id, grant.swarm.member_name);
+      if (
+        member.member_id !== grant.swarm.member_id ||
+        member.active_grant_id !== grant.id ||
+        member.member_state !== 'working' ||
+        swarm.board_head_seq <= member.delivered_seq
+      ) {
+        return null;
+      }
+      const page = this.store.readBoardMessages(swarm.id, {
+        from_seq: member.delivered_seq + 1,
+        to_seq: swarm.board_head_seq,
+        limit: 200,
+      });
+      const unreadExternal = page.messages.filter((msg) => msg.sender_name !== member.name);
+      if (unreadExternal.length === 0) return null;
+      return {
+        unread_count: unreadExternal.length,
+        has_urgent: unreadExternal.some((msg) => msg.priority === 'urgent'),
+        hint: 'New Swarm board messages pending; call swarm_read_board when safe.',
+      };
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Authoritative MCP tool dispatch entry wired from `Host.scopedSwarmTool`.
    * Caller identity is derived solely from the authenticated `grant`, never from tool arguments.
@@ -2984,7 +3069,10 @@ export class SwarmService {
             member_state: m.member_state,
             runtime_state: m.runtime_state,
             delivered_seq: m.delivered_seq,
+            acked_seq: m.acked_seq,
+            unread_seq_lag: Math.max(0, snap.swarm.board_head_seq - m.delivered_seq),
             pending_wake_seq: m.pending_wake_seq,
+            plan_summary: this.readMemberPlanSummary(swarm.id, m),
             verified_tree_oid: m.verified_tree_oid,
             last_error: sanitizeSwarmMemberError(m.last_error),
           })),
@@ -3150,11 +3238,26 @@ export class SwarmService {
           kind: args.kind,
           priority: args.priority,
         });
+        const freshBoardHead = this.store.getSwarm(swarm.id).board_head_seq;
+        const targetDeliveryStates = routed.receipts.map((receipt) => {
+          const targetMember = this.store.getMember(swarm.id, receipt.target_name);
+          return {
+            target_name: targetMember.name,
+            delivery_status: receipt.status,
+            member_state: targetMember.member_state,
+            runtime_state: targetMember.runtime_state,
+            delivered_seq: targetMember.delivered_seq,
+            acked_seq: targetMember.acked_seq,
+            pending_wake_seq: targetMember.pending_wake_seq,
+            unread_seq_lag: Math.max(0, freshBoardHead - targetMember.delivered_seq),
+          };
+        });
         data = {
           seq: routed.message.seq,
           id: routed.message.id,
           replayed: routed.replayed,
           delivery_receipts: routed.receipts,
+          target_delivery_states: targetDeliveryStates,
           ...(urgentDeliveries.length > 0 ? { urgent_deliveries: urgentDeliveries } : {}),
           ...(collected.evidence ? { attested_evidence: collected.evidence } : {}),
           ...(collected.unverified_refs.length > 0

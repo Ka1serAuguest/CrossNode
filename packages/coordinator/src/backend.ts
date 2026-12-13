@@ -121,7 +121,7 @@ import { Tasks } from './tasks.ts';
 import { Artifacts } from './artifacts.ts';
 import { validateSessionAttachments } from './session-attachments.ts';
 import { imageLimitsForProvider } from '../../agent-host/src/image-input.ts';
-import { captureToolImageReceipt } from './tool-image-receipts.ts';
+import { captureToolImageReceipt, captureToolMediaReceipt } from './tool-image-receipts.ts';
 import { Services } from './services.ts';
 import { Workspaces } from './workspaces.ts';
 import { CheckoutLeases } from './checkout-leases.ts';
@@ -3431,6 +3431,10 @@ export class Backend {
           'crop',
           'query',
           'profile_id',
+          'executable',
+          'args',
+          'script',
+          'shell',
           'browser_id',
           'extension_id',
           'tool',
@@ -3445,20 +3449,25 @@ export class Backend {
       if (['changes_apply', 'changes_restore', 'artifacts_save', 'commands_start', 'commands_exec'].includes(tool)) {
         this.checkoutStatusCache.markStale(host.config.workspace.id);
       }
-      // Preserve the exact authorized Host image bytes as immutable artifacts for all
-      // providers so step thumbnails survive temp-file deletion, overwrites, external
+      // Preserve the exact authorized Host image/media bytes as immutable artifacts for all
+      // providers so step previews survive temp-file deletion, overwrites, external
       // paths, worktree checkouts, and conversation switches.
       let projection;
       let projectionError;
-      if (tool === 'images_read' && !error) {
+      if ((tool === 'images_read' || tool === 'media_read') && !error) {
         const session = this.db
           .prepare('SELECT provider FROM agent_sessions WHERE grant_id=? ORDER BY created_at DESC LIMIT 1')
           .get(grant.id);
         if (session) {
           try {
-            projection = await captureToolImageReceipt(this.artifacts, host, {
-              tool, input: args, result, request_id: context.request_id, grant_id: grant.id,
-            });
+            projection =
+              tool === 'images_read'
+                ? await captureToolImageReceipt(this.artifacts, host, {
+                    tool, input: args, result, request_id: context.request_id, grant_id: grant.id,
+                  })
+                : await captureToolMediaReceipt(this.artifacts, host, {
+                    tool, result, request_id: context.request_id, grant_id: grant.id,
+                  });
           } catch (failure) {
             projectionError = publicError(failure);
           }
@@ -3476,6 +3485,20 @@ export class Backend {
             ...(typeof data.operation_id === 'string' ? { operation_id: data.operation_id } : {}),
             ...(typeof data.status === 'string' ? { status: data.status } : {}),
             ...(typeof operation.status === 'string' ? { status: operation.status } : {}),
+            ...(tool === 'media_read' && !error
+              ? {
+                  ...(typeof data.media_kind === 'string' ? { media_kind: data.media_kind } : {}),
+                  ...(typeof data.mime_type === 'string' ? { mime_type: data.mime_type } : {}),
+                  ...(typeof data.bytes === 'number' ? { bytes: data.bytes } : {}),
+                  ...(typeof data.sha256 === 'string' ? { sha256: data.sha256 } : {}),
+                  ...(typeof data.source_path === 'string' ? { source_path: data.source_path } : {}),
+                  ...(data.duration_ms === null || typeof data.duration_ms === 'number'
+                    ? { duration_ms: data.duration_ms }
+                    : {}),
+                  ...(typeof data.has_audio === 'boolean' ? { has_audio: data.has_audio } : {}),
+                  ...(typeof data.has_video === 'boolean' ? { has_video: data.has_video } : {}),
+                }
+              : {}),
             ...(tool === 'plan_update' && !error && data.plan && typeof data.plan === 'object'
               ? { plan: data.plan }
               : {}),
@@ -3519,6 +3542,7 @@ export class Backend {
       return row?.name ? String(row.name) : null;
     };
     host.scopedSwarmTool = (grant, tool, args) => this.swarmService.invoke(grant, tool, args);
+    host.scopedSwarmHint = (grant) => this.swarmService.scopedSwarmHint(grant);
     host.scopedSessionProvider = (grant) => {
       const row = this.db
         .prepare('SELECT provider FROM agent_sessions WHERE id=? OR grant_id=? ORDER BY created_at DESC LIMIT 1')
@@ -3855,6 +3879,19 @@ export class Backend {
       }
       if (['extensions_list', 'skills_read', 'mcp_call'].includes(tool))
         return this.extensions.invoke(grant, tool, args);
+      if (tool === 'media_read') {
+        const id = String(args.artifact_id);
+        if (!grant.artifact_ids?.includes(id))
+          fail('SCOPE_DENIED', 'This media attachment is not granted to this Agent session.');
+        beforeAction?.();
+        const { filename, info } = await this.artifacts.openVerifiedFile(host, id);
+        return {
+          filename,
+          name: info.name ?? path.posix.basename(info.path.replaceAll('\\', '/')),
+          sha256: info.hash,
+          artifact_id: info.id,
+        };
+      }
       if (tool === 'documents_read') {
         const id = String(args.artifact_id);
         if (!grant.artifact_ids?.includes(id))

@@ -13,6 +13,21 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 20
+    },
+    "summary": {
+      "type": "boolean"
+    },
+    "kind": {
+      "type": "string",
+      "enum": [
+        "skill",
+        "mcp"
+      ]
+    },
+    "extension_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
     }
   },
   "required": [

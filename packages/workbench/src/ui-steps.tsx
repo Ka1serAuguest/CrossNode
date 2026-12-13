@@ -3,7 +3,7 @@ import { t, opT as tr, useLocale, getLocale } from './lib-i18n.ts';
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type Ref } from "react";
 import { client } from "./lib-api.ts";
 import { read, toApiError, type ApiError } from "./lib-api.ts";
-import { pretty } from "./lib-format.ts";
+import { pretty, bytes as formatBytes } from "./lib-format.ts";
 import { href, useEventStream, type StreamStatus } from "./lib-hooks.ts";
 import {
   getSharedSessionStreamLastSequence,
@@ -26,7 +26,7 @@ import { StepViewBody } from './ui-step-detail.tsx';
 import { ErrorNote } from "./ui-kit.tsx";
 import { parseToolResultJson } from './lib-browser-tool-error.ts';
 import { StepImages } from './ui-step-images.tsx';
-import { stepImageIdentity } from './lib-media-tools.ts';
+import { mediaTimestamp, stepImageIdentity, type StepMedia } from './lib-media-tools.ts';
 import { SmoothHeight } from './ui-smooth-height.tsx';
 import { applyClaudeStreamUsage, type ClaudeStreamUsageEntry } from './lib-claude-spinner.ts';
 import { captureDshUsage, captureGrokUsage, captureMinimaxUsage } from './lib-provider-spinner.ts';
@@ -777,6 +777,11 @@ function stepIconName(step: Step): IconName | null {
   if (/^(files_list|LS|Glob|list_directory)$/.test(tool)) return 'folder';
   if (/^git_/.test(tool)) return 'branch';
   if (tool === 'workspace_info') return 'laptop';
+  if (tool === 'media_read') {
+    if (step.media?.media_kind === 'video' || step.media?.media_kind === 'audio') return 'play';
+    if (step.media?.media_kind === 'image') return 'image';
+    return 'file';
+  }
   if (/^(images_read|video_frames)$/.test(tool)) return 'image';
   return KIND_ICON[step.kind] ?? null;
 }
@@ -831,9 +836,98 @@ function StepTarget({ step, text }: { step: Step; text: string }) {
  * status polls) fold into one row; it opens onto the individual calls. Commands and edits
  * never fold: each is a distinct piece of work the reader should see on its own line.
  */
+function stepMediaUrl(projectId: string, media: StepMedia): string {
+  return (
+    '/api/v1/attachments/' +
+    encodeURIComponent(media.artifact.id) +
+    '?' +
+    new URLSearchParams({ project_id: projectId }).toString()
+  );
+}
+
+function StepMediaBadge({
+  media,
+  open,
+  onToggle,
+}: {
+  media: StepMedia;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const kindLabel =
+    media.media_kind === 'video'
+      ? tr('视频', 'Video')
+      : media.media_kind === 'audio'
+        ? tr('音频', 'Audio')
+        : media.media_kind === 'document'
+          ? 'PDF'
+          : tr('图片', 'Image');
+  const durationText =
+    media.duration_ms !== null && media.duration_ms > 0 ? mediaTimestamp(media.duration_ms) : null;
+  const meta = [kindLabel, durationText, formatBytes(media.artifact.bytes)].filter(Boolean).join(' · ');
+  return (
+    <button
+      type="button"
+      className="step-media-pill"
+      aria-expanded={open}
+      onClick={onToggle}
+      title={`${fileBase(media.source_path)} (${meta})`}
+    >
+      <Icon
+        name={media.media_kind === 'video' || media.media_kind === 'audio' ? 'play' : 'eye'}
+        size={12}
+      />
+      <span>{meta}</span>
+    </button>
+  );
+}
+
+function StepMediaPlayer({ projectId, media }: { projectId: string; media: StepMedia }) {
+  const url = stepMediaUrl(projectId, media);
+  const name = fileBase(media.source_path);
+  const dimensions =
+    media.width && media.height ? `${media.width}×${media.height}` : null;
+  const durationText =
+    media.duration_ms !== null && media.duration_ms > 0 ? mediaTimestamp(media.duration_ms) : null;
+  const subtitle = [
+    media.artifact.mime_type,
+    dimensions,
+    durationText,
+    formatBytes(media.artifact.bytes),
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  return (
+    <div className="step-media-card" data-media-kind={media.media_kind}>
+      <div className="step-media-header">
+        <div className="step-media-meta">
+          <strong title={media.source_path}>{name}</strong>
+          <span>{subtitle}</span>
+        </div>
+        <a
+          className="step-media-open"
+          href={url}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          <Icon name="external" size={13} />
+          <span>{tr('打开媒体', 'Open media')}</span>
+        </a>
+      </div>
+      {media.media_kind === 'video' ? (
+        <video className="step-media-video" controls preload="metadata" src={url} />
+      ) : media.media_kind === 'audio' ? (
+        <audio className="step-media-audio" controls preload="metadata" src={url} />
+      ) : media.media_kind === 'image' ? (
+        <img className="step-media-image" loading="lazy" decoding="async" src={url} alt={name} />
+      ) : null}
+    </div>
+  );
+}
+
 function clusterSteps(steps: Step[]): Step[][] {
   const joinable = (step: Step) =>
-    step.status === 'ok' && step.kind !== 'thinking' && step.kind !== 'change' && !step.stats && !step.images?.length &&
+    step.status === 'ok' && step.kind !== 'thinking' && step.kind !== 'change' && !step.stats && !step.images?.length && !step.media &&
     !(step.kind === 'command' && step.action === 'command_start');
   const items: Step[][] = [];
   for (const step of steps) {
@@ -906,6 +1000,7 @@ export function StepRow({ step, projectId, open: openProp, onToggle }: {
     ? String((step.input as { description?: unknown }).description ?? '').trim() : '';
   const hasDetail =
     !!view ||
+    !!step.media ||
     !!step.failure ||
     !!step.output ||
     (step.kind === "thinking" && !!step.detail) ||
@@ -1043,6 +1138,9 @@ export function StepRow({ step, projectId, open: openProp, onToggle }: {
         </span>}
         {hasDetail ? <Icon name="chev" size={12} className="step-chev" /> : null}
       </button>
+      {step.status === 'ok' && step.media && step.media.media_kind !== 'image' ? (
+        <StepMediaBadge media={step.media} open={open} onToggle={toggle} />
+      ) : null}
       {step.status === 'ok' && !!step.images?.length && <StepImages projectId={projectId} images={step.images} />}
       </div>
       {step.status === "waiting" && step.operationId ? (
@@ -1056,6 +1154,9 @@ export function StepRow({ step, projectId, open: openProp, onToggle }: {
           {step.failure ? <p className="step-note">{step.failure.label} · {step.failure.reason}</p> : null}
           {step.kind === "thinking" || step.kind === "declined" ? (
             <p className="step-note">{step.detail}</p>
+          ) : null}
+          {step.status === 'ok' && step.media ? (
+            <StepMediaPlayer projectId={projectId} media={step.media} />
           ) : null}
           {view ? <StepViewBody view={view} running={step.status === 'running'} /> : null}
           {(() => {

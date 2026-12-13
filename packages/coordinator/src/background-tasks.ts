@@ -153,6 +153,9 @@ function extractHostname(rawUrl: string | null | undefined): string {
 
 function formatCommandSummary(payload: Record<string, unknown> | null, fallbackTool: string): string {
   if (!payload) return fallbackTool;
+  if (typeof payload.script === 'string' && payload.script.trim()) {
+    return summarizeOneLine(payload.script, 72);
+  }
   if (typeof payload.command === 'string' && payload.command.trim()) {
     return summarizeOneLine(payload.command, 72);
   }

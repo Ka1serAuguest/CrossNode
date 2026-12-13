@@ -11,6 +11,7 @@ export const MAX_TOOL_IMAGES = 3;
 export const mediaToolDescriptions: Record<string, string> = {
   images_read: 'Read 1-3 image files on the execution node, returning PNG/JPEG image blocks paired with dimension metadata in path order. Default detail:auto returns a clear whole-image view; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
   video_frames: 'Extract 1-3 timestamps_ms frames from a video on the execution node as PNG/JPEG image blocks in timestamp order with source/time metadata. Default detail:auto returns a clear overview; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
+  media_read: 'Inspect and stage an execution-node video, audio, PDF, or image file (up to 100 MiB) by workspace/external path or artifact_id, returning ffprobe audio/video stream metadata and sha256. On Antigravity, stages the verified file locally and returns staged_local_path — always call media_read first for local/workspace video, audio, or large PDFs, then call native read_file on staged_local_path for full native multimodal inspection without black-box guessing; on other providers, returns evenly spaced overview keyframes and stream diagnostics.',
 };
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const failedStatuses = new Set(['failed', 'partial', 'unknown', 'denied']);
@@ -284,7 +285,7 @@ export function normalizeToolResult(tool: string, value: unknown): ToolResultCon
       isError: failedStatuses.has(String(operation.status)) || external?.isError === true,
     };
   }
-  const imageTool = ['visual_capture', 'browser_screenshot', 'images_read', 'video_frames', 'documents_read'].includes(tool);
+  const imageTool = ['visual_capture', 'browser_screenshot', 'images_read', 'video_frames', 'documents_read', 'media_read'].includes(tool);
   // Ordinary file/tool content may itself contain image data URIs as source code.
   // Preserve that model input; only event persistence and image-tool metadata are redacted.
   const metadata = imageTool ? sanitizeToolEvent(value) : value;
@@ -303,12 +304,12 @@ export function normalizeToolResult(tool: string, value: unknown): ToolResultCon
     || payload && failedStatuses.has(String(payload.status)) && !observation);
   if (!imageTool || isError) return { metadata, images: [], isError };
   const frames = payload?.frames;
-  if (tool === 'documents_read' && (frames === undefined || Array.isArray(frames) && frames.length === 0))
+  if ((tool === 'documents_read' || tool === 'media_read') && (frames === undefined || Array.isArray(frames) && frames.length === 0))
     return { metadata, images: [], isError };
   const maxFrames = tool === 'browser_screenshot' ? 1 : MAX_TOOL_IMAGES;
   if (!Array.isArray(frames) || frames.length < 1 || frames.length > maxFrames)
     invalidImage('Tool capture returned an invalid number of complete image frames.');
-  const media = tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read';
+  const media = tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read' || tool === 'media_read';
   const decoded = frames.map(frame => imageFrame(frame, media ? MAX_MEDIA_IMAGE_BYTES : MAX_IMAGE_BYTES, media));
   const images = media ? mediaTotal(decoded) : decoded;
   return {

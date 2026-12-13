@@ -108,9 +108,19 @@ export function recordedActivity(value: unknown): ActivityView | null {
   }
   if (activity.phase === 'reading' && activity.tool === 'documents_read')
     return { phase: activity.phase, label: tr('读取文档', 'Read document'), short: tr('读取文档', 'Reading doc'), pending: tr('读取文档', 'Read document'), tone };
-  if (activity.phase === 'reading' && ['images_read', 'video_frames'].includes(String(activity.tool))) {
-    const mediaLabel = activity.tool === 'images_read' ? tr('查看图片', 'View images') : tr('提取视频帧', 'Extract video frames');
-    const short = activity.tool === 'images_read' ? tr('查看图片', 'Viewing images') : tr('提取视频帧', 'Reading frames');
+  if (activity.phase === 'reading' && ['images_read', 'video_frames', 'media_read'].includes(String(activity.tool))) {
+    const mediaLabel =
+      activity.tool === 'images_read'
+        ? tr('查看图片', 'View images')
+        : activity.tool === 'media_read'
+          ? tr('读取媒体', 'Read media')
+          : tr('提取视频帧', 'Extract video frames');
+    const short =
+      activity.tool === 'images_read'
+        ? tr('查看图片', 'Viewing images')
+        : activity.tool === 'media_read'
+          ? tr('读取媒体', 'Reading media')
+          : tr('提取视频帧', 'Reading frames');
     return { phase: activity.phase, label: mediaLabel, short, pending: mediaLabel, tone };
   }
   return { phase: activity.phase, label, ...shortPhase(activity.phase, label), pending, tone,

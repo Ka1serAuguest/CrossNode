@@ -18,7 +18,7 @@ export interface NativeToolRedirect {
 type RedirectEntry = readonly [aliases: readonly string[], redirect: NativeToolRedirect];
 
 const READ_GUIDANCE =
-  'Read execution-node files with `files_read` (line ranges via `range.start_line`/`end_line`, `range.line_numbers:true` for numbered output). Use `images_read` for images and `documents_read` for PDF/DOCX.';
+  'Read execution-node files with `files_read` (line ranges via `range.start_line`/`end_line`, `range.line_numbers:true` for numbered output). Use `images_read` for images and `documents_read` for PDF/DOCX; for video/audio, call `media_read` first to stage a host-authorized file, then read the returned path.';
 const EDIT_GUIDANCE =
   'Edit files with `changes_apply` using `replacements:[{old_text,new_text,replace_all?}]` plus the whole-file `expected_hash` from `files_read`/`files_stat`. One call can edit up to 30 files atomically.';
 const WRITE_GUIDANCE =
@@ -36,7 +36,7 @@ const REDIRECT_ENTRIES: readonly RedirectEntry[] = [
   [['stat', 'file_info', 'get_file_info'], { mcpTools: ['files_stat'], guidance: 'Check file existence, size and sha256 with `files_stat` (cheaper than a full read when you only need the hash for `changes_apply`).' }],
   [['view_image', 'read_image', 'image_view', 'screenshot_view'], { mcpTools: ['images_read'], guidance: 'Inspect execution-node PNG/JPEG/WebP files with `images_read` (use `crop` or `detail:"original"` for fine detail).' }],
   [['read_pdf', 'read_document', 'read_docx', 'pdf'], { mcpTools: ['documents_read'], guidance: 'Read PDF/DOCX files with `documents_read` (`mode:"text"` with `pages`/`query`, `mode:"pages"` for layout or scans).' }],
-  [['view_video', 'read_video', 'video_frames'], { mcpTools: ['video_frames'], guidance: 'Sample timestamped frames from execution-node videos with `video_frames`.' }],
+  [['view_video', 'read_video', 'video_frames'], { mcpTools: ['media_read', 'video_frames'], guidance: 'Inspect execution-node video/audio via `media_read` (stages full media for native multimodal inspection or returns overview frames + stream metadata) or sample specific timestamps with `video_frames`.' }],
 
   // File write / edit / delete
   [['write', 'write_file', 'write_to_file', 'create_file', 'save_file'], { mcpTools: ['changes_apply'], guidance: WRITE_GUIDANCE }],

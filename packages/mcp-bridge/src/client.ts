@@ -1,4 +1,6 @@
 import * as fs from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   bridgeConfigSchema,
@@ -26,6 +28,71 @@ export interface BridgeTransportOptions {
   durable?: boolean;
   localGate?: boolean;
   onProgress?: (progress: BridgeTransportProgress) => void;
+}
+
+export interface BridgeCallOptions {
+  signal?: AbortSignal;
+  source?: NativeAgentSource;
+  mediaStage?: boolean;
+  skipLocalMediaStage?: boolean;
+  internalDiscovery?: boolean;
+}
+
+const DEFAULT_STAGED_MEDIA_MAX_BYTES = 512 * 1024 * 1024;
+const ALLOWED_STAGED_EXT_RE = /^(?:mp4|mov|webm|mp3|wav|ogg|m4a|flac|pdf|png|jpg|jpeg|webp|gif)$/i;
+
+function stagedMediaCacheLimitBytes(): number {
+  const raw = process.env.CROSSNODE_AGY_STAGED_MEDIA_MAX_BYTES;
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return DEFAULT_STAGED_MEDIA_MAX_BYTES;
+}
+
+async function computeFileSha256Hex(filePath: string, expectedBytes: number): Promise<string | null> {
+  let handle: fs.FileHandle | undefined;
+  try {
+    const stat = await fs.lstat(filePath);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size !== expectedBytes) return null;
+    handle = await fs.open(filePath, 'r');
+    const digest = createHash('sha256');
+    const buf = Buffer.allocUnsafe(65536);
+    let offset = 0;
+    while (offset < expectedBytes) {
+      const { bytesRead } = await handle.read(buf, 0, Math.min(buf.length, expectedBytes - offset), offset);
+      if (!bytesRead) break;
+      digest.update(buf.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    if (offset !== expectedBytes) return null;
+    return digest.digest('hex');
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function evictStagedMediaLru(stagedDir: string, incomingBytes: number, maxBytes: number): Promise<void> {
+  const entries = await fs.readdir(stagedDir, { withFileTypes: true }).catch(() => []);
+  const files: Array<{ fullPath: string; size: number; mtimeMs: number }> = [];
+  let totalBytes = 0;
+  for (const entry of entries) {
+    if (entry.name.endsWith('.tmp')) continue;
+    const fullPath = path.join(stagedDir, entry.name);
+    const stat = await fs.lstat(fullPath).catch(() => null);
+    if (!stat || stat.isSymbolicLink() || !stat.isFile()) continue;
+    files.push({ fullPath, size: stat.size, mtimeMs: stat.mtimeMs });
+    totalBytes += stat.size;
+  }
+  if (totalBytes + incomingBytes <= maxBytes) return;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  for (const item of files) {
+    if (totalBytes + incomingBytes <= maxBytes) break;
+    await fs.unlink(item.fullPath).catch(() => {});
+    totalBytes = Math.max(0, totalBytes - item.size);
+  }
 }
 
 function receiptManifest(value: unknown, requestId: string | undefined): ToolReceiptManifest {
@@ -151,10 +218,19 @@ export class BridgeClient {
   async call(
     tool: ToolName,
     args: Record<string, unknown>,
-    options: { signal?: AbortSignal; source?: NativeAgentSource } = {},
+    options: BridgeCallOptions = {},
   ): Promise<unknown> {
     args = agentArguments(tool, args);
-    let result = await this.request(tool, args, options.signal, options.source);
+    const envStagedDir = process.env.CROSSNODE_AGY_STAGED_MEDIA_DIR?.trim() || undefined;
+    const requestMediaStage =
+      tool === 'media_read' && (options.mediaStage === true || Boolean(envStagedDir));
+    let result = await this.request(tool, args, options.signal, options.source, {
+      mediaStage: requestMediaStage,
+      internalDiscovery: options.internalDiscovery,
+    });
+    if (tool === 'media_read' && envStagedDir && !options.skipLocalMediaStage) {
+      result = await this.stageMediaResult(result, envStagedDir, options.signal);
+    }
     let operation = (result as { data?: { status?: string; id?: string } }).data;
     // An older Host may have persisted this exact intent before the approval
     // queue was removed. Continue only a confirmed unstarted receipt, using
@@ -250,6 +326,188 @@ export class BridgeClient {
       throw error;
     }
   }
+  async openMediaStream(ticket: string, signal?: AbortSignal): Promise<Response> {
+    if (signal?.aborted) throw new CrossnodeError('CANCELLED', 'Media stream was cancelled.');
+    let tokenRead = await this.readToken();
+    let token = tokenRead.token;
+    let retriedCachedAuth = false;
+    while (true) {
+      const endpoint = await this.endpoint();
+      const response = await fetch(
+        `${endpoint}/v1/media-stream?ticket=${encodeURIComponent(ticket)}`,
+        {
+          method: 'GET',
+          headers: { Authorization: 'Bearer ' + token },
+          signal,
+        },
+      );
+      if ((response.status === 401 || response.status === 403) && tokenRead.fromCache && !retriedCachedAuth) {
+        this.invalidateCache();
+        const refreshed = await this.readToken().catch(() => null);
+        if (refreshed && refreshed.token !== token) {
+          retriedCachedAuth = true;
+          tokenRead = refreshed;
+          token = refreshed.token;
+          continue;
+        }
+      }
+      if (!response.ok) {
+        const rawBytes = Buffer.from(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
+        let code = 'MEDIA_STAGE_FAILED';
+        let message = `Media stream failed with HTTP ${response.status}.`;
+        try {
+          const parsed = responsePayload(rawBytes);
+          if (parsed.error?.code) code = parsed.error.code;
+          if (parsed.error?.message) message = parsed.error.message;
+        } catch {
+          /* Preserve fallback status message. */
+        }
+        throw new CrossnodeError(code, message);
+      }
+      return response;
+    }
+  }
+  private async stageMediaResult(
+    rawResult: unknown,
+    stagedDir: string,
+    signal?: AbortSignal,
+  ): Promise<unknown> {
+    if (!rawResult || typeof rawResult !== 'object' || Array.isArray(rawResult)) return rawResult;
+    const envelope = rawResult as Record<string, unknown>;
+    const data =
+      envelope.data && typeof envelope.data === 'object' && !Array.isArray(envelope.data)
+        ? (envelope.data as Record<string, unknown>)
+        : null;
+    if (!data || typeof data.stage_ticket !== 'string') return rawResult;
+    const ticket = data.stage_ticket;
+    const shaMatch = /^sha256:([a-f0-9]{64})$/i.exec(String(data.sha256 ?? ''));
+    const ext = String(data.ext ?? '').toLowerCase();
+    const expectedBytes = Number(data.bytes);
+    if (
+      !shaMatch ||
+      !ALLOWED_STAGED_EXT_RE.test(ext) ||
+      !Number.isSafeInteger(expectedBytes) ||
+      expectedBytes <= 0 ||
+      expectedBytes > 100 * 1024 * 1024
+    ) {
+      throw new CrossnodeError('MEDIA_STAGE_FAILED', 'Host returned invalid media staging metadata.');
+    }
+    const hexHash = shaMatch[1].toLowerCase();
+    await fs.mkdir(stagedDir, { recursive: true, mode: 0o700 });
+    const targetPath = path.join(stagedDir, `${hexHash}.${ext}`);
+
+    // 0ms deduplicated reuse when identical verified content is already staged.
+    const existingHex = await computeFileSha256Hex(targetPath, expectedBytes);
+    if (existingHex !== hexHash) {
+      await evictStagedMediaLru(stagedDir, expectedBytes, stagedMediaCacheLimitBytes());
+      const tempPath = path.join(stagedDir, `.stage-${randomUUID()}.tmp`);
+      let downloadedOk = false;
+      try {
+        const streamAbort = new AbortController();
+        const combinedSignal = signal
+          ? AbortSignal.any([signal, streamAbort.signal])
+          : streamAbort.signal;
+        let idleTimer: ReturnType<typeof setTimeout> | undefined;
+        const refreshIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => streamAbort.abort(), 60_000);
+          idleTimer.unref();
+        };
+        refreshIdle();
+        try {
+          const response = await this.openMediaStream(ticket, combinedSignal);
+          if (!response.body) {
+            throw new CrossnodeError('MEDIA_STAGE_FAILED', 'Media stream response contained no body.');
+          }
+          const out = createWriteStream(tempPath, { mode: 0o600, flags: 'wx' });
+          const hasher = createHash('sha256');
+          let written = 0;
+          let writeErr: unknown;
+          out.on('error', (err) => {
+            writeErr = err;
+          });
+          for await (const rawChunk of response.body as AsyncIterable<Uint8Array>) {
+            refreshIdle();
+            if (writeErr) throw writeErr;
+            const buf = Buffer.from(rawChunk);
+            if (!buf.length) continue;
+            written += buf.length;
+            if (written > expectedBytes) {
+              throw new CrossnodeError('MEDIA_STAGE_FAILED', 'Media stream exceeded declared byte length.');
+            }
+            hasher.update(buf);
+            if (!out.write(buf)) {
+              await new Promise<void>((resolve, reject) => {
+                const onDrain = () => {
+                  out.off('error', onError);
+                  resolve();
+                };
+                const onError = (err: Error) => {
+                  out.off('drain', onDrain);
+                  reject(err);
+                };
+                out.once('drain', onDrain);
+                out.once('error', onError);
+              });
+            }
+          }
+          if (writeErr) throw writeErr;
+          await new Promise<void>((resolve, reject) => {
+            out.once('error', reject);
+            out.end(() => resolve());
+          });
+          const actualHex = hasher.digest('hex');
+          if (written !== expectedBytes || actualHex !== hexHash) {
+            throw new CrossnodeError(
+              'MEDIA_STAGE_FAILED',
+              'Staged media stream failed SHA-256 or byte-length verification.',
+            );
+          }
+        } finally {
+          clearTimeout(idleTimer);
+        }
+        try {
+          await fs.rename(tempPath, targetPath);
+        } catch (renameErr) {
+          const raceHex = await computeFileSha256Hex(targetPath, expectedBytes);
+          if (raceHex !== hexHash) throw renameErr;
+          await fs.unlink(tempPath).catch(() => {});
+        }
+        await fs.chmod(targetPath, 0o600).catch(() => {});
+        downloadedOk = true;
+      } finally {
+        if (!downloadedOk) {
+          await fs.unlink(tempPath).catch(() => {});
+        }
+      }
+    } else {
+      const now = new Date();
+      await fs.utimes(targetPath, now, now).catch(() => {});
+    }
+
+    return {
+      ...envelope,
+      data: {
+        staged_local_path: targetPath,
+        source_path: data.source_path,
+        ...(data.artifact_id !== undefined ? { artifact_id: data.artifact_id } : {}),
+        media_kind: data.media_kind,
+        mime_type: data.mime_type,
+        bytes: expectedBytes,
+        sha256: `sha256:${hexHash}`,
+        duration_ms: data.duration_ms ?? null,
+        ...(data.width !== undefined ? { width: data.width } : {}),
+        ...(data.height !== undefined ? { height: data.height } : {}),
+        ...(data.video_codec !== undefined ? { video_codec: data.video_codec } : {}),
+        ...(data.audio_codec !== undefined ? { audio_codec: data.audio_codec } : {}),
+        has_audio: Boolean(data.has_audio),
+        has_video: Boolean(data.has_video),
+        streams: Array.isArray(data.streams) ? data.streams : [],
+        guidance:
+          'Call native read_file on staged_local_path to inspect the full native video/audio/document stream directly.',
+      },
+    };
+  }
   private delay(ms: number, signal?: AbortSignal) {
     return new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
@@ -267,12 +525,18 @@ export class BridgeClient {
       signal?.addEventListener('abort', stop, { once: true });
     });
   }
-  private async request(tool: ToolName, args: Record<string, unknown>, signal?: AbortSignal, source?: NativeAgentSource) {
+  private async request(
+    tool: ToolName,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    source?: NativeAgentSource,
+    extra: { mediaStage?: boolean; internalDiscovery?: boolean } = {},
+  ) {
     if (signal?.aborted) throw new CrossnodeError('CANCELLED', 'This tool call was cancelled.');
     let tokenRead = await this.readToken();
     let token = tokenRead.token;
     let retriedCachedAuth = false;
-    const requestId = this.transport.durable ? randomUUID() : undefined;
+    const requestId = this.transport.durable && !(extra.mediaStage && tool === 'media_read') ? randomUUID() : undefined;
     const body = JSON.stringify({ protocol_version: PROTOCOL_VERSION, tool, arguments: args, ...(source ? {source} : {}) });
     // `commands_exec`/`commands_start`/`commands_status` with `wait_ms` (up to 600s) is a bounded
     // long poll, not a short business timeout. Leave transport headroom for the host response while
@@ -289,7 +553,7 @@ export class BridgeClient {
           ? 130_000
           : tool === 'team_cancel_job'
             ? 30_000
-            : tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read'
+            : tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read' || tool === 'media_read'
               ? 60_000
               : tool === 'visual_capture' || tool === 'browser_screenshot'
                 ? 45_000
@@ -325,6 +589,8 @@ export class BridgeClient {
       try {
         result = await readToolHttpResponse(endpoint + '/v1/invoke', {
           headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
+            ...(extra.mediaStage ? { 'X-Crossnode-Media-Stage': '1' } : {}),
+            ...(extra.internalDiscovery ? { 'X-Crossnode-Internal-Discovery': '1' } : {}),
             ...(requestId ? {'X-Crossnode-Request-Id': requestId, 'X-Crossnode-Result-Transport': TOOL_RESULT_TRANSPORT,
               'X-Crossnode-Accept-Receipt-Encoding': TOOL_RESULT_ENCODING, 'Accept-Encoding': 'identity'} : {}),
             ...(manifest ? {'X-Crossnode-Receipt-Offset': String(confirmedBytes),

@@ -219,7 +219,7 @@ export async function runtimeConfigurationSnapshot(input: RuntimeConfigurationIn
         ...(zcodeEnv ? { zcode_env: zcodeEnv } : {}),
         ...(minimaxScope ? { minimax_scope: minimaxScope } : {}),
         ...(grokScope ? { grok_scope: grokScope } : {}),
-        ...(input.provider === 'antigravity' ? { antigravity_mcp_always_load: 3 } : {}),
+        ...(input.provider === 'antigravity' ? { antigravity_mcp_always_load: 4 } : {}),
       }),
     )
     .digest('hex');

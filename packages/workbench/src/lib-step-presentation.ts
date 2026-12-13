@@ -230,6 +230,7 @@ export function summarizeCommand(script: string): string {
 
 /** The script a command step ran: a shell's `-Command` text, or `program args…`. */
 function commandScript(step: Step, input: Rec): string {
+  if (str(input.script)) return str(input.script);
   if (str(input.command)) return str(input.command);
   if (str(input.CommandLine)) return str(input.CommandLine);
   if (str(input.executable)) {
@@ -287,7 +288,7 @@ function describe(step: Step, ambiguous: ReadonlySet<string>): { op: string; ver
     return { op: 'run', object: script ? { kind: 'code', text: summarizeCommand(script), full: script } : undefined };
   }
   switch (tool) {
-    case 'files_read': case 'Read': case 'view_file': case 'documents_read':
+    case 'files_read': case 'Read': case 'view_file': case 'documents_read': case 'media_read':
       return { op: 'read', object: fileObject };
     case 'files_stat':
       return { op: 'check', object: fileObject };

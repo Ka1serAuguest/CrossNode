@@ -25,7 +25,7 @@ export class ImageTransferActivities {
   }
 
   update = (value: BridgeTransportProgress): void => {
-    if (this.closed || !['images_read', 'video_frames', 'documents_read'].includes(value.tool) ||
+    if (this.closed || !['images_read', 'video_frames', 'documents_read', 'media_read'].includes(value.tool) ||
         !Number.isSafeInteger(value.received_bytes) || value.received_bytes < 0 ||
         value.total_bytes !== undefined && (!Number.isSafeInteger(value.total_bytes) || value.total_bytes < value.received_bytes)) return;
     const previous = this.calls.get(value.request_id);

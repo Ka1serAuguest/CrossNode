@@ -19306,6 +19306,7 @@
                 "documents_read",
                 "images_read",
                 "video_frames",
+                "media_read",
                 "files_search",
                 "changes_preview",
                 "changes_apply",

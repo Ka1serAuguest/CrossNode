@@ -2,6 +2,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { fail, toolSchemas, type CommandProfile } from '../../contracts/src/index.ts';
+import { resolveRequestedShell } from './command-shell.ts';
 import { inside } from './files.ts';
 
 export type NodeCommandProfile = Omit<CommandProfile, 'timeout_ms'> & { timeout_ms: number | null };
@@ -281,8 +282,13 @@ export async function resolveNodeCommand(
   const args = toolSchemas.commands_exec.parse(input);
   let cwd = args.cwd ?? projectRoot;
   if (!path.isAbsolute(cwd)) fail('INVALID_REQUEST','The working directory must be an absolute path on the execution node.');
-  if (args.executable.includes('\0') || cwd.includes('\0') || args.args.some(value=>value.includes('\0')))
-    fail('INVALID_REQUEST','Executable, directory and arguments cannot contain NUL.');
+  if (
+    (args.executable?.includes('\0') ?? false) ||
+    (args.script?.includes('\0') ?? false) ||
+    cwd.includes('\0') ||
+    args.args.some(value => value.includes('\0'))
+  )
+    fail('INVALID_REQUEST','Executable, script, directory and arguments cannot contain NUL.');
   let realProjectRoot: string | undefined;
   if (workspaceJailed) {
     realProjectRoot = await fs.realpath(projectRoot);
@@ -304,6 +310,27 @@ export async function resolveNodeCommand(
       fail('SCOPE_DENIED', 'Command working directory must stay within the assigned workspace.');
     }
     cwd = realCwd;
+  }
+  if (typeof args.script === 'string') {
+    const shellInfo = await resolveRequestedShell(args.shell ?? 'default');
+    const resolvedShell = await executablePath(shellInfo.executable);
+    const prefixArgs = [...resolvedShell.prefixArgs, ...shellInfo.args_prefix, args.script];
+    return {
+      cwd,
+      executable: resolvedShell.executable,
+      prefixArgs,
+      ...(resolvedShell.shimName ? { shimName: resolvedShell.shimName } : {}),
+      profile: {
+        id: 'node-command',
+        executable: resolvedShell.executable,
+        args: [...prefixArgs, ...args.args],
+        timeout_ms: args.timeout_ms,
+        max_output_bytes: args.max_output_bytes,
+      },
+    };
+  }
+  if (typeof args.executable !== 'string' || !args.executable) {
+    fail('INVALID_REQUEST', 'Provide either executable or script.');
   }
   const resolved = await executablePath(args.executable);
   return {

@@ -144,8 +144,9 @@ export function stepView(step: Step): StepView | null {
   const input: Rec = isRec(step.input) ? step.input : {};
   if (step.kind === 'command' && step.action === 'command_start') {
     const script = name === 'Bash' || name === 'PowerShell' || name === 'commandExecution' ? str(input.command) || step.target
-      : str(input.executable) ? commandLine(str(input.executable), Array.isArray(input.args) ? input.args.map(String) : [])
-        : step.target;
+      : str(input.script) ? str(input.script)
+        : str(input.executable) ? commandLine(str(input.executable), Array.isArray(input.args) ? input.args.map(String) : [])
+          : step.target;
     if (!script) return null;
     const output = step.output ?? (typeof step.result === 'string' && (name === 'Bash' || name === 'PowerShell') ? step.result : undefined);
     return { kind: 'command', script, ...(output?.trim() ? { output: lf(output).replace(/\n+$/, '') } : {}) };

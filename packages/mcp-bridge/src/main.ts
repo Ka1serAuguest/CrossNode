@@ -89,7 +89,7 @@ const descriptions: Record<string, string> = {
   memory_revert:
     'Undo a persistent Crossnode memory entry back to its previous revision (or archive an initial creation) using its revision ledger. Preserve idempotency_key.',
   extensions_list:
-    'List skills and MCP tools authorized for this session. Read a skill with skills_read before using it.',
+    'List skills and MCP tools authorized for this session. Prefer summary:true for lightweight overview (tool_count, tool_names[], file_count without full schemas), and filter via kind ("skill"|"mcp") or extension_id; read a skill with skills_read before using it.',
   skills_read:
     'Read a skill file or resource from an authorized session package (cursors are UTF-16 code units of returned UTF-8/base64 content).',
   skills_install:
@@ -140,7 +140,7 @@ const descriptions: Record<string, string> = {
     'Read AGENTS.md and CLAUDE.md from project root to the selected file parent.',
   changes_get: 'Read a file-change operation owned by this session.',
   commands_status:
-    'Read command status, exit_code, and available output end offsets using the op_... operation_id returned by commands_exec/commands_start (never pass idempotency_key; pass wait_ms to long-poll). Use commands_output with saved offsets to read output; response_detail:full returns full details.',
+    'Read command status, exit_code, and available output end offsets using the op_... operation_id returned by commands_exec/commands_start (never pass idempotency_key; pass wait_ms up to 300000 ms to long-poll with 0ms wake on exit). Use commands_output with saved offsets to read output; response_detail:full returns full details.',
   commands_output:
     'Read bounded command output with UTF-16 character cursors; supports live output snapshots and truncation.',
   workspace_info:
@@ -162,7 +162,7 @@ const descriptions: Record<string, string> = {
   commands_start:
     'Run an authorized command profile on the execution node. Pass wait_ms (up to 600000 ms for builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id; read output via commands_output.',
   commands_exec:
-    'Run an executable and args on the execution node (absolute path or bare PATH/PATHEXT name; scripts require node_command.default_shell; supports cwd; refused in read_only). Pass wait_ms (up to 600000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id. Preserve idempotency_key.',
+    'Run a command on the execution node: either pass one-line/multi-statement script (with optional shell:"default"|"pwsh"|"powershell"|"cmd"|"bash"|"sh") OR pass executable + args (mutually exclusive; supports cwd; refused in read_only). Pass wait_ms (up to 600000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes (completions piggyback on subsequent tool calls or poll commands_status up to 300000 ms). Preserve idempotency_key.',
   commands_cancel: 'Cancel an owned live command operation.',
   operations_get:
     'Read a compact operation receipt for this session or authorized branch history (response_detail:full for full result; changes_get for diffs; commands_output for logs).',
@@ -186,7 +186,7 @@ try {
       capabilities: { tools: { listChanged: true } },
       instructions:
         replyLanguagePolicy +
-        ' Crossnode tools act on the execution node (call workspace_info for project_name, workspace_root, permission_mode, and node_command); use images_read, video_frames, and documents_read for execution-node media and documents.',
+        ' Crossnode tools act on the execution node (call workspace_info for project_name, workspace_root, permission_mode, and node_command); use media_read (then native read_file on staged_local_path when provided), images_read, video_frames, and documents_read for execution-node media and documents.',
     },
   );
   const extensions=new ScopedExtensionTools(client,localGate);

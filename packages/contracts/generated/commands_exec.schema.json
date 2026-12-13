@@ -6,7 +6,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 32768,
-      "description": "Absolute executable path or bare program name resolved using PATH on the authorized execution node. Relative paths are not accepted. Shell scripts require an explicit shell."
+      "description": "Absolute executable path or bare program name resolved using PATH on the authorized execution node. Relative paths are not accepted. Mutually exclusive with script."
     },
     "args": {
       "default": [],
@@ -16,6 +16,24 @@
         "type": "string",
         "maxLength": 100000
       }
+    },
+    "script": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100000,
+      "description": "One-line or multi-line shell script executed via the execution node shell (mutually exclusive with executable)."
+    },
+    "shell": {
+      "type": "string",
+      "enum": [
+        "default",
+        "pwsh",
+        "powershell",
+        "cmd",
+        "bash",
+        "sh"
+      ],
+      "description": "Shell used when running script (defaults to the execution node default_shell)."
     },
     "cwd": {
       "type": "string",
@@ -60,7 +78,6 @@
     }
   },
   "required": [
-    "executable",
     "args",
     "timeout_ms",
     "max_output_bytes",

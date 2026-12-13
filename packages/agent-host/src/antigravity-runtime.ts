@@ -25,6 +25,7 @@ import {
   AntigravitySubagentTracker,
   normalizeAntigravitySubagentPolicy,
   prepareAntigravityCrossnodeHook,
+  prepareAntigravityPrewarmHook,
   writeAntigravitySubagentPolicy,
   type AntigravitySubagentWaitOutcome,
 } from './antigravity-subagents.ts';
@@ -139,6 +140,35 @@ export interface AntigravityInterruptResult {
   sessionId: string | null; cancelledMessageIds: string[]; reason?: string;
 }
 
+/** Prior official Crossnode-owned policies automatically upgraded on startup. */
+export const MIGRATABLE_LEGACY_POLICIES = [
+  {
+    toolPermission: 'strict',
+    allowNonWorkspaceAccess: false,
+    permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)'] },
+  },
+  {
+    toolPermission: 'always-proceed',
+    allowNonWorkspaceAccess: false,
+    permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)'] },
+  },
+] as const;
+
+function canonicalPolicyJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonicalPolicyJson).join(',') + ']';
+  if (record(value)) {
+    return (
+      '{' +
+      Object.keys(value)
+        .sort()
+        .map(key => JSON.stringify(key) + ':' + canonicalPolicyJson(value[key]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(value);
+}
+
 /** Crossnode owns only this app namespace. Existing unrelated settings are never replaced. */
 export async function prepareAntigravityCrossnodePolicy(options: Pick<AntigravityRuntimeOptions, 'nativeConfig' | 'env'>) {
   const native = options.nativeConfig;
@@ -154,13 +184,14 @@ export async function prepareAntigravityCrossnodePolicy(options: Pick<Antigravit
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
   const directoryStat = await fs.lstat(directory);
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw error('INVALID_CONFIG', 'Antigravity app namespace must be an ordinary directory.');
-  const legacyStrictPolicy = { toolPermission: 'strict', allowNonWorkspaceAccess: false,
-    permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)'] } };
-  // agy 1.5.x does not forward subagent session/request_permission over ACP, so settings.json
-  // delegates tool-level enforcement to Crossnode's fail-closed PreToolUse hook (<cwd>/.agents/hooks.json)
-  // while keeping non-workspace access and native deny rules intact.
-  const policy = { toolPermission: 'always-proceed', allowNonWorkspaceAccess: false,
-    permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)'] } };
+  // agy 1.5.x does not forward subagent session/request_permission over ACP, and settings-level
+  // deny:['read_file(*)'] or allowNonWorkspaceAccess:false blocks PreToolUse from approving
+  // owned MCP lazy schemas, session spill files, and host-staged media. Tool-level read_file
+  // isolation is enforced fail-closed by Crossnode's PreToolUse hook (<cwd>/.agents/hooks.json).
+  const policy = { toolPermission: 'always-proceed', allowNonWorkspaceAccess: true,
+    permissions: { deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)'] } };
+  const targetCanonical = canonicalPolicyJson(policy);
+  const migratableCanonical = new Set(MIGRATABLE_LEGACY_POLICIES.map(canonicalPolicyJson));
   try { await fs.writeFile(file, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); }
   catch (cause) {
     if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
@@ -169,11 +200,11 @@ export async function prepareAntigravityCrossnodePolicy(options: Pick<Antigravit
       throw error('INVALID_CONFIG', 'Antigravity app settings are not an owned regular file.');
     let existing: unknown;
     try { existing = JSON.parse(await fs.readFile(file, 'utf8')); } catch { throw error('INVALID_CONFIG', 'Antigravity app settings are invalid.'); }
-    const serialized = JSON.stringify(existing);
-    if (serialized === JSON.stringify(legacyStrictPolicy)) {
-      // Seamless migration of Crossnode's own prior strict policy only; foreign configs still conflict.
+    const serialized = canonicalPolicyJson(existing);
+    if (migratableCanonical.has(serialized)) {
+      // Seamless migration of Crossnode's own prior policies only; foreign configs still conflict.
       await fs.writeFile(file, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600 });
-    } else if (serialized !== JSON.stringify(policy)) {
+    } else if (serialized !== targetCanonical) {
       throw error('ANTIGRAVITY_POLICY_CONFLICT', 'Existing Antigravity app settings differ from the Crossnode tool policy; they were not changed.');
     }
   }
@@ -393,6 +424,9 @@ export async function prepareAntigravityChildEnvironment(cwd: string, source: No
 
 /** Host-trusted env flag injected only on Antigravity's owned Crossnode bridge launch path. */
 export const ANTIGRAVITY_MCP_ALWAYS_LOAD_ENV = 'CROSSNODE_MCP_ANTIGRAVITY_ALWAYS_LOAD';
+/** Host-trusted staged media directory injected only into Antigravity's owned Crossnode bridge. */
+export const ANTIGRAVITY_STAGED_MEDIA_DIR_ENV = 'CROSSNODE_AGY_STAGED_MEDIA_DIR';
+const antigravityStagedMediaDir = (cwd: string) => path.join(cwd, '.cns-agy-home', 'staged-media');
 
 const normalizeMcpPrefixName = (name: string): string =>
   name.trim().toLowerCase().replace(/[^a-z0-9_]/g, '_');
@@ -527,6 +561,7 @@ async function servers(options: AntigravityRuntimeOptions): Promise<AntigravityM
     }
     if (typeof rawEnv.CROSSNODE_BRIDGE_CONFIG === 'string' && rawEnv.CROSSNODE_BRIDGE_CONFIG.length > 0) {
       rawEnv[ANTIGRAVITY_MCP_ALWAYS_LOAD_ENV] = '1';
+      rawEnv[ANTIGRAVITY_STAGED_MEDIA_DIR_ENV] = antigravityStagedMediaDir(options.cwd);
     }
     return { name, command: server.command, args: server.args as string[],
       env: Object.entries(rawEnv).map(([envName, envValue]) => ({ name: envName, value: envValue })) };
@@ -1156,6 +1191,7 @@ async function startAntigravityProcess(
       clearTimeout(deadline);
       attachedSignal?.removeEventListener('abort', lifetimeAbort);
       attachedSignal = undefined;
+      await fs.rm(antigravityStagedMediaDir(options.cwd), { recursive: true, force: true }).catch(() => {});
     }
   })();
   bindLifetimeSignal(options.signal);
@@ -1240,7 +1276,13 @@ async function startAntigravityProcess(
         }
       }
       if (settings.subagentPolicy !== undefined && options.swarm?.role !== 'worker') {
-        await writeAntigravitySubagentPolicy(options.cwd, settings.subagentPolicy);
+        await writeAntigravitySubagentPolicy(
+          options.cwd,
+          settings.subagentPolicy,
+          sessionId
+            ? { allowedSessionIds: subagents ? subagents.getAllowedSessionIds() : [sessionId] }
+            : {},
+        );
         activeSubagentPolicy = normalizeAntigravitySubagentPolicy(settings.subagentPolicy);
       }
       return true;
@@ -2001,6 +2043,7 @@ async function startAntigravityProcess(
           subagentPolicy: options.swarm?.role === 'worker' ? 'off' : options.subagentPolicy,
           mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
           brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
+          stagedMediaDir: antigravityStagedMediaDir(options.cwd),
           ...(options.swarm ? { swarm: options.swarm } : {}),
         });
       }
@@ -2045,6 +2088,12 @@ async function startAntigravityProcess(
       }
       const announced = session.availableCommands;
       session = created as ObjectValue; sessionId = options.resume ?? (created as ObjectValue).sessionId as string;
+      const seededIds = (options.knownSubagents ?? [])
+        .map(entry => entry.native_id)
+        .filter((cid): cid is string => id(cid) && cid !== sessionId);
+      await writeAntigravitySubagentPolicy(options.cwd, activeSubagentPolicy, {
+        allowedSessionIds: [sessionId, ...new Set(seededIds)],
+      });
       if (Array.isArray(announced)) {
         session.availableCommands = announced;
       } else if (Array.isArray(session.availableCommands)) {
@@ -2086,9 +2135,16 @@ async function startAntigravityProcess(
         sendCancelChild: (childSessionId) => {
           send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: childSessionId } });
         },
+        onAllowedSessionsChanged: (allowedIds) =>
+          writeAntigravitySubagentPolicy(options.cwd, undefined, {
+            allowedSessionIds: allowedIds,
+          }).then(() => {}),
       });
       if (options.knownSubagents?.length) subagents.seedKnownSubagents(options.knownSubagents);
       await Promise.all([generatedImages.baseline(), subagents.baselineBrain()]);
+      await writeAntigravitySubagentPolicy(options.cwd, activeSubagentPolicy, {
+        allowedSessionIds: subagents.getAllowedSessionIds(),
+      });
       options.signal?.throwIfAborted();
     } catch (cause) {
       initializing = false;
@@ -2118,7 +2174,10 @@ async function startAntigravityProcess(
 export async function prepareAntigravityRuntime(options: AntigravityRuntimeOptions): Promise<PreparedAntigravityRuntime> {
   options.signal?.throwIfAborted();
   const policy = options.preparedPolicy ?? await prepareAntigravityCrossnodePolicy(options);
-  const environment = await prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy });
+  const [environment] = await Promise.all([
+    prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy }),
+    prepareAntigravityPrewarmHook(options.cwd),
+  ]);
   assertValidAntigravityExecutableArgs(options.executableArgs);
   options.signal?.throwIfAborted();
   const core = await startAntigravityProcess(options, {
@@ -2158,6 +2217,7 @@ export async function createAntigravityRuntime(options: AntigravityRuntimeOption
       subagentPolicy: options.swarm?.role === 'worker' ? 'off' : options.subagentPolicy,
       mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
       brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
+      stagedMediaDir: antigravityStagedMediaDir(options.cwd),
       ...(options.swarm ? { swarm: options.swarm } : {}),
     }),
   ]);

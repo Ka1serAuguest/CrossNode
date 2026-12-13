@@ -1295,10 +1295,22 @@ export async function captureSmartScreenshot(
       fail('OUTPUT_LIMIT', 'Browser screenshot exceeds 1 MiB even after JPEG compression.');
     }
 
+    const AUTO_PNG_SOFT_LIMIT = 384 * 1024;
     const png = await take('png');
-    if (png.byteLength <= maxBytes || format === 'png') {
+    if (format === 'png') {
       if (png.byteLength > maxBytes) {
         fail('OUTPUT_LIMIT', 'PNG screenshot exceeds 1 MiB. Use format:"auto" or "jpeg".');
+      }
+      return { bytes: png, mime_type: 'image/png', compressed: false };
+    }
+    if (png.byteLength <= AUTO_PNG_SOFT_LIMIT) {
+      return { bytes: png, mime_type: 'image/png', compressed: false };
+    }
+    if (png.byteLength <= maxBytes) {
+      // format === 'auto' and PNG is between 384 KB and 1 MiB: prefer quality-85 JPEG when smaller.
+      const softJpeg = await take('jpeg', options.quality ?? 85);
+      if (softJpeg.byteLength < png.byteLength && softJpeg.byteLength <= maxBytes) {
+        return { bytes: softJpeg, mime_type: 'image/jpeg', compressed: true };
       }
       return { bytes: png, mime_type: 'image/png', compressed: false };
     }

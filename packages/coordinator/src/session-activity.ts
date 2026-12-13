@@ -99,7 +99,7 @@ export interface NativeActivityState { native: ActivityHint; image?: ActivityHin
 export function advanceNativeActivity(current: NativeActivityState, hint: ActivityHint, method: unknown): NativeActivityState {
   if (method === 'crossnode/imageTransferProgress') {
     if (hint.phase === 'transferring_images') return {...current, image: hint};
-    return {native: current.native.phase === 'reading' && ['images_read', 'video_frames', 'documents_read'].includes(current.native.tool ?? '')
+    return {native: current.native.phase === 'reading' && ['images_read', 'video_frames', 'documents_read', 'media_read'].includes(current.native.tool ?? '')
       ? activityHint('waiting_model') : current.native};
   }
   if (method === 'crossnode/runtimeProgress' && !['recovering_runtime', 'syncing_runtime'].includes(hint.phase) &&
@@ -148,6 +148,7 @@ function toolActivity(name: unknown): ActivityHint | undefined {
       'documents_read',
       'images_read',
       'video_frames',
+      'media_read',
       'files_list',
       'rules_read',
       'skills_read',
@@ -341,7 +342,7 @@ export function hostSessionActivity(host: Host, grantId: string): ActivityHint |
     .get(grantId);
   if (!running) return null;
   const tool = String(running.tool);
-  if (['images_read', 'video_frames', 'documents_read'].includes(tool)) return activityHint('reading', 'host', tool);
+  if (['images_read', 'video_frames', 'documents_read', 'media_read'].includes(tool)) return activityHint('reading', 'host', tool);
   if (tool === 'commands_exec') return activityHint('running_command', 'host', tool);
   if (tool === 'commands_start') {
     let result: Record<string, unknown> = {};

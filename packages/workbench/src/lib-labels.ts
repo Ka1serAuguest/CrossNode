@@ -147,6 +147,7 @@ export const toolLabel: Record<string, string> = liveMessages(() => ({
   images_read: t('查看图片', 'View images'),
   documents_read: t('读取文档', 'Read document'),
   video_frames: t('提取视频帧', 'Extract video frames'),
+  media_read: t('读取媒体', 'Read media'),
   changes_apply: t("写入文件", "Write files"),
   changes_restore: t("恢复文件", "Restore files"),
   changes_preview: t("预览修改", "Preview changes"),

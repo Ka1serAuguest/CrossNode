@@ -1260,6 +1260,26 @@ export class Files {
       fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
     return realTarget;
   }
+  /** Authorized external read-only file resolution rejecting symlinks, special files, sensitive paths, and state_dir. */
+  async resolveExternalReadFile(input: string, options: ExternalAccessOptions = {}): Promise<string> {
+    if (!path.isAbsolute(input))
+      fail('INVALID_REQUEST', 'External access requires an absolute path.');
+    if (/[\x00-\x1f]/.test(input))
+      fail('SCOPE_DENIED', 'Invalid characters in path.');
+    if (isSensitiveExternalPath(input, options.protectedDirs))
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    const stat = await fs.lstat(input).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT')
+        fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + input);
+      throw error;
+    });
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1)
+      fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
+    const realTarget = await fs.realpath(input);
+    if (isSensitiveExternalPath(realTarget, options.protectedDirs))
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    return realTarget;
+  }
   async readExternal(input: string, options: ExternalAccessOptions = {}, maxBytes = MAX_FILE) {
     const filename = await this.resolveExternal(input, options);
     const stat = await fs.stat(filename);

@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import type { Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
@@ -9,10 +10,99 @@ import { MAX_IMAGE_BYTES, MAX_MEDIA_IMAGE_BYTES, MAX_MEDIA_TOTAL_BYTES, normaliz
 import { Files, relativePath } from './files.ts';
 import { hash } from './hash.ts';
 
+export const MAX_MEDIA_READ_BYTES = 100 * 1024 * 1024;
+export type MediaReadKind = 'video' | 'audio' | 'document' | 'image';
+export interface MediaStreamSummary {
+  index: number;
+  codec_type: string;
+  codec_name: string;
+  width?: number;
+  height?: number;
+  sample_rate?: number;
+  channels?: number;
+}
+export interface MediaInspectMetadata {
+  source_path: string;
+  artifact_id?: string;
+  media_kind: MediaReadKind;
+  mime_type: string;
+  bytes: number;
+  sha256: string;
+  duration_ms: number | null;
+  width?: number;
+  height?: number;
+  video_codec: string | null;
+  audio_codec: string | null;
+  has_audio: boolean;
+  has_video: boolean;
+  streams: MediaStreamSummary[];
+  ext: string;
+  mode: 'staged' | 'fallback';
+  frames?: MediaFrame[];
+  guidance?: string;
+}
+export interface MediaInspectStaging {
+  filename: string;
+  size: number;
+  mtimeMs: number;
+  sha256: string;
+  mimeType: string;
+  ext: string;
+}
+
 type Crop = { x: number; y: number; width: number; height: number };
 type Transform = { max_width?: number; max_height?: number; crop?: Crop; detail?: 'auto' | 'original' };
-type Format = 'png_pipe' | 'jpeg_pipe' | 'webp_pipe' | 'mov' | 'matroska';
-type Source = { path: string; filename: string; handle: fs.FileHandle; stat: Stats; format: Format; files: Files };
+type Format = 'png_pipe' | 'jpeg_pipe' | 'webp_pipe' | 'gif' | 'mov' | 'matroska' | 'mp3' | 'wav' | 'ogg' | 'flac';
+type Source = { path: string; filename: string; handle: fs.FileHandle; stat: Stats; format: Format; files: Files; verifyPath?: () => Promise<boolean> };
+
+const MEDIA_READ_SPECS: Record<string, { kind: MediaReadKind; mime_type: string; format: Format | null }> = {
+  mp4: { kind: 'video', mime_type: 'video/mp4', format: 'mov' },
+  mov: { kind: 'video', mime_type: 'video/quicktime', format: 'mov' },
+  webm: { kind: 'video', mime_type: 'video/webm', format: 'matroska' },
+  mp3: { kind: 'audio', mime_type: 'audio/mpeg', format: 'mp3' },
+  wav: { kind: 'audio', mime_type: 'audio/wav', format: 'wav' },
+  ogg: { kind: 'audio', mime_type: 'audio/ogg', format: 'ogg' },
+  m4a: { kind: 'audio', mime_type: 'audio/mp4', format: 'mov' },
+  flac: { kind: 'audio', mime_type: 'audio/flac', format: 'flac' },
+  pdf: { kind: 'document', mime_type: 'application/pdf', format: null },
+  png: { kind: 'image', mime_type: 'image/png', format: 'png_pipe' },
+  jpg: { kind: 'image', mime_type: 'image/jpeg', format: 'jpeg_pipe' },
+  jpeg: { kind: 'image', mime_type: 'image/jpeg', format: 'jpeg_pipe' },
+  webp: { kind: 'image', mime_type: 'image/webp', format: 'webp_pipe' },
+  gif: { kind: 'image', mime_type: 'image/gif', format: 'gif' },
+};
+
+function matchesMediaSignature(ext: string, bytes: Buffer): boolean {
+  switch (ext) {
+    case 'pdf':
+      return bytes.length >= 5 && bytes.toString('ascii', 0, 5) === '%PDF-';
+    case 'png':
+      return bytes.length >= 8 && bytes.subarray(0, 8).equals(png);
+    case 'jpg':
+    case 'jpeg':
+      return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+    case 'webp':
+      return bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+    case 'gif':
+      return bytes.length >= 10 && (bytes.toString('ascii', 0, 6) === 'GIF87a' || bytes.toString('ascii', 0, 6) === 'GIF89a');
+    case 'mp4':
+    case 'mov':
+    case 'm4a':
+      return bytes.length >= 12 && /^(?:ftyp|moov|mdat|wide|free|skip|pnot)$/.test(bytes.toString('ascii', 4, 8));
+    case 'webm':
+      return bytes.length >= 4 && bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    case 'flac':
+      return bytes.length >= 4 && bytes.toString('ascii', 0, 4) === 'fLaC';
+    case 'ogg':
+      return bytes.length >= 4 && bytes.toString('ascii', 0, 4) === 'OggS';
+    case 'wav':
+      return bytes.length >= 12 && bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WAVE';
+    case 'mp3':
+      return bytes.length >= 3 && (bytes.toString('ascii', 0, 3) === 'ID3' || (bytes[0] === 0xff && (bytes[1] & 0xe0) === 0xe0));
+    default:
+      return false;
+  }
+}
 export interface MediaFrame {
   source_path: string; source_width: number; source_height: number;
   mime_type: 'image/png' | 'image/jpeg'; image_base64: string; bytes: number; sha256: string; width: number; height: number;
@@ -101,7 +191,10 @@ export class Media {
   }
   private async verify(source: Source) {
     this.check();
-    if (await source.files.resolve(source.path) !== source.filename || !same(source.stat, await source.handle.stat()) ||
+    const pathMatches = source.verifyPath
+      ? await source.verifyPath()
+      : (await source.files.resolve(source.path)) === source.filename;
+    if (!pathMatches || !same(source.stat, await source.handle.stat()) ||
         !same(source.stat, await fs.lstat(source.filename))) fail('VERSION_CONFLICT', 'Media changed during decoding; read the current file again.');
   }
   private async originalBytes(source: Source) {
@@ -405,6 +498,334 @@ export class Media {
           throw new CrossnodeError(error.code, `Video ${source.path}: ${error.message}`);
         throw error;
       } finally { await source.handle.close(); }
+    });
+  }
+  inspectMedia(
+    inputSource: {
+      filename: string;
+      displayPath: string;
+      sourceName: string;
+      artifactId?: string;
+      expectedSha256?: string;
+      files?: Files;
+    },
+    rawInput: unknown,
+    options: {
+      nativeStage: boolean;
+      beforeStart?: () => void;
+      verifyPath?: () => Promise<boolean>;
+    },
+  ): Promise<{ metadata: MediaInspectMetadata; staging?: MediaInspectStaging }> {
+    const args = toolSchemas.media_read.parse(rawInput);
+    return this.guarded(async () => {
+      options.beforeStart?.();
+      const rawExt = path.extname(inputSource.sourceName).toLowerCase().replace(/^\./, '');
+      const spec = MEDIA_READ_SPECS[rawExt];
+      if (!spec) {
+        fail(
+          'UNSUPPORTED_MEDIA_TYPE',
+          `Unsupported media extension "${rawExt || '(none)'}". Supported formats: mp4, mov, webm, mp3, wav, ogg, m4a, flac, pdf, png, jpg, jpeg, webp, gif.`,
+        );
+      }
+      const stat = await fs.lstat(inputSource.filename);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size <= 0) {
+        fail('UNSUPPORTED_MEDIA_TYPE', 'Media must be a nonempty regular non-symlink file.');
+      }
+      const byteLimit = Math.min(MAX_MEDIA_READ_BYTES, args.max_bytes);
+      if (stat.size > byteLimit) {
+        fail(
+          'OUTPUT_LIMIT',
+          `Media file (${stat.size} bytes) exceeds the ${byteLimit}-byte limit (hard ceiling 100 MiB).`,
+        );
+      }
+      const handle = await fs.open(inputSource.filename, 'r');
+      try {
+        if (!same(stat, await handle.stat())) {
+          fail('VERSION_CONFLICT', 'Media identity changed while opening.');
+        }
+        const head = Buffer.alloc(32);
+        const { bytesRead: headLen } = await handle.read(head, 0, head.length, 0);
+        const headBytes = head.subarray(0, headLen);
+        if (!matchesMediaSignature(rawExt, headBytes)) {
+          fail('UNSUPPORTED_MEDIA_TYPE', `File content does not match the "${rawExt}" container signature.`);
+        }
+
+        // Stream-compute SHA-256 in O(1) memory while verifying file identity stability.
+        const digest = createHash('sha256');
+        const chunk = Buffer.allocUnsafe(65536);
+        let offset = 0;
+        while (offset < stat.size) {
+          this.check();
+          const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, stat.size - offset), offset);
+          if (!bytesRead) break;
+          digest.update(chunk.subarray(0, bytesRead));
+          offset += bytesRead;
+        }
+        if (offset !== stat.size) {
+          fail('VERSION_CONFLICT', 'Media size changed while reading.');
+        }
+        const verifyPathFn = options.verifyPath ?? (async () => true);
+        if (
+          !(await verifyPathFn()) ||
+          !same(stat, await handle.stat()) ||
+          !same(stat, await fs.lstat(inputSource.filename))
+        ) {
+          fail('VERSION_CONFLICT', 'Media changed during reading; inspect the current file again.');
+        }
+        const sha256 = 'sha256:' + digest.digest('hex');
+        if (inputSource.expectedSha256 && inputSource.expectedSha256 !== sha256) {
+          fail('VERSION_CONFLICT', 'Media attachment content does not match its recorded digest.');
+        }
+
+        let durationMs: number | null = null;
+        let width: number | undefined;
+        let height: number | undefined;
+        let alpha = false;
+        let videoCodec: string | null = null;
+        let audioCodec: string | null = null;
+        let hasVideo = false;
+        let hasAudio = false;
+        const streams: MediaStreamSummary[] = [];
+
+        if (spec.kind === 'video' || spec.kind === 'audio') {
+          const format = spec.format!;
+          const probe = await this.run(
+            'ffprobe',
+            [
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-threads',
+              '1',
+              '-max_alloc',
+              '67108864',
+              '-protocol_whitelist',
+              'file,pipe',
+              '-format_whitelist',
+              format,
+              '-f',
+              format,
+              '-probesize',
+              '5242880',
+              '-analyzeduration',
+              '5000000',
+              ...(format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []),
+              '-i',
+              inputSource.filename,
+              '-show_entries',
+              'stream=index,codec_type,codec_name,width,height,pix_fmt,sample_rate,channels:format=duration',
+              '-of',
+              'json',
+            ],
+            131072,
+          );
+          let parsed: {
+            streams?: Array<{
+              index?: number;
+              codec_type?: string;
+              codec_name?: string;
+              width?: number;
+              height?: number;
+              pix_fmt?: string;
+              sample_rate?: string | number;
+              channels?: number;
+            }>;
+            format?: { duration?: string | number };
+          };
+          try {
+            parsed = JSON.parse(probe.stdout.toString('utf8'));
+          } catch {
+            fail('MEDIA_DECODE_FAILED', 'FFprobe stream metadata was unavailable.');
+          }
+          for (const raw of parsed.streams ?? []) {
+            if (typeof raw.codec_type !== 'string' || typeof raw.codec_name !== 'string') continue;
+            const sampleRate = raw.sample_rate !== undefined ? Number(raw.sample_rate) : NaN;
+            streams.push({
+              index: typeof raw.index === 'number' ? raw.index : streams.length,
+              codec_type: raw.codec_type,
+              codec_name: raw.codec_name,
+              ...(Number.isInteger(raw.width) && (raw.width ?? 0) > 0 ? { width: raw.width } : {}),
+              ...(Number.isInteger(raw.height) && (raw.height ?? 0) > 0 ? { height: raw.height } : {}),
+              ...(Number.isFinite(sampleRate) && sampleRate > 0 ? { sample_rate: Math.round(sampleRate) } : {}),
+              ...(Number.isInteger(raw.channels) && (raw.channels ?? 0) > 0 ? { channels: raw.channels } : {}),
+            });
+          }
+          const vStream = (parsed.streams ?? []).find((s) => s.codec_type === 'video');
+          const aStream = (parsed.streams ?? []).find((s) => s.codec_type === 'audio');
+          hasVideo = Boolean(vStream);
+          hasAudio = Boolean(aStream);
+          videoCodec = typeof vStream?.codec_name === 'string' ? vStream.codec_name : null;
+          audioCodec = typeof aStream?.codec_name === 'string' ? aStream.codec_name : null;
+          if (Number.isInteger(vStream?.width) && Number.isInteger(vStream?.height) && (vStream?.width ?? 0) > 0 && (vStream?.height ?? 0) > 0) {
+            width = vStream!.width;
+            height = vStream!.height;
+            alpha = /^(?:rgba|bgra|argb|abgr|ya|yuva|gbrap|pal8)/.test(vStream?.pix_fmt ?? '');
+          }
+          const sec = Number(parsed.format?.duration);
+          durationMs = Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : null;
+        } else if (spec.kind === 'image') {
+          if (rawExt === 'png') {
+            if (headBytes.length < 24) fail('UNSUPPORTED_MEDIA_TYPE', 'PNG header is truncated.');
+            width = headBytes.readUInt32BE(16);
+            height = headBytes.readUInt32BE(20);
+            alpha = true;
+          } else if (rawExt === 'gif') {
+            width = headBytes.readUInt16LE(6);
+            height = headBytes.readUInt16LE(8);
+            alpha = true;
+          } else {
+            const tempSource: Source = {
+              path: inputSource.displayPath,
+              filename: inputSource.filename,
+              handle,
+              stat,
+              format: spec.format!,
+              files: inputSource.files ?? this.files,
+              verifyPath: verifyPathFn,
+            };
+            const dims = await this.dimensions(tempSource);
+            width = dims.width;
+            height = dims.height;
+            alpha = dims.alpha;
+          }
+          if (!width || !height || width > 16384 || height > 16384 || width * height > 64_000_000) {
+            fail('OUTPUT_LIMIT', 'Source dimensions exceed the supported media decoder bound.');
+          }
+        }
+
+        const baseMeta: Omit<MediaInspectMetadata, 'mode' | 'frames' | 'guidance'> = {
+          source_path: inputSource.displayPath,
+          ...(inputSource.artifactId ? { artifact_id: inputSource.artifactId } : {}),
+          media_kind: spec.kind,
+          mime_type: spec.mime_type,
+          bytes: stat.size,
+          sha256,
+          duration_ms: durationMs,
+          ...(width !== undefined ? { width } : {}),
+          ...(height !== undefined ? { height } : {}),
+          video_codec: videoCodec,
+          audio_codec: audioCodec,
+          has_audio: hasAudio,
+          has_video: hasVideo,
+          streams,
+          ext: rawExt,
+        };
+
+        if (options.nativeStage) {
+          return {
+            metadata: { ...baseMeta, mode: 'staged' },
+            staging: {
+              filename: inputSource.filename,
+              size: stat.size,
+              mtimeMs: stat.mtimeMs,
+              sha256,
+              mimeType: spec.mime_type,
+              ext: rawExt,
+            },
+          };
+        }
+
+        // Non-AGY provider fallback: honest stream diagnostics + bounded overview frames.
+        if (spec.kind === 'video') {
+          const frames: MediaFrame[] = [];
+          if (
+            hasVideo &&
+            width &&
+            height &&
+            width <= 16384 &&
+            height <= 16384 &&
+            width * height <= 64_000_000 &&
+            (spec.format === 'mov' || spec.format === 'matroska')
+          ) {
+            const tempSource: Source = {
+              path: inputSource.displayPath,
+              filename: inputSource.filename,
+              handle,
+              stat,
+              format: spec.format,
+              files: inputSource.files ?? this.files,
+              verifyPath: verifyPathFn,
+            };
+            const count = Math.min(3, Math.max(1, args.preview_frames ?? 3));
+            const timestamps =
+              durationMs !== null && durationMs > 0
+                ? [
+                    ...new Set(
+                      Array.from({ length: count }, (_, idx) =>
+                        Math.min(
+                          Math.max(0, durationMs - 1),
+                          Math.floor((durationMs * (idx + 0.5)) / count),
+                        ),
+                      ),
+                    ),
+                  ]
+                : [0];
+            for (const ts of timestamps) {
+              const budget = this.imageBudget(frames, timestamps.length, { detail: 'auto' });
+              frames.push(await this.decode(tempSource, { width, height, alpha }, { detail: 'auto' }, ts, budget));
+            }
+          }
+          return {
+            metadata: {
+              ...baseMeta,
+              mode: 'fallback',
+              ...(frames.length > 0 ? { frames } : {}),
+              guidance:
+                'Extracted evenly spaced overview keyframes and ffprobe stream metadata. Direct audio listening is unavailable in this provider runtime; combine with subtitles/transcripts or call video_frames with specific timestamps_ms and crop for fine visual inspection.',
+            },
+          };
+        }
+
+        if (spec.kind === 'audio') {
+          return {
+            metadata: {
+              ...baseMeta,
+              mode: 'fallback',
+              guidance:
+                'Extracted ffprobe audio stream metadata. Direct raw audio listening is unavailable in this provider runtime; inspect companion transcripts or subtitle files when spoken content is required.',
+            },
+          };
+        }
+
+        if (spec.kind === 'document') {
+          return {
+            metadata: {
+              ...baseMeta,
+              mode: 'fallback',
+              guidance:
+                'Verified PDF metadata. Call documents_read (mode:"info", "text", or "pages") to read extracted text, tables, or rendered page images.',
+            },
+          };
+        }
+
+        // Image fallback: decode 1 bounded overview frame via existing Media decoder.
+        const tempSource: Source = {
+          path: inputSource.displayPath,
+          filename: inputSource.filename,
+          handle,
+          stat,
+          format: spec.format!,
+          files: inputSource.files ?? this.files,
+          verifyPath: verifyPathFn,
+        };
+        const frame = await this.decode(
+          tempSource,
+          { width: width!, height: height!, alpha },
+          { detail: 'auto' },
+          undefined,
+          MAX_MEDIA_IMAGE_BYTES,
+          rawExt === 'gif',
+        );
+        return {
+          metadata: {
+            ...baseMeta,
+            mode: 'fallback',
+            frames: [frame],
+          },
+        };
+      } finally {
+        await handle.close();
+      }
     });
   }
   async close() {

@@ -59,6 +59,7 @@ export const toolNames = [
   'documents_read',
   'images_read',
   'video_frames',
+  'media_read',
   'files_search',
   'changes_preview',
   'changes_apply',
@@ -383,6 +384,9 @@ export const toolSchemas = {
     .object({
       offset: z.number().int().min(0).default(0),
       limit: z.number().int().min(1).max(20).default(10),
+      summary: z.boolean().optional(),
+      kind: z.enum(['skill', 'mcp']).optional(),
+      extension_id: z.string().min(1).max(100).optional(),
     })
     .strict(),
   skills_read: z
@@ -434,6 +438,17 @@ export const toolSchemas = {
     crop: z.object({ x: z.number().int().min(0).max(32768), y: z.number().int().min(0).max(32768),
       width: z.number().int().min(1).max(32768), height: z.number().int().min(1).max(32768) }).strict().optional(),
   }).strict(),
+  media_read: z
+    .object({
+      path: z.string().min(1).max(4096).optional(),
+      artifact_id: id.optional(),
+      preview_frames: z.number().int().min(1).max(3).default(3),
+      max_bytes: z.number().int().min(1024).max(100 * 1024 * 1024).default(100 * 1024 * 1024),
+    })
+    .strict()
+    .refine((input) => Boolean(input.path) !== Boolean(input.artifact_id), {
+      message: 'Provide exactly one local file path or attached artifact_id.',
+    }),
   visual_capture: z
     .object({
       url: z.url().max(2048),
@@ -575,7 +590,7 @@ export const toolSchemas = {
   commands_status: z
     .object({
       operation_id: id,
-      wait_ms: z.number().int().min(0).max(30000).default(0),
+      wait_ms: z.number().int().min(0).max(300000).default(0),
       response_detail: responseDetailSchema.optional(),
     })
     .strict(),
@@ -681,8 +696,29 @@ export const toolSchemas = {
     .strict(),
   commands_exec: z
     .object({
-      executable: z.string().min(1).max(32768).describe('Absolute executable path or bare program name resolved using PATH on the authorized execution node. Relative paths are not accepted. Shell scripts require an explicit shell.'),
-      args: z.preprocess((value) => value === '' ? [] : value, z.array(z.string().max(100000)).max(200)).default([]),
+      executable: z
+        .string()
+        .min(1)
+        .max(32768)
+        .describe(
+          'Absolute executable path or bare program name resolved using PATH on the authorized execution node. Relative paths are not accepted. Mutually exclusive with script.',
+        )
+        .optional(),
+      args: z
+        .preprocess((value) => (value === '' ? [] : value), z.array(z.string().max(100000)).max(200))
+        .default([]),
+      script: z
+        .string()
+        .min(1)
+        .max(100000)
+        .describe(
+          'One-line or multi-line shell script executed via the execution node shell (mutually exclusive with executable).',
+        )
+        .optional(),
+      shell: z
+        .enum(['default', 'pwsh', 'powershell', 'cmd', 'bash', 'sh'])
+        .describe('Shell used when running script (defaults to the execution node default_shell).')
+        .optional(),
       cwd: z.string().min(1).max(32768).optional(),
       timeout_ms: z.number().int().min(100).max(86400000).nullable().default(120000),
       max_output_bytes: z.number().int().min(1024).max(1048576).default(262144),
@@ -690,7 +726,18 @@ export const toolSchemas = {
       idempotency_key: id,
       response_detail: responseDetailSchema.optional(),
     })
-    .strict(),
+    .strict()
+    .superRefine((value, ctx) => {
+      const hasExecutable = value.executable !== undefined;
+      const hasScript = value.script !== undefined;
+      if (hasExecutable === hasScript) {
+        ctx.addIssue({
+          code: 'custom',
+          path: hasExecutable ? ['script'] : ['executable'],
+          message: 'Provide exactly one of executable or script (not both).',
+        });
+      }
+    }),
   commands_cancel: z
     .object({ operation_id: id, response_detail: responseDetailSchema.optional() })
     .strict(),

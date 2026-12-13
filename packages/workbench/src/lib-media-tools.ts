@@ -10,6 +10,21 @@ export type StepImage = {
   inline?: StepInlineImage;
 };
 
+export type StepMediaKind = 'video' | 'audio' | 'document' | 'image';
+export type StepMedia = {
+  source_path: string;
+  media_kind: StepMediaKind;
+  duration_ms: number | null;
+  has_audio: boolean;
+  has_video: boolean;
+  width?: number;
+  height?: number;
+  artifact: { id: string; sha256: string; mime_type: string; bytes: number };
+};
+
+const STEP_MEDIA_KINDS = new Set<StepMediaKind>(['video', 'audio', 'document', 'image']);
+const MAX_STEP_MEDIA_BYTES = 100 * 1024 * 1024;
+
 const INLINE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 const MAX_INLINE_IMAGE_BASE64 = 6 * 1024 * 1024;
 
@@ -93,6 +108,73 @@ export function toolReceiptImages(value: unknown): { receiptId: string; images: 
   return { receiptId: projection.receipt_id, images };
 }
 
+/** Validate a deduplicated Host `media_read` receipt (zero base64; references `/api/v1/attachments/<id>`). */
+export function toolReceiptMedia(value: unknown): { receiptId: string; media: StepMedia } | undefined {
+  if (!value || typeof value !== 'object') return;
+  const projection = value as Record<string, unknown>;
+  if (
+    projection.source !== 'host_media_receipt' ||
+    projection.version !== 1 ||
+    typeof projection.request_id !== 'string' ||
+    !/^[a-f0-9-]{36}$/i.test(projection.request_id) ||
+    typeof projection.receipt_id !== 'string' ||
+    !projection.receipt_id.endsWith('/' + projection.request_id) ||
+    !projection.media ||
+    typeof projection.media !== 'object'
+  ) {
+    return;
+  }
+  const rawMedia = projection.media as Record<string, unknown>;
+  if (
+    typeof rawMedia.source_path !== 'string' ||
+    !rawMedia.source_path ||
+    rawMedia.source_path.length > 4096 ||
+    typeof rawMedia.media_kind !== 'string' ||
+    !STEP_MEDIA_KINDS.has(rawMedia.media_kind as StepMediaKind) ||
+    !(rawMedia.duration_ms === null || (typeof rawMedia.duration_ms === 'number' && Number.isFinite(rawMedia.duration_ms) && rawMedia.duration_ms >= 0)) ||
+    !rawMedia.artifact ||
+    typeof rawMedia.artifact !== 'object'
+  ) {
+    return;
+  }
+  const artifact = rawMedia.artifact as Record<string, unknown>;
+  if (
+    typeof artifact.id !== 'string' ||
+    !/^artifact_[a-zA-Z0-9_-]+$/.test(artifact.id) ||
+    typeof artifact.sha256 !== 'string' ||
+    !/^(?:sha256:)?[a-f0-9]{64}$/.test(artifact.sha256) ||
+    typeof artifact.mime_type !== 'string' ||
+    !/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(artifact.mime_type) ||
+    !Number.isSafeInteger(artifact.bytes) ||
+    Number(artifact.bytes) <= 0 ||
+    Number(artifact.bytes) > MAX_STEP_MEDIA_BYTES
+  ) {
+    return;
+  }
+  return {
+    receiptId: projection.receipt_id,
+    media: {
+      source_path: rawMedia.source_path,
+      media_kind: rawMedia.media_kind as StepMediaKind,
+      duration_ms: rawMedia.duration_ms === null ? null : Math.round(rawMedia.duration_ms),
+      has_audio: Boolean(rawMedia.has_audio),
+      has_video: Boolean(rawMedia.has_video),
+      ...(typeof rawMedia.width === 'number' && Number.isInteger(rawMedia.width) && rawMedia.width > 0
+        ? { width: rawMedia.width }
+        : {}),
+      ...(typeof rawMedia.height === 'number' && Number.isInteger(rawMedia.height) && rawMedia.height > 0
+        ? { height: rawMedia.height }
+        : {}),
+      artifact: {
+        id: artifact.id,
+        sha256: artifact.sha256,
+        mime_type: artifact.mime_type.toLowerCase(),
+        bytes: Number(artifact.bytes),
+      },
+    },
+  };
+}
+
 /** Owner previews come from explicit image reads, never paths mentioned in model prose. */
 export function imageToolPreviews(name: string | undefined, input: unknown): StepImage[] {
   const tool = name?.replace(/^mcp__crossnode__/, '').replace(/^crossnode_/, '');
@@ -122,7 +204,7 @@ export function imageToolPreviews(name: string | undefined, input: unknown): Ste
 /** Display-only metadata. Image bytes stay in the model transport, never a JSON detail panel. */
 export function mediaToolMetadata(name: string | undefined, value: unknown): unknown {
   const tool = name?.replace(/^mcp__crossnode__/, '').replace(/^crossnode_/, '');
-  if (tool !== 'images_read' && tool !== 'video_frames' && tool !== 'documents_read') return value;
+  if (tool !== 'images_read' && tool !== 'video_frames' && tool !== 'documents_read' && tool !== 'media_read') return value;
   const clean = (input: unknown): unknown => {
     if (typeof input === 'string') {
       if (/^\s*[\[{]/.test(input)) {

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "artifact_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+    },
+    "preview_frames": {
+      "default": 3,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 3
+    },
+    "max_bytes": {
+      "default": 104857600,
+      "type": "integer",
+      "minimum": 1024,
+      "maximum": 104857600
+    }
+  },
+  "required": [
+    "preview_frames",
+    "max_bytes"
+  ],
+  "additionalProperties": false
+}

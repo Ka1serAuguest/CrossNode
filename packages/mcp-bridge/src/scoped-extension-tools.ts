@@ -272,8 +272,8 @@ export class ScopedExtensionTools {
     // unavailable extensions_list still preserves the proven builtin scope,
     // while missing/invalid tool_scope stays 'unknown' (never elevated to unscoped).
     const [aliasesResult, workspaceResult]=await Promise.allSettled([
-      readExtensionTools(args=>this.client.call('extensions_list',args,{signal})),
-      this.client.call('workspace_info',{},{signal}),
+      readExtensionTools(args=>this.client.call('extensions_list',args,{signal,internalDiscovery:true})),
+      this.client.call('workspace_info',{},{signal,internalDiscovery:true}),
     ]);
     if(workspaceResult.status!=='fulfilled'){
       throw workspaceResult.reason;

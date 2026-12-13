@@ -40,3 +40,17 @@
   .step-image-more { height: 25px; min-width: 25px; }
   .steps-heading, .step-row-heading { gap: 4px; }
 }
+.step-media-pill { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; height: 24px; padding: 0 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--paper-2); color: var(--ink-2); font: 500 11px/1 var(--sans); font-variant-numeric: tabular-nums; cursor: pointer; white-space: nowrap; }
+.step-media-pill[aria-expanded='true'] { border-color: var(--persimmon); color: var(--ink); }
+.step-media-card { display: grid; gap: 8px; margin-bottom: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper-2); }
+.step-media-header { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }
+.step-media-meta { display: grid; gap: 2px; min-width: 0; font-family: var(--sans); }
+.step-media-meta strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; color: var(--ink); }
+.step-media-meta span { font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.step-media-open { display: inline-flex; align-items: center; gap: 4px; flex: none; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink-2); font: 500 11px/1.2 var(--sans); text-decoration: none; }
+.step-media-video { width: 100%; max-height: 280px; border-radius: 6px; background: #000; display: block; }
+.step-media-audio { width: 100%; height: 36px; display: block; }
+.step-media-image { max-width: 100%; max-height: 260px; object-fit: contain; border-radius: 6px; display: block; }
+@media (hover: hover) and (pointer: fine) {
+  .step-media-pill:hover, .step-media-open:hover { border-color: var(--line-2); background: var(--paper-3); color: var(--ink); }
+}

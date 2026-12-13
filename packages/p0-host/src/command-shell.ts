@@ -2,6 +2,9 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { fail } from '../../contracts/src/index.ts';
+
+export type RequestedShellKind = 'default' | 'pwsh' | 'powershell' | 'cmd' | 'bash' | 'sh';
 
 type HasFile = (filename: string) => Promise<boolean>;
 const hasFile: HasFile = filename => fs.stat(filename).then(stat => stat.isFile(), () => false);
@@ -34,6 +37,82 @@ export async function commandShell(options: {
     args_prefix: ['-NoProfile', '-NonInteractive', '-Command'],
     kind: pwsh ? 'pwsh' as const : 'powershell' as const,
   };
+}
+
+export async function resolveRequestedShell(
+  requested: RequestedShellKind = 'default',
+  options: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv; hasFile?: HasFile } = {},
+): Promise<{ executable: string; args_prefix: string[]; kind: string }> {
+  if (!requested || requested === 'default') {
+    return commandShell(options);
+  }
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const exists = options.hasFile ?? hasFile;
+  const win = platform === 'win32';
+  const pathDirs = (environmentValue(env, 'PATH') ?? '')
+    .split(win ? ';' : path.posix.delimiter)
+    .map((entry) => entry.trim().replace(/^"|"$/g, ''))
+    .filter((entry) => (win ? path.win32.isAbsolute(entry) : path.posix.isAbsolute(entry)));
+  if (win) {
+    const systemRoot = environmentValue(env, 'SYSTEMROOT') ?? 'C:\\Windows';
+    const programFiles = environmentValue(env, 'PROGRAMFILES') ?? 'C:\\Program Files';
+    if (requested === 'pwsh') {
+      const pwsh = await findPowerShell7(env, exists);
+      if (!pwsh) fail('NOT_FOUND', 'PowerShell 7 (pwsh) is not installed on this execution node.');
+      return { executable: pwsh, args_prefix: ['-NoProfile', '-NonInteractive', '-Command'], kind: 'pwsh' };
+    }
+    if (requested === 'powershell') {
+      const ps = path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+      if (!(await exists(ps))) fail('NOT_FOUND', 'Windows PowerShell is not available on this execution node.');
+      return { executable: ps, args_prefix: ['-NoProfile', '-NonInteractive', '-Command'], kind: 'powershell' };
+    }
+    if (requested === 'cmd') {
+      const cmd = path.win32.join(systemRoot, 'System32', 'cmd.exe');
+      if (!(await exists(cmd))) fail('NOT_FOUND', 'cmd.exe is not available on this execution node.');
+      return { executable: cmd, args_prefix: ['/d', '/c'], kind: 'cmd' };
+    }
+    const exeName = requested === 'bash' ? 'bash.exe' : 'sh.exe';
+    const candidates = [
+      path.win32.join(programFiles, 'Git', 'bin', exeName),
+      path.win32.join(programFiles, 'Git', 'usr', 'bin', exeName),
+      ...pathDirs.map((dir) => path.win32.join(dir, exeName)),
+    ];
+    for (const candidate of [...new Set(candidates)]) {
+      if (await exists(candidate)) {
+        return {
+          executable: candidate,
+          args_prefix: requested === 'bash' ? ['-lc'] : ['-c'],
+          kind: requested,
+        };
+      }
+    }
+    fail('NOT_FOUND', `Shell "${requested}" is not installed on this execution node.`);
+  }
+  if (requested === 'powershell' || requested === 'cmd') {
+    fail('NOT_FOUND', `Shell "${requested}" is not available on POSIX execution nodes.`);
+  }
+  if (requested === 'sh') {
+    const candidates = ['/bin/sh', '/usr/bin/sh', ...pathDirs.map((dir) => path.posix.join(dir, 'sh'))];
+    for (const candidate of [...new Set(candidates)]) {
+      if (await exists(candidate)) return { executable: candidate, args_prefix: ['-lc'], kind: 'sh' };
+    }
+    fail('NOT_FOUND', 'Shell "sh" is not available on this execution node.');
+  }
+  if (requested === 'bash') {
+    const candidates = ['/bin/bash', '/usr/bin/bash', '/usr/local/bin/bash', ...pathDirs.map((dir) => path.posix.join(dir, 'bash'))];
+    for (const candidate of [...new Set(candidates)]) {
+      if (await exists(candidate)) return { executable: candidate, args_prefix: ['-lc'], kind: 'bash' };
+    }
+    fail('NOT_FOUND', 'Shell "bash" is not installed on this execution node.');
+  }
+  const pwshCandidates = ['/usr/bin/pwsh', '/usr/local/bin/pwsh', ...pathDirs.map((dir) => path.posix.join(dir, 'pwsh'))];
+  for (const candidate of [...new Set(pwshCandidates)]) {
+    if (await exists(candidate)) {
+      return { executable: candidate, args_prefix: ['-NoProfile', '-NonInteractive', '-Command'], kind: 'pwsh' };
+    }
+  }
+  return fail('NOT_FOUND', 'PowerShell 7 (pwsh) is not installed on this execution node.');
 }
 
 type DetectedShell = { kind: string; executable: string; args_prefix: string[]; version?: string };

@@ -42,7 +42,7 @@ const planningTools = new Set<string>([
   'operations_get','operations_lookup','events_list','git_status','git_diff','rules_read',
   'commands_status','commands_output','browser_snapshot','browser_tabs','browser_screenshot',
   'artifacts_read','extensions_list','skills_read','skills_install_status','team_status','team_job_evidence',
-  'images_read','video_frames','documents_read','history_search','history_read','memory_list','memory_read',
+  'images_read','video_frames','documents_read','media_read','history_search','history_read','memory_list','memory_read',
 ]);
 
 /** A reusable MCP transport has authority only while one explicitly admitted turn owns it. */
@@ -230,6 +230,9 @@ export class RuntimeBridgeGate {
           fail('SCOPE_DENIED', policy.disableTools ? 'Tools are unavailable during context compaction.' : 'Planning mode allows inspection only. Switch to execution mode to make changes.');
         const pending = call(name, args, {
           ...(options.source ? {source: options.source} : {}),
+          ...(options.mediaStage ? {mediaStage: options.mediaStage} : {}),
+          ...(options.skipLocalMediaStage ? {skipLocalMediaStage: options.skipLocalMediaStage} : {}),
+          ...(options.internalDiscovery ? {internalDiscovery: options.internalDiscovery} : {}),
           signal: AbortSignal.any([controller.signal, ...(options.signal ? [options.signal] : [])]),
         });
         epoch.calls.add(pending);
@@ -407,11 +410,11 @@ export class RuntimeBridgeGate {
     if(epoch.disableTools)return Promise.resolve({tools:[],byName:new Map(),allowedBuiltinTools:[]});
     if(!epoch.catalog){
       const extensionsPending=epoch.catalogAllowed && epoch.scope?.has_mcp_extensions !== false
-        ? readExtensionTools(args=>epoch.bridge.call('extensions_list',args,{signal:epoch.controller.signal}))
+        ? readExtensionTools(args=>epoch.bridge.call('extensions_list',args,{signal:epoch.controller.signal,internalDiscovery:true}))
         : Promise.resolve<ExtensionToolAlias[]>([]);
       const scopePending=epoch.scope
         ? Promise.resolve(filterAgentToolNames(epoch.scope,{mode:epoch.mode,disableTools:epoch.disableTools}))
-        : epoch.bridge.call('workspace_info',{},{signal:epoch.controller.signal})
+        : epoch.bridge.call('workspace_info',{},{signal:epoch.controller.signal,internalDiscovery:true})
         .then(result=>{
           const data=(result as {data?:{tool_scope?:unknown}} | null)?.data;
           const scope=parseToolScope(data?.tool_scope);
@@ -500,6 +503,67 @@ export class RuntimeBridgeGate {
       }catch(error){const safe=publicError(error);reject(403,safe.code,safe.message);}
       return;
     }
+    const parsedReqUrl = new URL(request.url ?? '/', 'http://127.0.0.1');
+    if (request.method === 'GET' && parsedReqUrl.pathname === '/v1/media-stream') {
+      const epoch = this.active;
+      if (!epoch || epoch.controller.signal.aborted) {
+        this.unsolicitedCall = true;
+        reject(403, 'GRANT_REVOKED', 'No active turn owns this runtime bridge.');
+        return;
+      }
+      const ticket = parsedReqUrl.searchParams.get('ticket') ?? '';
+      if (!ticket) {
+        reject(400, 'INVALID_REQUEST', 'Missing media stream ticket.');
+        return;
+      }
+      const streamAbort = new AbortController();
+      const onAborted = () => streamAbort.abort();
+      const onClosed = () => { if (!response.writableFinished) streamAbort.abort(); };
+      request.once('aborted', onAborted);
+      response.once('close', onClosed);
+      const streamSignal = AbortSignal.any([epoch.controller.signal, streamAbort.signal]);
+      const streamWork = (async () => {
+        try {
+          const upstream = await epoch.bridge.openMediaStream(ticket, streamSignal);
+          if (!upstream.body) fail('MEDIA_STAGE_FAILED', 'Upstream media stream had no body.');
+          response.socket?.setTimeout(60_000);
+          const headers: Record<string, string> = {
+            'Content-Type': upstream.headers.get('content-type') ?? 'application/octet-stream',
+            'Cache-Control': 'no-store',
+          };
+          const contentLen = upstream.headers.get('content-length');
+          if (contentLen) headers['Content-Length'] = contentLen;
+          const shaHeader = upstream.headers.get('x-crossnode-media-sha256');
+          if (shaHeader) headers['X-Crossnode-Media-Sha256'] = shaHeader;
+          response.writeHead(200, headers);
+          for await (const rawChunk of upstream.body as AsyncIterable<Uint8Array>) {
+            response.socket?.setTimeout(60_000);
+            const buf = Buffer.from(rawChunk);
+            if (!response.write(buf)) {
+              await new Promise<void>((resolve) => response.once('drain', resolve));
+            }
+          }
+          response.end();
+        } catch (error) {
+          if (!response.headersSent) {
+            const safe = publicError(error);
+            reject(403, safe.code, safe.message);
+          } else if (!response.destroyed) {
+            response.destroy();
+          }
+        } finally {
+          request.off('aborted', onAborted);
+          response.off('close', onClosed);
+        }
+      })();
+      epoch.calls.add(streamWork);
+      try {
+        await streamWork;
+      } finally {
+        epoch.calls.delete(streamWork);
+      }
+      return;
+    }
     const aliasCall=request.url==='/v1/extension-tool';
     const aliasCheck=request.url==='/v1/tool-alias';
     if (request.method !== 'POST' || (request.url !== '/v1/invoke'&&!aliasCall&&!aliasCheck)) {
@@ -572,8 +636,15 @@ export class RuntimeBridgeGate {
         response.writeHead(200);
         response.write(' ');
         const heartbeat = setInterval(() => { if (!response.destroyed) response.write(' '); }, 10000);
+        const mediaStage = request.headers['x-crossnode-media-stage'] === '1';
+        const internalDiscovery = request.headers['x-crossnode-internal-discovery'] === '1';
         try {
-          const result = await epoch.bridge.call(name, args, { signal: requestSignal, ...(source ? {source} : {}) });
+          const result = await epoch.bridge.call(name, args, {
+            signal: requestSignal,
+            ...(source ? {source} : {}),
+            ...(mediaStage ? {mediaStage: true, skipLocalMediaStage: true} : {}),
+            ...(internalDiscovery ? {internalDiscovery: true} : {}),
+          });
           if (this.active !== epoch || epoch.controller.signal.aborted)
             fail('GRANT_REVOKED', 'The owning turn has ended.');
           response.end(JSON.stringify({ ok: true, result }));
