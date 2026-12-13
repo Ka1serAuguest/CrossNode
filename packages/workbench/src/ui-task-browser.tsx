@@ -16,6 +16,7 @@ import {
 import { Icon } from './ui-icons.tsx';
 import { embeddedBrowser } from './lib-browser-native.ts';
 import { NativeEmbeddedBrowser, prepareEmbeddedBrowser } from './ui-browser-native.tsx';
+import { EdgeBridgeBrowser } from './ui-browser-edge-bridge.tsx';
 import type { TaskBrowserBase, TaskBrowserTarget } from './ui-browser-live.tsx';
 import { browserAddress } from './lib-browser-input.ts';
 import {
@@ -1679,7 +1680,12 @@ export function TaskBrowserWorkspace({
         const panel = panelRef.current;
         const bridge = embeddedBrowser();
         let native: Awaited<ReturnType<typeof prepareEmbeddedBrowser>> | undefined;
-        if (bridge && !viewer && 'url' in source && !isLocalOrService) {
+        // Public web pages honor the saved engine: a real Edge window never binds an embedded WebView2.
+        const isPublicWeb = 'url' in source && !isLocalOrService;
+        const effectiveEngine = list?.edge_bridge_available && (list?.browser_engine ?? 'edge_bridge') === 'edge_bridge'
+          ? 'edge_bridge' : 'embedded';
+        const useEdgeBridge = isPublicWeb && effectiveEngine === 'edge_bridge';
+        if (bridge && !viewer && isPublicWeb && !useEdgeBridge) {
           try {
             native = await prepareEmbeddedBrowser(base, id, source);
           } catch {
@@ -1698,6 +1704,7 @@ export function TaskBrowserWorkspace({
             ...base,
             id: browserId,
             ...(attachment ? { native: attachment } : {}),
+            ...(isPublicWeb ? { engine: useEdgeBridge ? 'edge_bridge' as const : 'embedded' as const } : {}),
             ...source,
             width: Math.max(320, Math.min(1600, Math.round(panel?.clientWidth ?? 900))),
             height: Math.max(240, Math.min(1200, Math.round((panel?.clientHeight ?? 900) - 176))),
@@ -2495,7 +2502,14 @@ export function TaskBrowserWorkspace({
           ) : current ? (
             <div className="browser-stage-views" data-count={shownTabs.length}>
               {shownTabs.map(tab => {
-                const BrowserContents = tab.state?.presentation === 'native' && embeddedBrowser() ? NativeEmbeddedBrowser : LiveBrowser;
+                const presentation = tab.state?.presentation;
+                if (presentation === 'edge_bridge') {
+                  return <EdgeBridgeBrowser key={tab.browser_id} base={base} browserId={tab.browser_id}
+                    active={browserVisible} initialState={tab.state}
+                    appWindow={Boolean((list?.app_mode ?? true) && webAiAppWindow(tab.url))}
+                    appUrlOpen={urlTab === tab.browser_id} />;
+                }
+                const BrowserContents = presentation === 'native' && embeddedBrowser() ? NativeEmbeddedBrowser : LiveBrowser;
                 return (
                 <BrowserContents key={tab.browser_id} base={base} browserId={tab.browser_id}
             active={browserVisible}

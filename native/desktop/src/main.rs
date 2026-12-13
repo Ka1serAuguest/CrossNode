@@ -586,7 +586,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke,
+        .invoke_handler(tauri::generate_handler![updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke, browser_dock::desktop_snap_left_for_edge,
             embedded_browser::embedded_browser_ensure,
             embedded_browser::embedded_browser_set_bounds,
             embedded_browser::embedded_browser_set_visible,
@@ -743,7 +743,9 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-dock")
             .local(false).webview("main")
             .remote(format!("{origin}/*"))
-            .permission("allow-set-browser-dock").permission("allow-get-browser-dock"))?;
+            .permission("allow-set-browser-dock")
+            .permission("allow-get-browser-dock")
+            .permission("allow-desktop-snap-left-for-edge"))?;
         app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-viewer")
             .local(false).webview("browser-dock")
             .remote(format!("{origin}/*"))

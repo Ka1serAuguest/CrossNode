@@ -152,6 +152,7 @@ fn main() {
             "get_browser_dock",
             "close_browser_viewer",
             "ack_browser_dock_smoke",
+            "desktop_snap_left_for_edge",
             "update_status",
             "update_check",
             "update_download",

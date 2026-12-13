@@ -53,6 +53,7 @@
       windowLabel,
       ...(typeof dock?.setBrowserDock === 'function' ? { setBrowserDock: dock.setBrowserDock } : {}),
       ...(typeof dock?.getBrowserDock === 'function' ? { getBrowserDock: dock.getBrowserDock } : {}),
+      ...(typeof dock?.snapLeftForEdge === 'function' ? { snapLeftForEdge: dock.snapLeftForEdge } : {}),
       ...(typeof dock?.closeBrowserViewer === 'function' ? { closeBrowserViewer: dock.closeBrowserViewer } : {}),
       ...(dock?.embeddedBrowser ? { embeddedBrowser: dock.embeddedBrowser } : {}),
       ...(dock?.nativeBrowser ? { nativeBrowser: true } : {}),

@@ -52,7 +52,13 @@ import { webAiRecipe } from './browser-web-ai-hub.ts';
 import { SharedBrowserProxy, type SharedProxyRegistration } from './browser-shared-proxy.ts';
 import { BrowserDaemonPool, BrowserProfileStore, type BrowserProfileRecord } from './browser-daemon.ts';
 import { diagnoseBrowserLaunchFailure } from './browser-runtime-installer.ts';
-export type { BrowserActionStepInput, BrowserBatchStepOutcome, BrowserEmulateInput, BrowserEvalInput, BrowserScreenshotOptions, BrowserProfileRecord };
+import {
+  EdgeBridgeManager,
+  EdgeBridgeSurface,
+  validateEdgeBridgeUrl,
+  type EdgeWindowBounds,
+} from './browser-edge-bridge.ts';
+export type { BrowserActionStepInput, BrowserBatchStepOutcome, BrowserEmulateInput, BrowserEvalInput, BrowserScreenshotOptions, BrowserProfileRecord, EdgeWindowBounds };
 interface Surface {
   channel: BrowserCreateOptions['channel'];
   id: string;
@@ -69,6 +75,7 @@ interface Surface {
   browser: Browser;
   context: BrowserContext;
   page: Page;
+  edgeBridge?: EdgeBridgeSurface;
   interaction: BrowserLive;
   ax: BrowserAxTracker;
   observer: BrowserObserver;
@@ -89,7 +96,7 @@ export interface BrowserInfo {
   daemon_id?: string | null;
   restorable?: boolean;
   headless: boolean;
-  presentation: 'native' | 'stream';
+  presentation: 'native' | 'stream' | 'edge_bridge';
   status: BrowserStatus;
   active: boolean;
   created_at: string;
@@ -155,6 +162,7 @@ export interface BrowserCreateOptions {
   profile_id?: string;
   /** Logical origin shown and persisted in redacted history when runtime traffic uses a temporary forward port. */
   display_origin?: string;
+  engine?: 'edge_bridge' | 'embedded';
   native?: NativeAttachment;
   native_target?: { project_id: string; target: { kind: 'conversation' | 'team_conversation'; id: string } };
   /** Whether to capture an initial page snapshot after initial commit. Defaults to true. */
@@ -254,6 +262,25 @@ export class Browsers {
   private sharedProxy?: SharedBrowserProxy;
   private daemonPool?: BrowserDaemonPool;
   readonly embedded = new EmbeddedBrowsers();
+  readonly edgeBridge: EdgeBridgeManager;
+
+  canUseEdgeBridge(url?: string): boolean {
+    if (!this.edgeBridge.isAvailable()) return false;
+    if (Boolean((SharedBrowserProxy.open as { mock?: unknown }).mock)) return false;
+    if (url) {
+      try {
+        const hostname = new URL(url).hostname.toLowerCase();
+        if (hostname === 'test' || hostname.endsWith('.test')) return false;
+      } catch {
+        // Ignore malformed URL here; main validator handles it.
+      }
+    }
+    return true;
+  }
+
+  setAllowLoopbackForTests(allow: boolean): void {
+    this.edgeBridge.allowLoopbackForTests = allow;
+  }
 
   async prepareNative(host: Host, target: NonNullable<BrowserCreateOptions['native_target']>['target'], id: string, profileId: string | null) {
     if (this.closing || host.closed) fail('CANCELLED', 'Browser owner is closing.');
@@ -266,11 +293,21 @@ export class Browsers {
   private guardedProfiles = new WeakSet<BrowserContext>();
   artifacts: Artifacts;
   db: DatabaseSync;
-  constructor(artifacts: Artifacts, db: DatabaseSync, stateDir?: string) {
+  constructor(
+    artifacts: Artifacts,
+    db: DatabaseSync,
+    stateDir?: string,
+    options?: { allowLoopbackForTests?: boolean; edgeExecutablePath?: string | null },
+  ) {
     this.artifacts = artifacts;
     this.db = db;
     this.stateDir = stateDir ?? path.join(os.tmpdir(), 'crossnode-browser-state');
     this.profiles = new BrowserProfileStore(db, this.stateDir);
+    this.edgeBridge = new EdgeBridgeManager({
+      stateDir: this.stateDir,
+      allowLoopbackForTests: options?.allowLoopbackForTests,
+      executablePath: options?.edgeExecutablePath,
+    });
     db.exec(
       'CREATE TABLE IF NOT EXISTS browser_instances(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,origin TEXT NOT NULL,status TEXT NOT NULL,created_at TEXT NOT NULL)',
     );
@@ -487,18 +524,18 @@ export class Browsers {
         }
         const rawUrl = reqInfo?.url || (hasHttpPopupUrl(popupHref) ? popupHref : '');
         await popup.close().catch(() => {});
-        const matched = surface.interaction.consumeRecentWindowOpen(rawUrl);
+        const matched = (surface.interaction as BrowserLive).consumeRecentWindowOpen(rawUrl);
         const hasNamedTarget = Boolean(matched && matched.windowName && matched.windowName !== '_blank');
         const popupFeaturePattern = /^(?:width|height|innerwidth|innerheight|outerwidth|outerheight|left|top|screenx|screeny|popup|dialog|modal)\b|^(?:menubar|toolbar|location|status|scrollbars|resizable)\s*=\s*(?:no|0|false)$/i;
         const hasWindowFeatures = Boolean(
           matched && matched.windowFeatures.some((feature) => popupFeaturePattern.test(feature.trim())),
         );
-        const userGesture = matched ? matched.userGesture : surface.interaction.hadRecentUserInput();
+        const userGesture = matched ? matched.userGesture : (surface.interaction as BrowserLive).hadRecentUserInput();
         if (rawUrl && rawUrl !== 'about:blank') {
           await this.onNewWindow?.(surface.id, {
             url: rawUrl,
             userGesture,
-            background: surface.interaction.recentBackgroundTrigger(),
+            background: (surface.interaction as BrowserLive).recentBackgroundTrigger(),
             hasOpener: hasDomOpener || hasNamedTarget,
             hasWindowFeatures,
             method: reqInfo?.method,
@@ -791,7 +828,9 @@ export class Browsers {
   isPublicNavigationScope(host:Pick<Host,'config'>,id:string):boolean {
     const row=this.db.prepare('SELECT project_id,origin,navigation_mode FROM browser_instances WHERE id=?').get(id);
     if(!row||row.project_id!==host.config.workspace.id||row.navigation_mode!=='public_web'||typeof row.origin!=='string')return false;
-    try{return publicBrowserTarget(row.origin).origin===row.origin;}catch{return false;}
+    try{
+      return validateEdgeBridgeUrl(row.origin, undefined, { allowLoopbackForTests: this.edgeBridge.allowLoopbackForTests }).origin===row.origin;
+    }catch{return false;}
   }
   private get(host: Host, id: string) {
     const surface = this.live.get(id);
@@ -843,13 +882,20 @@ export class Browsers {
           project_id: projectId,
           origin: String(row.origin),
           navigation_mode: row.navigation_mode === 'public_web' ? 'public_web' : 'service',
-          url: surface ? surface.page.url() : String(row.last_url ?? row.origin),
+          url: surface
+            ? (surface.edgeBridge ? surface.edgeBridge.url() : surface.page!.url())
+            : String(row.last_url ?? row.origin),
           isolated_profile: row.profile_id == null,
           profile_id: row.profile_id == null ? null : String(row.profile_id),
           daemon_id: row.daemon_id == null ? null : String(row.daemon_id),
           restorable: Boolean(row.restorable),
-          headless: row.presentation !== 'native',
-          presentation: row.presentation === 'native' ? 'native' : 'stream',
+          headless: row.presentation !== 'native' && row.presentation !== 'edge_bridge',
+          presentation:
+            row.presentation === 'native'
+              ? 'native'
+              : row.presentation === 'edge_bridge'
+                ? 'edge_bridge'
+                : 'stream',
           status: String(row.status) as BrowserStatus,
           active: Boolean(surface),
           created_at: String(row.created_at),
@@ -861,10 +907,21 @@ export class Browsers {
       });
   }
   private rememberUrl(surface: Surface) {
-    const raw = new URL(surface.page.url());
+    let raw: URL;
+    try {
+      raw = new URL(surface.edgeBridge ? surface.edgeBridge.url() : surface.page!.url());
+    } catch {
+      return;
+    }
     if (surface.navigation_mode === 'service' && raw.origin !== surface.origin) return;
     if (surface.navigation_mode === 'public_web') {
-      try { publicBrowserTarget(raw.href); } catch { return; }
+      try {
+        validateEdgeBridgeUrl(raw.href, undefined, {
+          allowLoopbackForTests: this.edgeBridge.allowLoopbackForTests,
+        });
+      } catch {
+        return;
+      }
     }
     const url = surface.display_origin ? new URL(surface.display_origin) : new URL(raw.href);
     if (surface.display_origin) url.pathname = raw.pathname;
@@ -927,7 +984,13 @@ export class Browsers {
       if (mode !== 'public_web' || !p.native_target || p.native_target.project_id !== host.config.workspace.id)
         fail('SCOPE_DENIED', 'Embedded browser requires a public task tab.');
     } else this.embedded.cancel(p.id);
-    const origin = (mode === 'public_web' ? publicBrowserTarget(p.url) : new URL(p.url)).origin;
+    const origin = (
+      mode === 'public_web'
+        ? validateEdgeBridgeUrl(p.url, undefined, {
+            allowLoopbackForTests: this.edgeBridge.allowLoopbackForTests,
+          })
+        : new URL(p.url)
+    ).origin;
     const createdAt = new Date().toISOString();
     if (p.profile_mode === 'ephemeral' && p.profile_id) {
       fail('INVALID_REQUEST', 'profile_mode="ephemeral" cannot be combined with profile_id.');
@@ -978,12 +1041,12 @@ export class Browsers {
     let persistentContext = false;
     let navigationStarted = false;
     let stage: 'navigation' | 'snapshot' = 'navigation';
-    let interaction: BrowserLive | undefined;
+    let interaction: BrowserLive | EdgeBridgeSurface | undefined;
     let ax: BrowserAxTracker | undefined;
     let observer: BrowserObserver | undefined;
     let browserClosing: Promise<void> | undefined;
     const abortBrowser = () => {
-      if (browser || daemonRelease) {
+      if (browser || daemonRelease || interaction) {
         browserClosing ??= this.closeSurfaceResources(p.id, host.config.workspace.id, {
           browser,
           daemonRelease,
@@ -998,6 +1061,104 @@ export class Browsers {
     };
     signal.addEventListener('abort', abortBrowser, { once: true });
     try {
+      const useEdgeBridge =
+        mode === 'public_web' &&
+        p.engine === 'edge_bridge' &&
+        !p.native &&
+        this.edgeBridge.isAvailable();
+      if (useEdgeBridge) {
+        const sanitizeProfileKey = (raw: string) => raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'default';
+        const edgeProfileId = resolvedProfile
+          ? resolvedProfile.id
+          : p.profile_mode === 'ephemeral'
+            ? 'ephem-' + sanitizeProfileKey(p.id)
+            : 'project-' + sanitizeProfileKey(host.config.workspace.id);
+        this.db.prepare("UPDATE browser_instances SET presentation='edge_bridge' WHERE id=?").run(p.id);
+        await beforeNavigate?.();
+        current();
+        navigationStarted = true;
+        const tabInfo = await this.edgeBridge.openTab(edgeProfileId, {
+          url: p.url,
+          active: true,
+          reuseBlank: true,
+          width: p.width,
+          height: p.height,
+        });
+        timing?.mark('goto');
+        const surface: Surface = {
+          channel: p.channel,
+          id: p.id,
+          project_id: host.config.workspace.id,
+          origin,
+          display_origin: p.display_origin,
+          navigation_mode: mode,
+          profile_id: resolvedProfile?.id ?? null,
+          daemon_id: null,
+          isolated_profile: !resolvedProfile,
+          browser: null as unknown as Browser,
+          context: null as unknown as BrowserContext,
+          page: {
+            url: () => surface.edgeBridge?.url() ?? p.url,
+            once: () => {},
+            on: () => {},
+            off: () => {},
+          } as unknown as Page,
+          interaction: null as unknown as BrowserLive,
+          ax: { dispose: async () => {}, clearForNavigation: () => {} } as unknown as BrowserAxTracker,
+          observer: { dispose: async () => {}, getPendingDialog: () => null } as unknown as BrowserObserver,
+          events: [],
+          sequence: 0,
+        };
+        const edgeSurface = new EdgeBridgeSurface({
+          browserId: p.id,
+          profileId: edgeProfileId,
+          tabInfo,
+          width: p.width,
+          height: p.height,
+          navigationMode: mode,
+          displayOrigin: p.display_origin,
+          manager: this.edgeBridge,
+          onEvent: (kind, data) => this.event(surface, kind, data),
+          onUrlChanged: () => this.rememberUrl(surface),
+          onUnexpectedClose: () => {
+            if (!this.live.delete(p.id)) return;
+            this.terminal(p.id, 'closed_unexpected');
+          },
+        });
+        surface.edgeBridge = edgeSurface;
+        surface.interaction = edgeSurface as unknown as BrowserLive;
+        interaction = edgeSurface;
+        current();
+        this.live.set(p.id, surface);
+        this.rememberUrl(surface);
+        this.event(surface, 'browser.edge_bridge', {
+          presentation: 'edge_bridge',
+          profile_id: edgeProfileId,
+          tab_id: tabInfo.tabId,
+        });
+        host.shutdownHooks.add(async () => {
+          await this.close(host, p.id);
+        });
+        timing?.mark('commit');
+        if (p.initial_snapshot !== false) {
+          stage = 'snapshot';
+          const snapshot = await this.snapshot(host, p.id);
+          current();
+          timing?.mark('snapshot');
+          this.db
+            .prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?")
+            .run(new Date().toISOString(), p.id);
+          timing?.mark('db_running');
+          if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+          return snapshot;
+        }
+        this.db
+          .prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?")
+          .run(new Date().toISOString(), p.id);
+        timing?.mark('db_running');
+        if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+        return edgeSurface.state();
+      }
       const claimed = p.native || usePersistent ? null : await this.claimStandby(host, p, signal, current, beforeNavigate);
       let context: BrowserContext, page: Page;
       if (p.native) {
@@ -1132,7 +1293,7 @@ export class Browsers {
         sequence: 0,
       };
       interaction = surface.interaction;
-      interaction.setNavigationHook(() => surface.ax.clearForNavigation());
+      (interaction as BrowserLive).setNavigationHook(() => surface.ax!.clearForNavigation());
       if (claimed) {
         claimed.claimedSurface = surface;
       } else if (p.native) {
@@ -1207,8 +1368,8 @@ export class Browsers {
       });
       const onUnexpectedClose = () => {
         if (!this.live.delete(p.id)) return;
-        void surface.ax.dispose().catch(() => {});
-        void surface.observer.dispose().catch(() => {});
+        void surface.ax?.dispose().catch(() => {});
+        void surface.observer?.dispose().catch(() => {});
         void surface.interaction.close().catch(() => {});
         if (surface.sharedProxyReg && !persistentContext) surface.sharedProxyReg.unregister();
         void surface.daemonRelease?.().catch(() => {});
@@ -1231,15 +1392,16 @@ export class Browsers {
       if (!claimed) timing?.mark('route_setup');
       await beforeNavigate?.();
       current();
-      await surface.interaction.prepareNativeNavIntentProbe().catch(() => {});
+      const liveInteraction = surface.interaction as BrowserLive;
+      await liveInteraction.prepareNativeNavIntentProbe().catch(() => {});
       current();
       if (!claimed) timing?.mark('nav_probe');
       navigationStarted = true;
       await page.goto(p.url, { waitUntil: 'domcontentloaded' });
       current();
       timing?.mark('goto');
-      await surface.interaction.markInitialCommitted();
-      if (!surface.observer.getPendingDialog()) await surface.interaction.checkVerification().catch(() => {});
+      await liveInteraction.markInitialCommitted();
+      if (!surface.observer!.getPendingDialog()) await liveInteraction.checkVerification().catch(() => {});
       current();
       timing?.mark('commit');
       if (p.initial_snapshot !== false) {
@@ -1262,7 +1424,7 @@ export class Browsers {
       const networkFailure = network?.failure() ?? sharedProxyReg?.failure();
       let cleanupError: unknown;
       try {
-        if (browser || daemonRelease) {
+        if (browser || daemonRelease || interaction) {
           await (browserClosing ??= this.closeSurfaceResources(p.id, host.config.workspace.id, {
             browser,
             daemonRelease,
@@ -1326,30 +1488,152 @@ export class Browsers {
     return this.get(host, id).interaction.resolveSendConfirmation(confirmationId, decision);
   }
   async closeProfile(profileId: string): Promise<void> {
-    await this.daemonPool?.closeProfile(profileId);
+    await Promise.allSettled([
+      this.daemonPool?.closeProfile(profileId),
+      this.edgeBridge.forgetProfile(profileId),
+    ]);
+  }
+  async focusEdgeTab(host: Host, id: string) {
+    const surface = this.get(host, id);
+    if (!surface.edgeBridge) {
+      fail('INVALID_REQUEST', 'This browser tab is not running in Microsoft Edge Bridge mode.');
+    }
+    const focused = await this.edgeBridge.focusTab(
+      surface.edgeBridge.profileId,
+      surface.edgeBridge.tabId,
+    );
+    return {
+      browser_id: id,
+      focused: focused.focused,
+      tab_id: focused.tabId,
+      window_id: focused.windowId,
+      state: surface.edgeBridge.state(),
+    };
+  }
+  async dockEdgeTab(host: Host, id: string, bounds?: EdgeWindowBounds) {
+    const surface = this.get(host, id);
+    if (!surface.edgeBridge) {
+      fail('INVALID_REQUEST', 'This browser tab is not running in Microsoft Edge Bridge mode.');
+    }
+    if (bounds) {
+      const docked = await this.edgeBridge.setWindowBounds(
+        surface.edgeBridge.profileId,
+        surface.edgeBridge.tabId,
+        { ...bounds, focused: true },
+      );
+      return {
+        browser_id: id,
+        docked: true,
+        bounds: {
+          left: docked.left,
+          top: docked.top,
+          width: docked.width,
+          height: docked.height,
+        },
+        state: surface.edgeBridge.state(),
+      };
+    }
+    const focused = await this.edgeBridge.focusTab(
+      surface.edgeBridge.profileId,
+      surface.edgeBridge.tabId,
+    );
+    return {
+      browser_id: id,
+      docked: Boolean(focused.focused),
+      state: surface.edgeBridge.state(),
+    };
   }
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     const parsed = snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
-    surface.interaction.observe(actor);
-    const observed = surface.interaction.state();
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      edge.observe(actor);
+      const preState = edge.state();
+      const preNavId = preState.navigation_id;
+      const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
+      const initialRecipe = this.resolveWebAiRecipe(host, edge.url(), Boolean(preState.attention));
+      const isWebAi = Boolean(initialRecipe);
+      const defaultMaxText = effectiveDetail === 'full' ? 60000 : isWebAi ? 2800 : 4000;
+      const defaultMaxElements = effectiveDetail === 'full' ? 100 : isWebAi ? 24 : 25;
+      const maxText = parsed.max_text_chars ?? defaultMaxText;
+      const maxElements = parsed.max_elements ?? defaultMaxElements;
+      const axSnap = await this.edgeBridge.snapshot(edge.profileId, edge.tabId, {
+        detail: effectiveDetail,
+        selector: parsed.selector,
+        max_text_chars: maxText,
+        max_elements: maxElements,
+        include_hidden: parsed.include_hidden,
+      });
+      edge.recordSnapshotMeta(axSnap);
+      const diagnostics = await this.edgeBridge.diagnostics(
+        edge.profileId,
+        edge.tabId,
+        parsed.diag_after ?? 0,
+      );
+      const currentState = edge.state();
+      const recipe = this.resolveWebAiRecipe(host, axSnap.url, Boolean(currentState.attention));
+      const trimmed = axSnap.text_truncated || axSnap.tree_truncated || axSnap.elements_truncated;
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        url: axSnap.url,
+        navigation_mode: surface.navigation_mode,
+        title: axSnap.title,
+        snapshot_id: axSnap.snapshot_id,
+        page_revision: currentState.page_revision,
+        doc_epoch: currentState.doc_epoch,
+        viewport_epoch: currentState.viewport_epoch,
+        page_changed: currentState.navigation_id !== preNavId,
+        control: currentState,
+        ...(currentState.attention ? { attention: currentState.attention } : {}),
+        ...(recipe ? { web_ai_recipe: recipe } : {}),
+        detail: effectiveDetail,
+        ...(parsed.selector === undefined ? {} : { selector: parsed.selector }),
+        tree: axSnap.tree,
+        tree_truncated: axSnap.tree_truncated,
+        diff_applied: false,
+        text: axSnap.text,
+        truncated: axSnap.text_truncated,
+        text_truncated: axSnap.text_truncated,
+        elements: axSnap.elements,
+        elements_truncated: axSnap.elements_truncated,
+        ...(trimmed
+          ? {
+              truncation_hint: `Snapshot trimmed for ${isWebAi ? 'web_ai_hub' : effectiveDetail} context budget (max_text_chars=${maxText}, max_elements=${maxElements}). Pass diff:true, selector, detail:"full", or explicit limits to inspect more.`,
+            }
+          : {}),
+        diagnostics,
+        pending_dialog: null,
+        ...(parsed.events_after === undefined
+          ? {}
+          : this.eventPage(surface, parsed.events_after, parsed.event_limit ?? 20)),
+        execution_node_id: host.config.node_id,
+      };
+    }
+    const page = surface.page!;
+    const ax = surface.ax!;
+    const observer = surface.observer!;
+    const interaction = surface.interaction as BrowserLive;
+    interaction.observe(actor);
+    const observed = interaction.state();
     const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
-    const pageUrl = surface.page.url();
+    const pageUrl = page.url();
     const initialRecipe = this.resolveWebAiRecipe(host, pageUrl, Boolean(observed.attention));
     const isWebAi = Boolean(initialRecipe);
     const defaultMaxText = effectiveDetail === 'full' ? 60000 : isWebAi ? 2800 : 4000;
     const defaultMaxElements = effectiveDetail === 'full' ? 100 : isWebAi ? 24 : 25;
     const maxText = parsed.max_text_chars ?? defaultMaxText;
     const maxElements = parsed.max_elements ?? defaultMaxElements;
-    const docEpoch = observed.doc_epoch ?? surface.interaction.getDocEpoch();
+    const docEpoch = observed.doc_epoch ?? interaction.getDocEpoch();
     const buildDialogSnapshot = (pendingDialog: NonNullable<ReturnType<BrowserObserver['getPendingDialog']>>) => {
-      const diagnostics: BrowserDiagnosticsSummary = surface.observer.snapshot(parsed.diag_after);
-      const currentState = surface.interaction.state();
-      const recipe = this.resolveWebAiRecipe(host, surface.page.url(), Boolean(currentState.attention));
+      const diagnostics: BrowserDiagnosticsSummary = observer.snapshot(parsed.diag_after);
+      const currentState = interaction.state();
+      const recipe = this.resolveWebAiRecipe(host, page.url(), Boolean(currentState.attention));
       return {
         browser_id: id,
         project_id: host.config.workspace.id,
-        url: surface.page.url(),
+        url: page.url(),
         navigation_mode: surface.navigation_mode,
         title: currentState.title,
         snapshot_id: 0,
@@ -1378,14 +1662,14 @@ export class Browsers {
         execution_node_id: host.config.node_id,
       };
     };
-    const existingDialog = surface.observer.getPendingDialog();
+    const existingDialog = observer.getPendingDialog();
     if (existingDialog) return buildDialogSnapshot(existingDialog);
     let offDialog: (() => void) | undefined;
     const dialogRace = new Promise<{ kind: 'dialog'; dialog: NonNullable<ReturnType<BrowserObserver['getPendingDialog']>> }>((resolve) => {
-      offDialog = surface.observer.onDialogOpened((dialog) => resolve({ kind: 'dialog', dialog }));
+      offDialog = observer.onDialogOpened((dialog) => resolve({ kind: 'dialog', dialog }));
     });
-    const captureRace = surface.ax
-      .capture(surface.page, docEpoch, {
+    const captureRace = ax
+      .capture(page, docEpoch, {
         detail: effectiveDetail,
         selector: parsed.selector,
         max_text_chars: maxText,
@@ -1408,8 +1692,8 @@ export class Browsers {
       return buildDialogSnapshot(outcome.dialog);
     }
     const axSnap: BrowserAxSnapshotResult = outcome.snap;
-    const diagnostics: BrowserDiagnosticsSummary = surface.observer.snapshot(parsed.diag_after);
-    const currentState = surface.interaction.state();
+    const diagnostics: BrowserDiagnosticsSummary = observer.snapshot(parsed.diag_after);
+    const currentState = interaction.state();
     const recipe = this.resolveWebAiRecipe(host, axSnap.url, Boolean(currentState.attention));
     const trimmed = axSnap.text_truncated || axSnap.tree_truncated || axSnap.elements_truncated;
     return {
@@ -1454,13 +1738,37 @@ export class Browsers {
   }
   async navigate(host: Host, id: string, url: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     snapshotOptionsSchema.parse(options);
-    const surface = this.get(host, id),
-      target = surface.navigation_mode === 'public_web' ? publicBrowserTarget(url,surface.page.url()) : new URL(url, surface.origin);
+    const surface = this.get(host, id);
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      const target = validateEdgeBridgeUrl(url, edge.url(), {
+        allowLoopbackForTests: this.edgeBridge.allowLoopbackForTests,
+      });
+      await edge.runAction(actor, async () => {
+        try {
+          const info = await this.edgeBridge.navigate(edge.profileId, edge.tabId, target.href, edge.url());
+          edge.recordSnapshotMeta({ url: info.url, title: info.title });
+          this.rememberUrl(surface);
+        } catch (err) {
+          if (err instanceof CrossnodeError && err.code === 'SCOPE_DENIED') throw err;
+          fail(
+            'BROWSER_EFFECT_UNKNOWN',
+            'Navigation may have started. Inspect the current page before another attempt.',
+          );
+        }
+      });
+      return this.snapshot(host, id, {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...options,
+      });
+    }
+    const page = surface.page!;
+    const target = surface.navigation_mode === 'public_web' ? publicBrowserTarget(url, page.url()) : new URL(url, surface.origin);
     if (surface.navigation_mode === 'service' && (target.origin !== surface.origin || target.username || target.password))
       fail('SCOPE_DENIED', 'Navigation is limited to the registered development service origin.');
     await surface.interaction.runAction(actor, async () => {
       try {
-        await surface.page.goto(target.href, { waitUntil: 'domcontentloaded' });
+        await page.goto(target.href, { waitUntil: 'domcontentloaded' });
       } catch {
         const netMsg = surface.network?.failure()?.message ?? surface.sharedProxyReg?.failure()?.message;
         fail(
@@ -1539,26 +1847,112 @@ export class Browsers {
       attention?: BrowserAttention;
     } = {};
     let blockedAttention: Extract<BrowserAttention, { reason: 'send_confirmation_required' }> | undefined;
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      await edge.runAction(actor, async (epoch = edge.state().control_epoch) => {
+        const recipe = this.resolveWebAiRecipe(host, edge.url());
+        if (actor) {
+          if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(p.action)) {
+            edge.clearApprovedSend();
+          }
+          const currentDocEpoch = edge.getDocEpoch();
+          if (recipe?.send_confirmation_required) {
+            const inspection = await this.edgeBridge.inspectSend(edge.profileId, edge.tabId, p, recipe);
+            if (inspection.isSend && !edge.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+              blockedAttention = edge.requestSendConfirmation({
+                site: recipe.site,
+                url: edge.url(),
+                action: p.action,
+                summary: inspection.summary,
+                prompt_preview: inspection.promptPreview,
+                doc_epoch: currentDocEpoch,
+                target_selector: p.selector,
+                target_ref: p.ref,
+              });
+              result.blocked_for_confirmation = true;
+              result.action_executed = false;
+              result.attention = blockedAttention;
+              return;
+            }
+          }
+        }
+        edge.assertAutomation(epoch);
+        actor?.before_action?.();
+        const stepOut = await this.edgeBridge.action(edge.profileId, edge.tabId, p);
+        if (typeof stepOut.page_revision === 'number') edge.bumpRevision(stepOut.page_revision);
+        if (stepOut.final_text !== undefined) result.final_text = stepOut.final_text;
+        if (stepOut.final_text_truncated !== undefined) result.final_text_truncated = stepOut.final_text_truncated;
+        this.event(surface, 'action.' + p.action, {
+          ...(p.ref ? { ref: p.ref } : {}),
+          ...(p.selector ? { selector: p.selector } : {}),
+          ...(p.point ? { point: p.point } : {}),
+          value_length: p.value?.length ?? 0,
+        });
+      });
+      const postOptions: BrowserSnapshotOptions = {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...(p.wait_state === 'stable' ? { diff: true } : {}),
+        ...options,
+      };
+      if (blockedAttention) {
+        const current = edge.state();
+        const recipe = this.resolveWebAiRecipe(host, edge.url(), true);
+        const diagnostics = await this.edgeBridge.diagnostics(edge.profileId, edge.tabId, options.diag_after ?? 0);
+        return {
+          browser_id: id,
+          project_id: host.config.workspace.id,
+          url: edge.url(),
+          navigation_mode: surface.navigation_mode,
+          title: current.title,
+          snapshot_id: 0,
+          ...result,
+          ...(recipe ? { web_ai_recipe: recipe } : {}),
+          page_revision: current.page_revision,
+          doc_epoch: current.doc_epoch,
+          viewport_epoch: current.viewport_epoch,
+          page_changed: false,
+          control: current,
+          detail: postOptions.detail ?? 'compact',
+          tree: '',
+          tree_truncated: false,
+          diff_applied: false,
+          text: '',
+          truncated: false,
+          text_truncated: false,
+          elements: [],
+          elements_truncated: false,
+          diagnostics,
+          pending_dialog: null,
+          execution_node_id: host.config.node_id,
+        };
+      }
+      const snapshot = await this.snapshot(host, id, postOptions);
+      return { ...snapshot, ...result };
+    }
+    const page = surface.page!;
+    const ax = surface.ax!;
+    const observer = surface.observer!;
+    const interaction = surface.interaction as BrowserLive;
     const resolveDownloadFiles = actor ? actor.resolveDownloadFiles : async () => host.files;
-    const runWork = async (epoch = surface.interaction.state().control_epoch) => {
-      const recipe = this.resolveWebAiRecipe(host, surface.page.url());
+    const runWork = async (epoch = interaction.state().control_epoch) => {
+      const recipe = this.resolveWebAiRecipe(host, page.url());
       if (actor) {
         if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(p.action)) {
-          surface.interaction.clearApprovedSend();
+          interaction.clearApprovedSend();
         }
-        const currentDocEpoch = surface.interaction.getDocEpoch();
+        const currentDocEpoch = interaction.getDocEpoch();
         if (recipe?.send_confirmation_required) {
           const inspection = await inspectSendSubmission(
-            surface.page,
-            surface.ax,
+            page,
+            ax,
             currentDocEpoch,
             p,
             recipe,
           );
-          if (inspection.isSend && !surface.interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
-            blockedAttention = surface.interaction.requestSendConfirmation({
+          if (inspection.isSend && !interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+            blockedAttention = interaction.requestSendConfirmation({
               site: recipe.site,
-              url: surface.page.url(),
+              url: page.url(),
               action: p.action,
               summary: inspection.summary,
               prompt_preview: inspection.promptPreview,
@@ -1573,24 +1967,24 @@ export class Browsers {
           }
         }
       }
-      const captured = await surface.observer.withDownloadCapture(
+      const captured = await observer.withDownloadCapture(
         resolveDownloadFiles,
         () => {
-          surface.interaction.assertAutomation(epoch);
+          interaction.assertAutomation(epoch);
           actor?.before_action?.();
         },
         async () =>
           executeBrowserStep(
             {
-              page: surface.page,
-              ax: surface.ax,
-              observer: surface.observer,
-              docEpoch: () => surface.interaction.getDocEpoch(),
+              page,
+              ax,
+              observer,
+              docEpoch: () => interaction.getDocEpoch(),
               files: host.files,
               resolveUploadFiles: actor?.resolveUploadFiles,
               beforeUpload: actor?.before_action,
-              onUpload: progress => surface.interaction.setUpload(progress),
-              assertControl: () => surface.interaction.assertAutomation(epoch),
+              onUpload: progress => interaction.setUpload(progress),
+              assertControl: () => interaction.assertAutomation(epoch),
               ...(recipe ? { webAiRecipe: recipe } : {}),
             },
             p,
@@ -1606,9 +2000,9 @@ export class Browsers {
       });
     };
     if (p.action === 'dialog') {
-      await surface.interaction.runUrgentAction(actor, runWork);
+      await interaction.runUrgentAction(actor, runWork);
     } else {
-      await surface.interaction.runAction(actor, runWork);
+      await interaction.runAction(actor, runWork);
     }
     const postOptions: BrowserSnapshotOptions = {
       ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
@@ -1616,12 +2010,12 @@ export class Browsers {
       ...options,
     };
     if (blockedAttention) {
-      const current = surface.interaction.state();
-      const recipe = this.resolveWebAiRecipe(host, surface.page.url(), true);
+      const current = interaction.state();
+      const recipe = this.resolveWebAiRecipe(host, page.url(), true);
       return {
         browser_id: id,
         project_id: host.config.workspace.id,
-        url: surface.page.url(),
+        url: page.url(),
         navigation_mode: surface.navigation_mode,
         title: current.title,
         snapshot_id: 0,
@@ -1641,8 +2035,8 @@ export class Browsers {
         text_truncated: false,
         elements: [],
         elements_truncated: false,
-        diagnostics: surface.observer.snapshot(options.diag_after),
-        pending_dialog: surface.observer.getPendingDialog(),
+        diagnostics: observer.snapshot(options.diag_after),
+        pending_dialog: observer.getPendingDialog(),
         execution_node_id: host.config.node_id,
       };
     }
@@ -1650,11 +2044,11 @@ export class Browsers {
       const snapshot = await this.snapshot(host, id, postOptions);
       return { ...snapshot, ...result };
     } catch (error) {
-      const current = surface.interaction.state();
+      const current = interaction.state();
       return {
         browser_id: id,
         project_id: host.config.workspace.id,
-        url: surface.page.url(),
+        url: page.url(),
         navigation_mode: surface.navigation_mode,
         title: current.title,
         snapshot_id: 0,
@@ -1675,8 +2069,8 @@ export class Browsers {
         text_truncated: false,
         elements: [],
         elements_truncated: false,
-        diagnostics: surface.observer.snapshot(options.diag_after),
-        pending_dialog: surface.observer.getPendingDialog(),
+        diagnostics: observer.snapshot(options.diag_after),
+        pending_dialog: observer.getPendingDialog(),
         execution_node_id: host.config.node_id,
       };
     }
@@ -1696,10 +2090,157 @@ export class Browsers {
     let blockedAttention: Extract<BrowserAttention, { reason: 'send_confirmation_required' }> | undefined;
     let lastRecipeFallbackGuidance: WebAiRecipeFallbackGuidance | undefined;
     const batchDeadline = Date.now() + (input.steps.some(step => step.wait_state === 'stable' || (step.timeout_ms ?? 0) > 60_000) ? 120_000 : 60_000);
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      await edge.runAction(actor, async (controlEpoch) => {
+        const initialDocEpoch = edge.getDocEpoch();
+        for (let index = 0; index < input.steps.length; index++) {
+          const step = input.steps[index]!;
+          const started = Date.now();
+          try {
+            if (Date.now() > batchDeadline) {
+              fail('TIMEOUT', 'browser_batch exceeded its execution deadline.');
+            }
+            edge.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
+            const currentDocEpoch = edge.getDocEpoch();
+            if (
+              currentDocEpoch !== initialDocEpoch &&
+              step.action !== 'wait_for' &&
+              step.action !== 'dialog' &&
+              (step.selector || step.point)
+            ) {
+              fail(
+                'BROWSER_PAGE_CHANGED',
+                'The page navigated mid-batch; take a fresh snapshot before targeting elements by selector or coordinates.',
+              );
+            }
+            const recipe = this.resolveWebAiRecipe(host, edge.url());
+            if (actor) {
+              if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(step.action)) {
+                edge.clearApprovedSend();
+              }
+              if (recipe?.send_confirmation_required) {
+                const inspection = await this.edgeBridge.inspectSend(edge.profileId, edge.tabId, step, recipe);
+                if (inspection.isSend && !edge.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+                  blockedAttention = edge.requestSendConfirmation({
+                    site: recipe.site,
+                    url: edge.url(),
+                    action: step.action,
+                    summary: inspection.summary,
+                    prompt_preview: inspection.promptPreview,
+                    doc_epoch: currentDocEpoch,
+                    target_selector: step.selector,
+                    target_ref: step.ref,
+                  });
+                  outcomes.push({
+                    index,
+                    action: step.action,
+                    status: 'failed',
+                    duration_ms: Date.now() - started,
+                    error: {
+                      code: 'SEND_CONFIRMATION_REQUIRED',
+                      message: 'Paused before sending on high-risk site; waiting for owner confirmation.',
+                    },
+                  });
+                  halted = true;
+                  break;
+                }
+              }
+            }
+            edge.assertAutomation(controlEpoch);
+            actor?.before_action?.();
+            const stepOut = await this.edgeBridge.action(edge.profileId, edge.tabId, {
+              ...step,
+              timeout_ms: Math.min(
+                step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5000),
+                Math.max(1, batchDeadline - Date.now()),
+              ),
+            });
+            if (typeof stepOut.page_revision === 'number') edge.bumpRevision(stepOut.page_revision);
+            outcomes.push({
+              index,
+              action: step.action,
+              status: 'succeeded',
+              ...(stepOut.final_text !== undefined ? { final_text: stepOut.final_text } : {}),
+              ...(stepOut.final_text_truncated !== undefined ? { final_text_truncated: stepOut.final_text_truncated } : {}),
+              duration_ms: Date.now() - started,
+            });
+            this.event(surface, 'action.' + step.action, {
+              batch_index: index,
+              ...(step.ref ? { ref: step.ref } : {}),
+              ...(step.selector ? { selector: step.selector } : {}),
+              value_length: step.value?.length ?? 0,
+            });
+          } catch (error) {
+            const code = error instanceof CrossnodeError ? error.code : 'BROWSER_EFFECT_UNKNOWN';
+            const message = error instanceof Error ? error.message : String(error);
+            const fallbackGuidance = getRecipeFallbackGuidance(error);
+            if (fallbackGuidance) lastRecipeFallbackGuidance = fallbackGuidance;
+            outcomes.push({
+              index,
+              action: step.action,
+              status: 'failed',
+              duration_ms: Date.now() - started,
+              error: { code, message },
+              ...(fallbackGuidance ? { recipe_fallback_guidance: fallbackGuidance } : {}),
+            });
+            const mustHalt =
+              stopOnError ||
+              code === 'BROWSER_EFFECT_UNKNOWN' ||
+              code === 'BROWSER_OWNER_CONTROLLED' ||
+              code === 'BROWSER_CONTROL_CHANGED' ||
+              code === 'BROWSER_DIALOG_PENDING' ||
+              code === 'TIMEOUT';
+            if (mustHalt) {
+              halted = true;
+              break;
+            }
+          }
+        }
+      });
+      const batchSnapshotOpts: BrowserSnapshotOptions = {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...(input.steps.some((step) => step.wait_state === 'stable') ? { diff: true } : {}),
+        ...options,
+      };
+      const snapshot = await this.snapshot(host, id, batchSnapshotOpts).catch(() => null);
+      return {
+        ...(snapshot ?? {
+          browser_id: id,
+          project_id: host.config.workspace.id,
+          url: edge.url(),
+          page_revision: edge.state().page_revision,
+          doc_epoch: edge.getDocEpoch(),
+          control: edge.state(),
+        }),
+        ...(blockedAttention
+          ? {
+              blocked_for_confirmation: true,
+              action_executed: outcomes.some((o) => o.status === 'succeeded'),
+              attention: blockedAttention,
+            }
+          : {}),
+        ...(lastRecipeFallbackGuidance
+          ? { recipe_fallback_guidance: lastRecipeFallbackGuidance }
+          : {}),
+        batch: {
+          total_steps: input.steps.length,
+          executed_steps: outcomes.length,
+          succeeded_steps: outcomes.filter((o) => o.status === 'succeeded').length,
+          failed_steps: outcomes.filter((o) => o.status === 'failed').length,
+          halted,
+          steps: outcomes,
+        },
+      };
+    }
+    const page = surface.page!;
+    const ax = surface.ax!;
+    const observer = surface.observer!;
+    const interaction = surface.interaction as BrowserLive;
     const resolveDownloadFiles = actor ? actor.resolveDownloadFiles : async () => host.files;
     const batchDownloads: import('./browser-observer.ts').BrowserDownloadEntry[] = [];
-    await surface.interaction.runAction(actor, async (controlEpoch) => {
-      const initialDocEpoch = surface.interaction.getDocEpoch();
+    await interaction.runAction(actor, async (controlEpoch) => {
+      const initialDocEpoch = interaction.getDocEpoch();
       for (let index = 0; index < input.steps.length; index++) {
         const step = input.steps[index]!;
         const started = Date.now();
@@ -1708,11 +2249,11 @@ export class Browsers {
             fail('TIMEOUT', 'browser_batch exceeded its execution deadline.');
           }
           // Re-check owner takeover and session authorization before EVERY step.
-          if (index && step.action !== 'dialog') await surface.interaction.checkVerification();
+          if (index && step.action !== 'dialog') await interaction.checkVerification();
           // runAction already fenced the caller's initial revision, then advanced it.
-          surface.interaction.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
+          interaction.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
           // If a previous step caused a full document navigation, fence stale selector/point targeting.
-          const currentDocEpoch = surface.interaction.getDocEpoch();
+          const currentDocEpoch = interaction.getDocEpoch();
           if (
             currentDocEpoch !== initialDocEpoch &&
             step.action !== 'wait_for' &&
@@ -1724,23 +2265,23 @@ export class Browsers {
               'The page navigated mid-batch; take a fresh snapshot before targeting elements by selector or coordinates.',
             );
           }
-          const recipe = this.resolveWebAiRecipe(host, surface.page.url());
+          const recipe = this.resolveWebAiRecipe(host, page.url());
           if (actor) {
             if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(step.action)) {
-              surface.interaction.clearApprovedSend();
+              interaction.clearApprovedSend();
             }
             if (recipe?.send_confirmation_required) {
               const inspection = await inspectSendSubmission(
-                surface.page,
-                surface.ax,
+                page,
+                ax,
                 currentDocEpoch,
                 step,
                 recipe,
               );
-              if (inspection.isSend && !surface.interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
-                blockedAttention = surface.interaction.requestSendConfirmation({
+              if (inspection.isSend && !interaction.consumeApprovedSend(recipe.site, currentDocEpoch, inspection.promptPreview)) {
+                blockedAttention = interaction.requestSendConfirmation({
                   site: recipe.site,
-                  url: surface.page.url(),
+                  url: page.url(),
                   action: step.action,
                   summary: inspection.summary,
                   prompt_preview: inspection.promptPreview,
@@ -1763,24 +2304,24 @@ export class Browsers {
               }
             }
           }
-          const captured = await surface.observer.withDownloadCapture(
+          const captured = await observer.withDownloadCapture(
             resolveDownloadFiles,
             () => {
-              surface.interaction.assertAutomation(controlEpoch);
+              interaction.assertAutomation(controlEpoch);
               actor?.before_action?.();
             },
             async () =>
               executeBrowserStep(
                 {
-                  page: surface.page,
-                  ax: surface.ax,
-                  observer: surface.observer,
-                  docEpoch: () => surface.interaction.getDocEpoch(),
+                  page,
+                  ax,
+                  observer,
+                  docEpoch: () => interaction.getDocEpoch(),
                   files: host.files,
                   resolveUploadFiles: actor?.resolveUploadFiles,
                   beforeUpload: actor?.before_action,
-                  onUpload: progress => surface.interaction.setUpload(progress),
-                  assertControl: () => surface.interaction.assertAutomation(controlEpoch),
+                  onUpload: progress => interaction.setUpload(progress),
+                  assertControl: () => interaction.assertAutomation(controlEpoch),
                   ...(recipe ? { webAiRecipe: recipe } : {}),
                 },
                 { ...step, timeout_ms: Math.min(step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5000), Math.max(1, batchDeadline - Date.now())) },
@@ -1838,10 +2379,10 @@ export class Browsers {
       ...(snapshot ?? {
         browser_id: id,
         project_id: host.config.workspace.id,
-        url: surface.page.url(),
-        page_revision: surface.interaction.state().page_revision,
-        doc_epoch: surface.interaction.getDocEpoch(),
-        control: surface.interaction.state(),
+        url: page.url(),
+        page_revision: interaction.state().page_revision,
+        doc_epoch: interaction.getDocEpoch(),
+        control: interaction.state(),
       }),
       ...(blockedAttention
         ? {
@@ -1871,20 +2412,45 @@ export class Browsers {
     actor?: BrowserActor,
   ) {
     const surface = this.get(host, id);
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      const result = await edge.runAction(actor, async () => {
+        if (actor && this.resolveWebAiRecipe(host, edge.url())?.send_confirmation_required) {
+          fail(
+            'SCOPE_DENIED',
+            'browser_eval is disabled on send-confirmation-guarded Web AI sites; use browser_snapshot and browser_action.',
+          );
+        }
+        return this.edgeBridge.evaluate(edge.profileId, edge.tabId, input);
+      });
+      const state = edge.state();
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        url: edge.url(),
+        value: result.value,
+        type: result.type,
+        truncated: result.truncated,
+        page_revision: state.page_revision,
+        doc_epoch: state.doc_epoch,
+        control: state,
+      };
+    }
+    const page = surface.page!;
     const result = await surface.interaction.runAction(actor, async () => {
-      if (actor && this.resolveWebAiRecipe(host, surface.page.url())?.send_confirmation_required) {
+      if (actor && this.resolveWebAiRecipe(host, page.url())?.send_confirmation_required) {
         fail(
           'SCOPE_DENIED',
           'browser_eval is disabled on send-confirmation-guarded Web AI sites; use browser_snapshot and browser_action.',
         );
       }
-      return executeBrowserEval(surface.page, input, surface.observer);
+      return executeBrowserEval(page, input, surface.observer);
     });
     const state = surface.interaction.state();
     return {
       browser_id: id,
       project_id: host.config.workspace.id,
-      url: surface.page.url(),
+      url: page.url(),
       value: result.value,
       type: result.type,
       truncated: result.truncated,
@@ -1969,16 +2535,21 @@ export class Browsers {
     };
   }> {
     const surface = this.get(host, id);
+    if (surface.edgeBridge) {
+      if (request.action === 'cancel') return { state: surface.edgeBridge.state() };
+      fail('INVALID_REQUEST', 'In-workbench element picker is not available for external Edge Bridge windows.');
+    }
+    const interaction = surface.interaction as BrowserLive;
     if (request.action === 'start') {
-      const state = await surface.interaction.startPicker();
+      const state = await interaction.startPicker();
       return { state };
     }
     if (request.action === 'cancel') {
-      const state = await surface.interaction.cancelPicker();
+      const state = await interaction.cancelPicker();
       return { state };
     }
     if (request.action === 'hover') {
-      return surface.interaction.hoverElementAt(
+      return interaction.hoverElementAt(
         request.x,
         request.y,
         request.page_revision,
@@ -1986,14 +2557,14 @@ export class Browsers {
       );
     }
     if (request.action === 'select') {
-      return surface.interaction.pickElementAt(
+      return interaction.pickElementAt(
         request.x,
         request.y,
         request.page_revision,
         request.viewport_epoch,
       );
     }
-    const bytes = await surface.interaction.captureElementScreenshot(
+    const bytes = await interaction.captureElementScreenshot(
       request.rect,
       request.page_revision,
       request.viewport_epoch,
@@ -2083,16 +2654,39 @@ export class Browsers {
       effectiveAnnotateRefs !== options.annotate_refs
         ? { ...options, annotate_refs: effectiveAnnotateRefs }
         : options;
+    if (surface.edgeBridge) {
+      const edge = surface.edgeBridge;
+      const captured = await edge.captureScreenshotWithPolicy(effectiveOptions, MAX_BYTES);
+      const ext = captured.mime_type === 'image/jpeg' ? '.jpg' : '.png';
+      const artifact = await this.artifacts.capture(host, 'browser/' + id + ext, captured.bytes);
+      const postState = edge.state();
+      return {
+        ...artifact,
+        mime_type: captured.mime_type,
+        compressed: captured.compressed,
+        annotate_refs: effectiveAnnotateRefs,
+        viewport: { width: postState.width, height: postState.height },
+        url: edge.url(),
+        page_revision: observed.page_revision,
+        doc_epoch: observed.doc_epoch,
+        viewport_epoch: observed.viewport_epoch,
+        page_changed: observed.page_revision !== postState.page_revision,
+        control: postState,
+      };
+    }
+    const page = surface.page!;
+    const ax = surface.ax!;
+    const interaction = surface.interaction as BrowserLive;
     const useSmart =
       Boolean(effectiveOptions.annotate_refs || effectiveOptions.full_page || effectiveOptions.ref || effectiveOptions.selector || effectiveOptions.format || effectiveOptions.quality);
     let bytes: Buffer;
     let mimeType: 'image/png' | 'image/jpeg' = 'image/png';
     let compressed = false;
-    const docEpoch = observed.doc_epoch ?? surface.interaction.getDocEpoch();
+    const docEpoch = observed.doc_epoch ?? interaction.getDocEpoch();
     if (useSmart) {
       const captured = await captureSmartScreenshot(
-        surface.page,
-        surface.ax,
+        page,
+        ax,
         docEpoch,
         effectiveOptions,
         MAX_BYTES,
@@ -2101,11 +2695,11 @@ export class Browsers {
       mimeType = captured.mime_type;
       compressed = captured.compressed;
     } else {
-      bytes = await surface.interaction.screenshot();
+      bytes = await interaction.screenshot();
       if (bytes.byteLength > MAX_BYTES) {
         const captured = await captureSmartScreenshot(
-          surface.page,
-          surface.ax,
+          page,
+          ax,
           docEpoch,
           { format: 'auto' },
           MAX_BYTES,
@@ -2123,12 +2717,12 @@ export class Browsers {
       compressed,
       annotate_refs: effectiveAnnotateRefs,
       viewport: { width: observed.width, height: observed.height },
-      url: surface.page.url(),
+      url: page.url(),
       page_revision: observed.page_revision,
       doc_epoch: observed.doc_epoch,
       viewport_epoch: observed.viewport_epoch,
-      page_changed: observed.page_revision !== surface.interaction.state().page_revision,
-      control: surface.interaction.state(),
+      page_changed: observed.page_revision !== interaction.state().page_revision,
+      control: interaction.state(),
     };
   }
   events(host: Host, id: string, after: number) {
@@ -2194,7 +2788,7 @@ export class Browsers {
     res: {
       browser: Browser | null;
       daemonRelease?: () => Promise<void>;
-      interaction?: BrowserLive;
+      interaction?: BrowserLive | EdgeBridgeSurface;
       ax?: BrowserAxTracker;
       observer?: BrowserObserver;
       network?: PublicBrowserProxy;
@@ -2297,6 +2891,7 @@ export class Browsers {
       infraTimer.unref();
     });
     const infraCleanup = Promise.allSettled([
+      this.edgeBridge.closeAll().catch(() => {}),
       pool?.close().catch(() => {}),
       proxy?.close().catch(() => {}),
       pendingProxy

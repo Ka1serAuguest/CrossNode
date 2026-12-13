@@ -189,6 +189,12 @@
           "markdownDescription": "Enables the close_browser_viewer command without any pre-configured scope."
         },
         {
+          "description": "Enables the desktop_snap_left_for_edge command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-snap-left-for-edge",
+          "markdownDescription": "Enables the desktop_snap_left_for_edge command without any pre-configured scope."
+        },
+        {
           "description": "Enables the embedded_browser_close command without any pre-configured scope.",
           "type": "string",
           "const": "allow-embedded-browser-close",
@@ -307,6 +313,12 @@
           "type": "string",
           "const": "deny-close-browser-viewer",
           "markdownDescription": "Denies the close_browser_viewer command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_snap_left_for_edge command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-snap-left-for-edge",
+          "markdownDescription": "Denies the desktop_snap_left_for_edge command without any pre-configured scope."
         },
         {
           "description": "Denies the embedded_browser_close command without any pre-configured scope.",

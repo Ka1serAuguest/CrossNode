@@ -20,6 +20,7 @@ export const taskBrowserProcedures = {
     web_enabled: z.boolean().optional(),
     app_mode: z.boolean().optional(),
     som_annotate_default: z.boolean().optional(),
+    browser_engine: z.enum(['edge_bridge', 'embedded']).optional(),
   }),
   'task_browsers.web_ai_recipes.list': scope,
   'task_browsers.web_ai_recipes.upsert': scope.extend({
@@ -48,6 +49,7 @@ export const taskBrowserProcedures = {
     .extend({
       id,
       native: z.object({ cdp_url: z.string().max(64), target_hint: id }).strict().optional(),
+      engine: z.enum(['edge_bridge', 'embedded']).optional(),
       service_id: id.optional(),
       profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
       profile_id: id.optional(),
@@ -76,6 +78,18 @@ export const taskBrowserProcedures = {
     height: z.number().int().min(240).max(1200).optional(),
   }),
   'task_browsers.close': tab,
+  'task_browsers.edge_focus': tab,
+  'task_browsers.edge_dock': tab.extend({
+    bounds: z
+      .object({
+        left: z.number().finite().min(-32768).max(32768),
+        top: z.number().finite().min(-32768).max(32768),
+        width: z.number().finite().min(200).max(16384),
+        height: z.number().finite().min(200).max(16384),
+      })
+      .strict()
+      .optional(),
+  }),
   'task_browsers.state': tab,
   'task_browsers.sync_viewport': tab.extend({
     viewer_id: id,

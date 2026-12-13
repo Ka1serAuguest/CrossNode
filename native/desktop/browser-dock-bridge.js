@@ -39,9 +39,14 @@
         }),
         setBrowserDock: (request) => serial(() => invoke('set_browser_dock', { request })),
         getBrowserDock: () => invoke('get_browser_dock'),
+        snapLeftForEdge: () => serial(() => invoke('desktop_snap_left_for_edge')),
       }
     : { windowLabel, closeBrowserViewer: () => serial(() => invoke('close_browser_viewer')) };
+  const frozenDock = Object.freeze(dock);
   Object.defineProperty(window, '__crossnodeBrowserDock', {
-    value: Object.freeze(dock), writable: false, configurable: false,
+    value: frozenDock, writable: false, configurable: false,
+  });
+  Object.defineProperty(window, '__CROSSNODE_BROWSER_DOCK__', {
+    value: frozenDock, writable: false, configurable: false,
   });
 })();

@@ -134,6 +134,19 @@ export function BrowserSiteBar({
     else onOpen(site);
   };
 
+  // Optimistic engine choice; the backend list wins again as soon as it reports the saved value.
+  const [engineChoice, setEngineChoice] = useState<'edge_bridge' | 'embedded' | null>(null);
+  const engine = engineChoice ?? (list?.browser_engine === 'embedded' ? 'embedded' : 'edge_bridge');
+  useEffect(() => { setEngineChoice(null); }, [list?.browser_engine]);
+  const setEngine = (next: 'edge_bridge' | 'embedded') => {
+    if (!list || next === engine) return;
+    setEngineChoice(next);
+    run('engine', () => mutate('task_browsers.configure', {
+      ...base, enabled: list.auto_open, service_ids: list.service_ids, web_enabled: list.web_enabled,
+      app_mode: list.app_mode, som_annotate_default: list.som_annotate_default, browser_engine: next,
+    }, tr('切换浏览器引擎', 'Switch browser engine'), { project_id: projectId }));
+  };
+
   const toggleSom = (next: boolean, app = appMode) => {
     if (!list) return;
     run('som', () => mutate('task_browsers.configure', {
@@ -201,6 +214,14 @@ export function BrowserSiteBar({
         <button type="button" aria-label={tr('固定自定义站点', 'Pin custom site')} aria-expanded={menu === 'add'}
           onClick={() => setMenu(menu === 'add' ? null : 'add')}>＋</button>
         {appMode && webAiAppWindow(current?.url) && <button type="button" aria-pressed={urlOpen} onClick={onToggleUrl}>URL</button>}
+        {list?.edge_bridge_available && <div className="browser-engine-toggle" role="group" aria-label={tr('浏览器引擎', 'Browser engine')}>
+          <button type="button" aria-pressed={engine === 'edge_bridge'} disabled={readOnly || busy}
+            title={tr('使用独立配置的真实 Edge 浏览器，原生支持 Google 登录、Grok 与严风控站点', 'Use a real Edge browser with a dedicated profile. Google sign-in, Grok and strict sites work natively.')}
+            onClick={() => setEngine('edge_bridge')}>{tr('真实 Edge', 'Real Edge')}</button>
+          <button type="button" aria-pressed={engine === 'embedded'} disabled={readOnly || busy}
+            title={tr('在 CrossNode 面板内嵌 WebView2 浏览，适合轻量查阅', 'Browse in an embedded WebView2 inside the CrossNode panel. Best for light reading.')}
+            onClick={() => setEngine('embedded')}>{tr('内嵌预览', 'Embedded')}</button>
+        </div>}
         <button type="button" className="browser-sites-more" data-pending={gates.length > 0 || undefined}
           aria-label={tr('浏览器设置', 'Browser settings')} aria-expanded={menu === 'settings'}
           onClick={() => setMenu(menu === 'settings' ? null : 'settings')}>•••</button>

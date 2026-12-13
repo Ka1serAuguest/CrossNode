@@ -14,6 +14,19 @@ export const browserDockBridge = () => (window as Window & {
   crossnodeDesktop?: DesktopBrowserBridge;
 }).crossnodeDesktop;
 
+/** Logical right-half bounds the desktop shell hands back after snapping CrossNode left. */
+export type EdgeDockBounds = { left: number; top: number; width: number; height: number };
+type DesktopEdgeSnapBridge = { snapLeftForEdge?: () => Promise<EdgeDockBounds> };
+/** The desktop shell's dock bridge, when this page runs inside it and exposes the Edge snap. */
+export function edgeSnapBridge(): DesktopEdgeSnapBridge | null {
+  const scope = window as Window & {
+    __CROSSNODE_BROWSER_DOCK__?: DesktopEdgeSnapBridge;
+    __crossnodeBrowserDock?: DesktopEdgeSnapBridge;
+  };
+  const bridge = scope.__CROSSNODE_BROWSER_DOCK__ ?? scope.__crossnodeBrowserDock;
+  return typeof bridge?.snapLeftForEdge === 'function' ? bridge : null;
+}
+
 export function browserDockTargetKey(target: BrowserDockTarget) {
   return [target.project_id, target.kind, target.id].map(encodeURIComponent).join('/');
 }

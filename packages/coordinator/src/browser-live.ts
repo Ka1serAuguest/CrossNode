@@ -81,7 +81,7 @@ export interface BrowserLiveState {
   watchers: number;
   closed: boolean;
   navigation_mode: BrowserNavigationMode;
-  presentation?: 'native' | 'stream';
+  presentation?: 'native' | 'stream' | 'edge_bridge';
   native_focused?: boolean;
   can_go_back?: boolean;
   can_go_forward?: boolean;

@@ -38,6 +38,8 @@
           "task_browsers.open_file",
           "task_browsers.prewarm",
           "task_browsers.close",
+          "task_browsers.edge_focus",
+          "task_browsers.edge_dock",
           "task_browsers.state",
           "task_browsers.sync_viewport",
           "task_browsers.attach_files",
@@ -856,6 +858,13 @@
         },
         "som_annotate_default": {
           "type": "boolean"
+        },
+        "browser_engine": {
+          "type": "string",
+          "enum": [
+            "edge_bridge",
+            "embedded"
+          ]
         }
       },
       "required": [
@@ -1220,6 +1229,13 @@
           ],
           "additionalProperties": false
         },
+        "engine": {
+          "type": "string",
+          "enum": [
+            "edge_bridge",
+            "embedded"
+          ]
+        },
         "service_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
@@ -1400,6 +1416,120 @@
         "browser_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "project_id",
+        "target",
+        "browser_id"
+      ],
+      "additionalProperties": false
+    },
+    "task_browsers.edge_focus": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "conversation",
+                "team_conversation"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "browser_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "project_id",
+        "target",
+        "browser_id"
+      ],
+      "additionalProperties": false
+    },
+    "task_browsers.edge_dock": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "target": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "conversation",
+                "team_conversation"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+            }
+          },
+          "required": [
+            "kind",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        "browser_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "bounds": {
+          "type": "object",
+          "properties": {
+            "left": {
+              "type": "number",
+              "minimum": -32768,
+              "maximum": 32768
+            },
+            "top": {
+              "type": "number",
+              "minimum": -32768,
+              "maximum": 32768
+            },
+            "width": {
+              "type": "number",
+              "minimum": 200,
+              "maximum": 16384
+            },
+            "height": {
+              "type": "number",
+              "minimum": 200,
+              "maximum": 16384
+            }
+          },
+          "required": [
+            "left",
+            "top",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

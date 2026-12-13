@@ -161,6 +161,8 @@ export class TaskBrowsers {
       db.exec('ALTER TABLE task_browser_settings ADD COLUMN som_annotate_default INTEGER NOT NULL DEFAULT 0');
     if (!db.prepare('PRAGMA table_info(task_browser_settings)').all().some(row => row.name === 'app_mode'))
       db.exec('ALTER TABLE task_browser_settings ADD COLUMN app_mode INTEGER NOT NULL DEFAULT 1');
+    if (!db.prepare('PRAGMA table_info(task_browser_settings)').all().some(row => row.name === 'browser_engine'))
+      db.exec("ALTER TABLE task_browser_settings ADD COLUMN browser_engine TEXT NOT NULL DEFAULT 'edge_bridge'");
     ensureWebAiRecipeTable(db);
     // A profile handoff replaces the physical page while keeping the logical tab.
     this.browsers.onTabClosed = id => this.tabHosts.delete(id);
@@ -233,6 +235,7 @@ export class TaskBrowsers {
           webEnabled: Boolean(row.web_enabled),
           appMode: Boolean(row.app_mode),
           somAnnotateDefault: Boolean(row.som_annotate_default),
+          browserEngine: (row.browser_engine === 'embedded' ? 'embedded' : 'edge_bridge') as 'edge_bridge' | 'embedded',
         }
       : null;
   }
@@ -390,7 +393,15 @@ export class TaskBrowsers {
       auto_open: settings?.enabled ?? true,
       service_ids: settings?.ids ?? services.map((s) => s.id),
       web_enabled: settings?.webEnabled ?? true,
-      ...({ som_annotate_default: settings?.somAnnotateDefault ?? false } as { som_annotate_default?: boolean }),
+      ...({
+        browser_engine: settings?.browserEngine ?? ('edge_bridge' as const),
+        edge_bridge_available: this.browsers.edgeBridge.isAvailable(),
+        som_annotate_default: settings?.somAnnotateDefault ?? false,
+      } as {
+        browser_engine?: 'edge_bridge' | 'embedded';
+        edge_bridge_available?: boolean;
+        som_annotate_default?: boolean;
+      }),
       capabilities: {
         open_file: true,
         prewarm: this.browsers.prewarmEnabled(),
@@ -548,14 +559,16 @@ export class TaskBrowsers {
     webEnabled?: boolean,
     somAnnotateDefault?: boolean,
     appMode?: boolean,
+    browserEngine?: 'edge_bridge' | 'embedded',
   ) {
     this.assertTarget(host, target);
     for (const id of ids) this.services.get(host, id);
     const existing = this.settings(host, target);
+    const nextEngine = browserEngine ?? existing?.browserEngine ?? 'edge_bridge';
     this.db
       .prepare(
-        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled,som_annotate_default,app_mode) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
-      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled,som_annotate_default=excluded.som_annotate_default,app_mode=excluded.app_mode`,
+        `INSERT INTO task_browser_settings(project_id,kind,target_id,enabled,service_ids_json,web_enabled,som_annotate_default,app_mode,browser_engine) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(project_id,kind,target_id)
+      DO UPDATE SET enabled=excluded.enabled,service_ids_json=excluded.service_ids_json,web_enabled=excluded.web_enabled,som_annotate_default=excluded.som_annotate_default,app_mode=excluded.app_mode,browser_engine=excluded.browser_engine`,
       )
       .run(
         host.config.workspace.id,
@@ -566,6 +579,7 @@ export class TaskBrowsers {
         Number(webEnabled ?? existing?.webEnabled ?? true),
         Number(somAnnotateDefault ?? existing?.somAnnotateDefault ?? false),
         Number(appMode ?? existing?.appMode ?? true),
+        nextEngine,
       );
     if (!enabled) {
       this.cancelReplenish(this.filePreviewScopeKey(host, target));
@@ -654,6 +668,7 @@ export class TaskBrowsers {
       await this.browsers.closeProfile(record.id).catch(() => {});
     }
     await this.browsers.embedded?.forget(record.id);
+    await this.browsers.edgeBridge?.forgetProfile(record.id).catch(() => {});
     await rm(record.user_data_dir, { recursive: true, force: true }).catch(() => {});
     return {
       reset: true,
@@ -672,6 +687,19 @@ export class TaskBrowsers {
     this.tab(host, target, browserId);
     return this.browsers.resolveSendConfirmation(host, browserId, confirmationId, decision);
   }
+  edgeFocus(host: Host, target: BrowserTaskTarget, browserId: string) {
+    this.tab(host, target, browserId);
+    return this.browsers.focusEdgeTab(host, browserId);
+  }
+  edgeDock(
+    host: Host,
+    target: BrowserTaskTarget,
+    browserId: string,
+    bounds?: { left: number; top: number; width: number; height: number },
+  ) {
+    this.tab(host, target, browserId);
+    return this.browsers.dockEdgeTab(host, browserId, bounds);
+  }
   tab(host: Host, target: BrowserTaskTarget, browserId: string) {
     this.assertTarget(host, target);
     const row = this.db
@@ -683,7 +711,7 @@ export class TaskBrowsers {
     const live = this.browsers.live.has(browserId);
     const state = live ? this.browsers.liveState(host, browserId) : null;
     const history = this.db
-      .prepare('SELECT status,last_url,origin,navigation_mode FROM browser_instances WHERE id=?')
+      .prepare('SELECT status,last_url,origin,navigation_mode,presentation FROM browser_instances WHERE id=?')
       .get(browserId);
     const active = live && history?.status === 'running';
     let preview: BrowserPreviewProvenance | undefined;
@@ -752,6 +780,13 @@ export class TaskBrowsers {
       project_id: host.config.workspace.id,
       created_at: String(row.created_at),
       active,
+      presentation: (
+        history?.presentation === 'native'
+          ? 'native'
+          : history?.presentation === 'edge_bridge'
+            ? 'edge_bridge'
+            : 'stream'
+      ) as 'native' | 'stream' | 'edge_bridge',
       status: String(history?.status ?? (this.opening.has(browserId) ? 'creating' : 'failed')),
       cleanup_pending:this.closing.has(browserId)||this.browsers.cleanupPending(host,browserId),
       title: state?.title ?? '',
@@ -910,6 +945,7 @@ export class TaskBrowsers {
     p: {
       id: string;
       native?: NativeAttachment;
+      engine?: 'edge_bridge' | 'embedded';
       service_id?: string;
       url?: string;
       width?: number;
@@ -940,6 +976,7 @@ export class TaskBrowsers {
     p: {
       id: string;
       native?: NativeAttachment;
+      engine?: 'edge_bridge' | 'embedded';
       service_id?: string;
       url?: string;
       width?: number;
@@ -988,7 +1025,13 @@ export class TaskBrowsers {
         throw error;
       }
     }
-    const localUrl = (!p.service_id || p.service_id === PUBLIC_WEB_SERVICE_ID) ? localPreviewUrl(p.url) : null;
+    const testPublicLoopback =
+      this.browsers.edgeBridge.allowLoopbackForTests &&
+      (p.engine === 'edge_bridge' || p.service_id === PUBLIC_WEB_SERVICE_ID) &&
+      !localPreview &&
+      !ownerPreview &&
+      !terminalOrigin;
+    const localUrl = (!testPublicLoopback && (!p.service_id || p.service_id === PUBLIC_WEB_SERVICE_ID)) ? localPreviewUrl(p.url) : null;
     if (localUrl) {
       this.assertLocalTarget(localUrl);
       if (!localPreview && !ownerPreview) {
@@ -1034,13 +1077,20 @@ export class TaskBrowsers {
           : 'The task browser can only open its registered local service.',
       );
     const profileId = this.resolveProfile(host, p);
+    const navigationMode = publicWeb && !ownerPreview && !localPreview ? ('public_web' as const) : ('service' as const);
+    const effectiveEngine = p.engine ?? this.settings(host, target)?.browserEngine ?? 'edge_bridge';
+    const useEdgeBridge =
+      navigationMode === 'public_web' &&
+      effectiveEngine === 'edge_bridge' &&
+      this.browsers.canUseEdgeBridge(url.href) &&
+      !p.native;
     const digest = createHash('sha256')
       .update(
         JSON.stringify([
           host.config.workspace.id,
           target,
           serviceId,
-          ...(p.native ? ['native', p.native.target_hint] : []),
+          ...(p.native ? ['native', p.native.target_hint] : useEdgeBridge ? ['edge_bridge'] : []),
           ...(profileId ? ['profile', profileId] : []),
           localPreview?.file_url ?? url.href,
           p.width ?? 1280,
@@ -1145,7 +1195,8 @@ export class TaskBrowsers {
         channel: process.platform === 'darwin' ? 'chrome' : 'msedge',
         width,
         height,
-        navigation_mode: publicWeb && !ownerPreview && !localPreview ? 'public_web' : 'service',
+        navigation_mode: navigationMode,
+        engine: useEdgeBridge ? 'edge_bridge' : 'embedded',
         ...(profileId ? { profile_id: profileId } : {}),
         ...(p.profile_mode ? { profile_mode: p.profile_mode } : {}),
         ...(terminalOrigin?.forwarded ? { display_origin: terminalOrigin.original_origin } : {}),
@@ -1187,7 +1238,7 @@ export class TaskBrowsers {
     }
     try {
       await pending;
-      this.browsers.live.get(p.id)?.page.once('close', () => {
+      this.browsers.live.get(p.id)?.page?.once('close', () => {
         if (previewScopeKey) void this.filePreviews.close(previewScopeKey, p.id).catch(() => {});
       });
       return this.tab(host, target, p.id);
@@ -1231,7 +1282,7 @@ export class TaskBrowsers {
     const prior = this.recentPopups.get(dedupKey);
     if (prior && now - prior.at < 400) return prior.notice;
 
-    const parentUrl = parentLive.page.url();
+    const parentUrl = parentLive.edgeBridge ? parentLive.edgeBridge.url() : parentLive.page!.url();
     const parentMode = parentBrowser.navigation_mode === 'public_web' ? 'public_web' : 'service';
     const parentOrigin = String(parentBrowser.origin);
     const displayUrl = sanitizeBrowserDisplayUrl(request.url);
@@ -1438,6 +1489,7 @@ export class TaskBrowsers {
         width,
         height,
         navigation_mode: parentMode,
+        engine: parentLive.edgeBridge ? 'edge_bridge' : 'embedded',
         ...(parentRow.profile_id ? { profile_id: String(parentRow.profile_id) } : {}),
         ...(parentMode !== 'public_web' && parentRow.preview_forwarded && parentRow.preview_original_origin
           ? { display_origin: String(parentRow.preview_original_origin) }
@@ -1455,7 +1507,7 @@ export class TaskBrowsers {
     this.tabHosts.set(childId, { host, target });
     try {
       await pending;
-      this.browsers.live.get(childId)?.page.once('close', () => {
+      this.browsers.live.get(childId)?.page?.once('close', () => {
         if (childFileScopeKey) void this.filePreviews.close(childFileScopeKey, childId).catch(() => {});
         if (retainedForward) {
           void Promise.resolve(
@@ -1673,7 +1725,10 @@ export class TaskBrowsers {
     const target = this.targetForGrant(host, grant);
     const projectFile = isFileUrl(args.url) && (!args.service_id || args.service_id === PUBLIC_WEB_SERVICE_ID);
     let localPreview: LocalPreview | undefined;
-    const localUrl = (!args.service_id || args.service_id === PUBLIC_WEB_SERVICE_ID) ? localPreviewUrl(args.url) : null;
+    const testPublicLoopback =
+      this.browsers.edgeBridge.allowLoopbackForTests &&
+      args.service_id === PUBLIC_WEB_SERVICE_ID;
+    const localUrl = (!testPublicLoopback && (!args.service_id || args.service_id === PUBLIC_WEB_SERVICE_ID)) ? localPreviewUrl(args.url) : null;
     if (localUrl && target) {
       this.assertLocalTarget(localUrl);
       const matches = this.matchingService(host, localUrl);

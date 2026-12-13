@@ -109,6 +109,27 @@ fn work_area(window: &WebviewWindow) -> Result<WorkArea, String> {
     let work = monitor.work_area();
     Ok(WorkArea { x:work.position.x, y:work.position.y, width:work.size.width, height:work.size.height })
 }
+fn split_work_area_for_edge(work: WorkArea, scale: f64) -> Result<(WorkArea, Value), String> {
+    if !scale.is_finite() || scale <= 0.0 || work.width < 400 || work.height < 200 {
+        return Err("MONITOR_UNAVAILABLE".into());
+    }
+    let left_width = work.width / 2;
+    let right_x = work.x + (left_width as i32);
+    let right_width = work.width - left_width;
+    let left_phys = WorkArea {
+        x: work.x,
+        y: work.y,
+        width: left_width,
+        height: work.height,
+    };
+    let right_logical = json!({
+        "left": (f64::from(right_x) / scale).round() as i32,
+        "top": (f64::from(work.y) / scale).round() as i32,
+        "width": ((f64::from(right_width) / scale).round() as i32).max(200),
+        "height": ((f64::from(work.height) / scale).round() as i32).max(200),
+    });
+    Ok((left_phys, right_logical))
+}
 fn expansion(base: Geometry, work: WorkArea, panel_width: f64) -> Option<Geometry> {
     if base.maximized || base.fullscreen || !base.scale.is_finite() || base.scale <= 0.0 { return None; }
     let extra = ((panel_width + GAP) * base.scale).round() as u32;
@@ -342,6 +363,37 @@ impl BrowserDock {
         let value = self.close_locked(app,&main,&mut state)?;
         Self::emit(app,&value,true); Ok(value)
     }
+    fn snap_left_for_edge(&self, _app: &tauri::AppHandle, main: &WebviewWindow) -> Result<Value, String> {
+        self.authorize(main, "main")?;
+        if main.is_fullscreen().map_err(error)? {
+            main.set_fullscreen(false).map_err(error)?;
+        }
+        if main.is_minimized().map_err(error)? {
+            main.unminimize().map_err(error)?;
+        }
+        if main.is_maximized().map_err(error)? {
+            main.unmaximize().map_err(error)?;
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(600) {
+                if !main.is_maximized().unwrap_or(true) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let work = work_area(main)?;
+        let scale = main.scale_factor().map_err(error)?;
+        let (left_phys, right_logical) = split_work_area_for_edge(work, scale)?;
+        let before = Geometry::read(main)?;
+        let frame_w = before.outer_width.saturating_sub(before.inner_width);
+        let frame_h = before.outer_height.saturating_sub(before.inner_height);
+        let inner_w = left_phys.width.saturating_sub(frame_w).max(1);
+        let inner_h = left_phys.height.saturating_sub(frame_h).max(1);
+        main.set_position(tauri::PhysicalPosition::new(left_phys.x, left_phys.y)).map_err(error)?;
+        main.set_size(tauri::PhysicalSize::new(inner_w, inner_h)).map_err(error)?;
+        self.set_size_expansion(None);
+        Ok(right_logical)
+    }
     fn geometry_changed(&self, app: &tauri::AppHandle) -> Result<(),String> {
         let main = shell_window(app,"main").ok_or("MAIN_WINDOW_CLOSED")?;
         if main.is_minimized().map_err(error)? { return Ok(()); }
@@ -534,6 +586,11 @@ pub async fn close_browser_viewer(app: tauri::AppHandle, webview: tauri::Webview
     app.state::<BrowserDock>().authorize(&window,VIEWER)?;
     tauri::async_runtime::spawn_blocking(move || app.state::<BrowserDock>().close_viewer(&app,None)).await.map_err(error)?
 }
+#[tauri::command]
+pub async fn desktop_snap_left_for_edge(app: tauri::AppHandle, webview: tauri::Webview) -> Result<Value,String> {
+    let window=owner_shell(&app,&webview,"main")?;
+    tauri::async_runtime::spawn_blocking(move || app.state::<BrowserDock>().snap_left_for_edge(&app,&window)).await.map_err(error)?
+}
 
 #[cfg(test)]
 mod tests {
@@ -562,5 +619,21 @@ mod tests {
         dock.set_size_expansion(Some((original,expanded)));
         let _state_guard=dock.state.lock().unwrap();
         assert_eq!(dock.current_size_expansion(),Some((original,expanded)));
+    }
+    #[test] fn snaps_left_and_returns_logical_right_half_at_1x_and_hidpi() {
+        let (left_1x, right_1x) = split_work_area_for_edge(work(), 1.0).unwrap();
+        assert_eq!((left_1x.x, left_1x.y, left_1x.width, left_1x.height), (0, 0, 960, 1040));
+        assert_eq!(right_1x, json!({"left": 960, "top": 0, "width": 960, "height": 1040}));
+
+        let hidpi = WorkArea { x: 0, y: 0, width: 2560, height: 1440 };
+        let (left_hi, right_hi) = split_work_area_for_edge(hidpi, 1.25).unwrap();
+        assert_eq!((left_hi.x, left_hi.y, left_hi.width, left_hi.height), (0, 0, 1280, 1440));
+        assert_eq!(right_hi, json!({"left": 1024, "top": 0, "width": 1024, "height": 1152}));
+    }
+    #[test] fn snaps_left_handles_negative_multi_monitor_coordinates() {
+        let secondary = WorkArea { x: -2560, y: -120, width: 2560, height: 1440 };
+        let (left_phys, right_logical) = split_work_area_for_edge(secondary, 1.0).unwrap();
+        assert_eq!((left_phys.x, left_phys.y, left_phys.width, left_phys.height), (-2560, -120, 1280, 1440));
+        assert_eq!(right_logical, json!({"left": -1280, "top": -120, "width": 1280, "height": 1440}));
     }
 }
