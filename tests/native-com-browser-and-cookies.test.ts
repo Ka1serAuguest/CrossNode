@@ -765,3 +765,43 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   standaloneBrowsers.embedded.cancel('eph-tab');
   await standaloneBrowsers.closeAll();
 });
+
+
+test('NativeComDriver handles empty initial Source URL without Invalid base URL', async (t) => {
+  const { NativeComDriver } = await import('../packages/coordinator/src/browser-native-com.ts');
+  const token = 'a'.repeat(64);
+  let stateUrl = '';
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (c: Buffer) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/state') {
+        res.end(JSON.stringify({ url: stateUrl, title: '', can_go_back: false, can_go_forward: false, loading: false, popup_open: false, popup_url: '' }));
+      } else if (req.url === '/v1/navigate') {
+        stateUrl = body.url;
+        res.end(JSON.stringify({ url: stateUrl, title: 'Loaded', can_go_back: false, can_go_forward: false, loading: false, popup_open: false, popup_url: '' }));
+      } else {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ error: 'not found' }));
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+  t.after(() => server.close());
+  const { port } = server.address() as { port: number };
+  const driver = new NativeComDriver({
+    browserId: 'tab-empty-url',
+    projectId: 'proj-test',
+    origin: 'https://example.com',
+    nativeUrl: `http://127.0.0.1:${port}`,
+    token,
+    width: 900,
+    height: 700,
+  });
+  await driver.refreshState();
+  assert.equal(driver.currentUrl(), 'about:blank');
+  const next = await driver.navigateRaw('https://example.com/login', 5000);
+  assert.equal(next.url, 'https://example.com/login');
+});

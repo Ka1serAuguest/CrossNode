@@ -624,7 +624,12 @@ mod win {
                 let core = self.main.0.CoreWebView2()?;
                 let mut s = PWSTR::null();
                 core.Source(&mut s)?;
-                let url = take_pwstr(s);
+                let raw_url = take_pwstr(s);
+                let url = if raw_url.trim().is_empty() {
+                    "about:blank".to_owned()
+                } else {
+                    raw_url
+                };
                 let (mut back, mut forward) = (BOOL::default(), BOOL::default());
                 core.CanGoBack(&mut back)?;
                 core.CanGoForward(&mut forward)?;
@@ -989,6 +994,7 @@ mod win {
                 if !public_url(&url, false) && url != "about:blank" {
                     return Err((400, err("Invalid navigation URL")));
                 }
+                let expect_non_blank = url != "about:blank";
                 let wait_ms = body["wait_ms"].as_u64().unwrap_or(15_000).clamp(100, 45_000);
                 let bid = browser_id.clone();
                 let nav_rx = run_main_async(window, Duration::from_secs(5), move |tx| {
@@ -1005,10 +1011,49 @@ mod win {
                     };
                     let _ = tx.send(nav.map(|_| rx).map_err(|e| (500, err(e))));
                 })?;
-                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                    Duration::from_millis(wait_ms),
-                    nav_rx,
-                ));
+                let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+                let mut current_rx = nav_rx;
+                loop {
+                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remain.is_zero() {
+                        break;
+                    }
+                    let _ = tauri::async_runtime::block_on(tokio::time::timeout(remain, current_rx));
+                    if !expect_non_blank {
+                        break;
+                    }
+                    let state = bridge_tab_state(window, browser_id.clone())?;
+                    let cur_url = state["url"].as_str().unwrap_or("");
+                    let still_loading = state["loading"].as_bool().unwrap_or(false);
+                    if !cur_url.is_empty() && cur_url != "about:blank" {
+                        return Ok(state);
+                    }
+                    if !still_loading {
+                        // Give WebView2 a tiny grace window for NavigationStarting of the new URL
+                        let bid2 = browser_id.clone();
+                        let next_rx = run_main_async(window, Duration::from_secs(2), move |tx| {
+                            let Some(t) = tab(&bid2) else {
+                                let _ = tx.send(Err((404, err("Tab not found"))));
+                                return;
+                            };
+                            let _ = tx.send(Ok(t.register_nav_waiter()));
+                        })?;
+                        let grace = deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_millis(4000));
+                        if grace.is_zero() {
+                            return Ok(state);
+                        }
+                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(grace, next_rx));
+                        return bridge_tab_state(window, browser_id);
+                    }
+                    let bid2 = browser_id.clone();
+                    current_rx = run_main_async(window, Duration::from_secs(2), move |tx| {
+                        let Some(t) = tab(&bid2) else {
+                            let _ = tx.send(Err((404, err("Tab not found"))));
+                            return;
+                        };
+                        let _ = tx.send(Ok(t.register_nav_waiter()));
+                    })?;
+                }
                 bridge_tab_state(window, browser_id)
             }
             "/v1/nav" => {

@@ -1026,7 +1026,7 @@ export class NativeComDriver {
 
   private applyBridgeState(next: Partial<NativeComBridgeState>): void {
     let changed = false;
-    if (typeof next.url === 'string' && next.url !== this.url) {
+    if (typeof next.url === 'string' && next.url.trim().length > 0 && next.url !== this.url) {
       this.url = next.url;
       this.docEpoch++;
       this.pageRevision++;
@@ -1358,7 +1358,8 @@ export class NativeComDriver {
       this.applyBridgeState(next);
       return next;
     }
-    const target = trimmed === 'about:blank' ? 'about:blank' : publicBrowserTarget(trimmed, this.url).href;
+    const baseUrl = /^https?:\/\//i.test(this.url) ? this.url : undefined;
+    const target = trimmed === 'about:blank' ? 'about:blank' : publicBrowserTarget(trimmed, baseUrl).href;
     const next = await this.postBridge<NativeComBridgeState>(
       '/v1/navigate',
       { url: target, wait_ms: waitMs },
