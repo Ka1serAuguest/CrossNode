@@ -23,11 +23,58 @@ import {
   WS_OPCODE_TEXT,
   WsFrameDecoder,
   encodeWsFrame,
+  isChromiumRestrictedPort,
   validateEdgeBridgeUrl,
   validateEdgeProfileId,
 } from '../packages/coordinator/src/browser-edge-bridge.ts';
 
 const execFileAsync = promisify(execFile);
+
+test('Chromium restricted port filter blocks kRestrictedPorts and ensureServer never binds a restricted port', async (t) => {
+  // Exact live sandbox regression ports + complete Chromium net/base/port_util.cc kRestrictedPorts set
+  assert.equal(isChromiumRestrictedPort(6058), true);
+  assert.equal(isChromiumRestrictedPort(6000), true);
+  assert.equal(isChromiumRestrictedPort(6063), true);
+  assert.equal(isChromiumRestrictedPort(10080), true);
+
+  for (const restricted of [
+    0, -1, 80, 443, 1023,
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+    6000, 6001, 6058, 6063,
+    6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+    65536, 1.5, Number.NaN,
+  ]) {
+    assert.equal(
+      isChromiumRestrictedPort(restricted),
+      true,
+      `Expected port ${restricted} to be Chromium-restricted`,
+    );
+  }
+
+  for (const safe of [1024, 3000, 5999, 6064, 6664, 6670, 6698, 8080, 10079, 10081, 54321, 65535]) {
+    assert.equal(
+      isChromiumRestrictedPort(safe),
+      false,
+      `Expected port ${safe} to be safe`,
+    );
+  }
+
+  // Repeatedly bind fresh servers and verify ensureServer() never returns a restricted port.
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cns-edge-safe-port-'));
+  const managers: EdgeBridgeManager[] = [];
+  t.after(async () => {
+    await Promise.allSettled(managers.map((m) => m.closeAll()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  for (let i = 0; i < 8; i++) {
+    const mgr = new EdgeBridgeManager({ stateDir: dir });
+    managers.push(mgr);
+    const { port } = await mgr.ensureServer();
+    assert.equal(isChromiumRestrictedPort(port), false, `ensureServer() returned restricted port ${port}`);
+    assert.ok(port >= 1024 && port <= 65535);
+  }
+});
 
 test('MV3 extension asset generator produces clean inline files with zero stealth or debugger hooks', () => {
   const files = buildEdgeBridgeExtensionFiles({
@@ -546,7 +593,13 @@ test(
     const edgeSession = await owner.backend.browsers.edgeBridge.ensureProfileSession(
       surface.edgeBridge.profileId,
     );
-    const edgePid = edgeSession.child?.pid;
+    const edgePid =
+      owner.backend.browsers.edgeBridge.getProfilePid(surface.edgeBridge.profileId) ??
+      edgeSession.child?.pid;
+    assert.ok(typeof edgePid === 'number' && edgePid > 0, 'getProfilePid must expose live Edge PID');
+    const liveBrowserState = owner.backend.browsers.liveState(host, browserId);
+    assert.equal(liveBrowserState.edge_pid, edgePid, 'liveState() must expose edge_pid');
+    assert.equal(openOp.result.state.edge_pid, edgePid, 'browser_open state must expose edge_pid');
 
     if (process.platform === 'win32' && edgePid) {
       const { stdout } = await execFileAsync(

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-edge-host-focus"
+description = "Enables the edge_host_focus command without any pre-configured scope."
+commands.allow = ["edge_host_focus"]
+
+[[permission]]
+identifier = "deny-edge-host-focus"
+description = "Denies the edge_host_focus command without any pre-configured scope."
+commands.deny = ["edge_host_focus"]

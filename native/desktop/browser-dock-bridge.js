@@ -40,6 +40,36 @@
         setBrowserDock: (request) => serial(() => invoke('set_browser_dock', { request })),
         getBrowserDock: () => invoke('get_browser_dock'),
         snapLeftForEdge: () => serial(() => invoke('desktop_snap_left_for_edge')),
+        edgeHostAttach: (request = {}) => invoke('edge_host_attach', {
+          browser_id: request.browserId ?? request.browser_id,
+          edge_pid: request.edgePid ?? request.edge_pid,
+          bounds: request.bounds,
+          visible: request.visible !== false,
+          revision: ++revision,
+        }),
+        edgeHostSetBounds: (request = {}) => invoke('edge_host_set_bounds', {
+          browser_id: request.browserId ?? request.browser_id,
+          bounds: request.bounds,
+          visible: request.visible !== false,
+          revision: ++revision,
+        }),
+        edgeHostSetVisible: (request = {}) => invoke('edge_host_set_visible', {
+          browser_id: request.browserId ?? request.browser_id,
+          visible: Boolean(request.visible),
+          revision: ++revision,
+        }),
+        edgeHostFocus: (request = {}) => invoke('edge_host_focus', {
+          browser_id: request.browserId ?? request.browser_id,
+        }),
+        edgeHostDetach: (request = {}) => invoke('edge_host_detach', {
+          browser_id: request.browserId ?? request.browser_id,
+        }),
+        edgeHostClose: (request = {}) => invoke('edge_host_close', {
+          browser_id: request.browserId ?? request.browser_id,
+          ...(request.edgePid !== undefined || request.edge_pid !== undefined
+            ? { edge_pid: request.edgePid ?? request.edge_pid }
+            : {}),
+        }),
       }
     : { windowLabel, closeBrowserViewer: () => serial(() => invoke('close_browser_viewer')) };
   const frozenDock = Object.freeze(dock);

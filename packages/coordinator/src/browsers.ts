@@ -2493,7 +2493,15 @@ export class Browsers {
     };
   }
   liveState(host: Host, id: string) {
-    return this.get(host, id).interaction.state();
+    const surface = this.get(host, id);
+    const state = surface.interaction.state();
+    if (surface.edgeBridge) {
+      const edgePid = state.edge_pid ?? this.edgeBridge.getProfilePid(surface.edgeBridge.profileId);
+      if (edgePid && state.edge_pid !== edgePid) {
+        return { ...state, edge_pid: edgePid };
+      }
+    }
+    return state;
   }
   subscribeState(host: Host, id: string, listener: (state: BrowserLiveState) => void) {
     return this.get(host, id).interaction.subscribeState(listener);

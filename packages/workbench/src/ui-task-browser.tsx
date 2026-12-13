@@ -32,7 +32,7 @@ import {
   type RecentBrowserPreview,
 } from './lib-browser-diagnostics.ts';
 import type { TerminalFocusRequest } from './ui-terminal.tsx';
-import { browserDockBridge, mergeBrowserRevealed, newlyReadyBrowserTabs, useBrowserDock } from './lib-browser-dock.ts';
+import { browserDockBridge, edgeHostBridge, mergeBrowserRevealed, newlyReadyBrowserTabs, useBrowserDock } from './lib-browser-dock.ts';
 import { lazyView } from './ui-lazy-view.tsx';
 const LiveBrowser = lazyView(async () => ({ default: (await import('./ui-browser-live.tsx')).LiveBrowser }));
 const TerminalPane = lazyView(async () => ({ default: (await import('./ui-terminal.tsx')).TerminalPane }));
@@ -1848,6 +1848,24 @@ export function TaskBrowserWorkspace({
       try{
         await mutate('task_browsers.close',{...base,browser_id:browserId},tr('关闭任务浏览器','Close task browser'),{project_id:projectId});
         if (tab.state?.presentation === 'native') await embeddedBrowser()?.close(browserId).catch(() => {});
+        if (tab.state?.presentation === 'edge_bridge') {
+          const closingPid = tab.state?.edge_pid;
+          const hasPeerSharingPid = (listRef.current?.tabs ?? []).some(
+            (other) =>
+              other.browser_id !== browserId &&
+              other.active &&
+              !hiddenByCloseRef.current(other.browser_id) &&
+              other.state?.presentation === 'edge_bridge' &&
+              closingPid !== undefined &&
+              other.state?.edge_pid === closingPid,
+          );
+          if (!hasPeerSharingPid) {
+            await edgeHostBridge()?.edgeHostClose({
+              browserId,
+              ...(closingPid !== undefined ? { edgePid: closingPid } : {}),
+            }).catch(() => {});
+          }
+        }
         browserCloses.set({...browserCloses.get(),[key]:{scope:preferenceKey,browserId,title:tab.title,phase:'confirmed'}});
         if(alive.current&&currentScope.current===preferenceKey)setList(previous=>{
           if(!previous)return previous;
@@ -2501,11 +2519,16 @@ export function TaskBrowserWorkspace({
             })()
           ) : current ? (
             <div className="browser-stage-views" data-count={shownTabs.length}>
-              {shownTabs.map(tab => {
+              {shownTabs.map((tab, tabIndex) => {
                 const presentation = tab.state?.presentation;
                 if (presentation === 'edge_bridge') {
+                  const tabPid = tab.state?.edge_pid;
+                  const embedEligible = !tabPid || !shownTabs.slice(0, tabIndex).some(
+                    (earlier) => earlier.state?.presentation === 'edge_bridge' && earlier.state?.edge_pid === tabPid,
+                  );
                   return <EdgeBridgeBrowser key={tab.browser_id} base={base} browserId={tab.browser_id}
                     active={browserVisible} initialState={tab.state}
+                    embedEligible={embedEligible}
                     appWindow={Boolean((list?.app_mode ?? true) && webAiAppWindow(tab.url))}
                     appUrlOpen={urlTab === tab.browser_id} />;
                 }

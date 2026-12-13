@@ -1,7 +1,7 @@
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -60,6 +60,26 @@ const MAX_WS_PAYLOAD_BYTES = 32 * 1024 * 1024;
 const PREVIEW_FRAME_INTERVAL_MS = 2500;
 const OWNER_LEASE_MS = 30000;
 const AGENT_LEASE_MS = 10000;
+
+/**
+ * Chromium `kRestrictedPorts` above 1023 (`net/base/port_util.cc`).
+ * Binding a loopback WebSocket server on any of these ports causes Chromium/Edge
+ * to reject `ws://127.0.0.1:<port>` with `ERR_UNSAFE_PORT`.
+ */
+const CHROMIUM_RESTRICTED_HIGH_PORTS = new Set<number>([
+  1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+  6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+]);
+
+/**
+ * Returns true if `port` is rejected by Chromium's `net/base/port_util.cc`
+ * `kRestrictedPorts` list (all ports `< 1024`, X11 `6000..=6063`, IRC `6665..=6669`, etc.).
+ */
+export function isChromiumRestrictedPort(port: number): boolean {
+  if (!Number.isInteger(port) || port < 1024 || port > 65535) return true;
+  if (port >= 6000 && port <= 6063) return true;
+  return CHROMIUM_RESTRICTED_HIGH_PORTS.has(port);
+}
 
 export const WS_OPCODE_CONTINUATION = 0x0;
 export const WS_OPCODE_TEXT = 0x1;
@@ -323,7 +343,7 @@ export interface EdgeWindowBounds {
 
 export interface EdgeTabEvent {
   profileId: string;
-  event: 'tab.created' | 'tab.updated' | 'tab.removed' | 'window.removed';
+  event: 'tab.created' | 'tab.updated' | 'tab.activated' | 'tab.removed' | 'window.removed';
   data: {
     tabId?: number;
     windowId?: number;
@@ -359,6 +379,9 @@ interface ProfileSession {
   userDataDir: string;
   extDir: string;
   child: ChildProcess | null;
+  browserPid: number | null;
+  spawnedOffscreen: boolean;
+  pidRefresh?: Promise<number | null>;
   connection: WsConnection | null;
   pendingConnect?: {
     resolve: (conn: WsConnection) => void;
@@ -459,7 +482,106 @@ export class EdgeBridgeManager {
     };
   }
 
-  /** Starts the loopback RFC 6455 WS server on `127.0.0.1:0` and returns the bound port. */
+  private isPidAlive(pid: number | null | undefined): pid is number {
+    if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private shouldSpawnOffscreen(): boolean {
+    return process.platform === 'win32' && process.env.CROSSNODE_EDGE_VISIBLE_SPAWN !== '1';
+  }
+
+  private resolveWindowsProfilePid(userDataDir: string): Promise<number | null> {
+    if (process.platform !== 'win32' || !userDataDir) return Promise.resolve(null);
+    return new Promise<number | null>((resolve) => {
+      const script = [
+        '$target = $env:CROSSNODE_EDGE_PID_UDA',
+        'if (-not $target) { exit 0 }',
+        "$proc = Get-CimInstance Win32_Process -Filter \"Name = 'msedge.exe'\" | Where-Object {",
+        "  $_.CommandLine -and $_.CommandLine.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.CommandLine -notmatch '--type='",
+        '} | Select-Object -First 1 -ExpandProperty ProcessId',
+        'if ($proc) { Write-Output $proc }',
+      ].join('; ');
+      execFile(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', script],
+        {
+          timeout: 5000,
+          windowsHide: true,
+          env: { ...process.env, CROSSNODE_EDGE_PID_UDA: userDataDir },
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const parsed = Number.parseInt(String(stdout ?? '').trim().split(/\r?\n/)[0] ?? '', 10);
+          resolve(Number.isInteger(parsed) && parsed > 0 ? parsed : null);
+        },
+      );
+    });
+  }
+
+  private refreshProfilePid(session: ProfileSession): Promise<number | null> {
+    if (session.pidRefresh) return session.pidRefresh;
+    session.pidRefresh = (async () => {
+      if (this.isPidAlive(session.browserPid)) {
+        return session.browserPid;
+      }
+      if (
+        session.child &&
+        session.child.exitCode === null &&
+        session.child.signalCode === null &&
+        this.isPidAlive(session.child.pid)
+      ) {
+        session.browserPid = session.child.pid;
+        return session.child.pid;
+      }
+      const resolved = await this.resolveWindowsProfilePid(session.userDataDir);
+      if (this.sessions.get(session.profileId) === session && this.isPidAlive(resolved)) {
+        session.browserPid = resolved;
+        return resolved;
+      }
+      return null;
+    })().finally(() => {
+      session.pidRefresh = undefined;
+    });
+    return session.pidRefresh;
+  }
+
+  getProfilePid(profileId: string): number | null {
+    const session = this.sessions.get(profileId);
+    if (!session) return null;
+    if (this.isPidAlive(session.browserPid)) {
+      return session.browserPid;
+    }
+    if (
+      session.child &&
+      session.child.exitCode === null &&
+      session.child.signalCode === null &&
+      this.isPidAlive(session.child.pid)
+    ) {
+      session.browserPid = session.child.pid;
+      return session.child.pid;
+    }
+    session.browserPid = null;
+    if (session.connection && !session.connection.closed && process.platform === 'win32') {
+      void this.refreshProfilePid(session);
+    }
+    return null;
+  }
+
+  /**
+   * Starts the loopback RFC 6455 WS server on a Chromium-safe ephemeral port on `127.0.0.1`.
+   * Rejects any port in Chromium's `kRestrictedPorts` (e.g. `6000..=6063`, `10080`), keeping
+   * rejected probe servers open until a safe port is acquired so the OS does not hand back
+   * the exact same restricted port.
+   */
   async ensureServer(): Promise<{ port: number; token: string }> {
     if (this.closing) fail('CANCELLED', 'Edge Bridge manager is closing.');
     if (this.server && this.serverPort > 0) {
@@ -469,29 +591,58 @@ export class EdgeBridgeManager {
       const port = await this.serverListeningPromise;
       return { port, token: this.tokenHex };
     }
-    this.serverListeningPromise = new Promise<number>((resolve, reject) => {
-      const srv = http.createServer((_req, res) => {
-        res.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' });
-        res.end('Forbidden');
-      });
+    this.serverListeningPromise = (async (): Promise<number> => {
+      const rejectedServers: http.Server[] = [];
+      const closeRejected = async () => {
+        await Promise.allSettled(
+          rejectedServers.map(
+            (s) =>
+              new Promise<void>((res) => {
+                s.closeAllConnections?.();
+                s.close(() => res());
+              }),
+          ),
+        );
+      };
+      try {
+        for (let attempt = 0; attempt < 32; attempt++) {
+          const bound = await new Promise<{ srv: http.Server; port: number }>((resolve, reject) => {
+            const srv = http.createServer((_req, res) => {
+              res.writeHead(403, { 'Content-Type': 'text/plain', Connection: 'close' });
+              res.end('Forbidden');
+            });
 
-      srv.on('upgrade', (req, socket, head) => {
-        this.handleUpgrade(req, socket, head);
-      });
+            const onError = (err: Error) => {
+              reject(err);
+            };
+            srv.once('error', onError);
 
-      srv.once('error', (err) => {
+            srv.listen(0, '127.0.0.1', () => {
+              srv.off('error', onError);
+              const addr = srv.address() as net.AddressInfo;
+              resolve({ srv, port: addr.port });
+            });
+            srv.unref();
+          });
+
+          if (!isChromiumRestrictedPort(bound.port)) {
+            bound.srv.on('upgrade', (req, socket, head) => {
+              this.handleUpgrade(req, socket, head);
+            });
+            this.server = bound.srv;
+            this.serverPort = bound.port;
+            return bound.port;
+          }
+          rejectedServers.push(bound.srv);
+        }
+        fail('EDGE_BRIDGE_UNAVAILABLE', 'Failed to acquire a Chromium-safe loopback port for Edge Bridge.');
+      } catch (err) {
         this.serverListeningPromise = undefined;
-        reject(err);
-      });
-
-      srv.listen(0, '127.0.0.1', () => {
-        const addr = srv.address() as net.AddressInfo;
-        this.server = srv;
-        this.serverPort = addr.port;
-        resolve(addr.port);
-      });
-      srv.unref();
-    });
+        throw err;
+      } finally {
+        await closeRejected();
+      }
+    })();
 
     const port = await this.serverListeningPromise;
     return { port, token: this.tokenHex };
@@ -662,12 +813,17 @@ export class EdgeBridgeManager {
         userDataDir: path.join(profileDir, 'user-data'),
         extDir: path.join(profileDir, '.cns-edge-ext'),
         child: null,
+        browserPid: null,
+        spawnedOffscreen: false,
         connection: conn,
         pendingRpcs: new Map(),
         managedTabIds: new Set(),
         nextRpcId: 0,
       };
       this.sessions.set(profileId, session);
+      if (process.platform === 'win32') {
+        void this.refreshProfilePid(session);
+      }
       return;
     }
 
@@ -801,6 +957,8 @@ export class EdgeBridgeManager {
       userDataDir,
       extDir,
       child: null,
+      browserPid: null,
+      spawnedOffscreen: false,
       connection: null,
       pendingRpcs: new Map(),
       managedTabIds: new Set(),
@@ -818,14 +976,19 @@ export class EdgeBridgeManager {
       });
 
       if (session.connection && !session.connection.closed) {
+        if (!this.isPidAlive(session.browserPid) && process.platform === 'win32') {
+          await this.refreshProfilePid(session);
+        }
         return session;
       }
 
+      const offscreen = this.shouldSpawnOffscreen();
       const args = [
         `--user-data-dir=${userDataDir}`,
         `--load-extension=${extDir}`,
         '--no-first-run',
         '--no-default-browser-check',
+        ...(offscreen ? ['--window-position=-32000,-32000'] : []),
         'about:blank',
       ];
 
@@ -838,6 +1001,8 @@ export class EdgeBridgeManager {
         windowsHide: false,
       });
       session.child = child;
+      session.browserPid = child.pid ?? null;
+      session.spawnedOffscreen = offscreen;
 
       let timer: ReturnType<typeof setTimeout> | undefined;
       let onChildExit: ((code: number | null) => void) | undefined;
@@ -880,11 +1045,27 @@ export class EdgeBridgeManager {
             timer.unref();
           }),
         ]);
+        // If Edge handed off to an already-running process for this userDataDir, the spawned
+        // child exited (code 0) while the WS connected from the live host browser process.
+        if (child.exitCode !== null || child.signalCode !== null || !this.isPidAlive(session.browserPid)) {
+          session.browserPid = null;
+          await this.refreshProfilePid(session);
+        } else {
+          child.once('exit', () => {
+            if (session.browserPid === child.pid) {
+              session.browserPid = null;
+              if (session.connection && !session.connection.closed) {
+                void this.refreshProfilePid(session);
+              }
+            }
+          });
+        }
         return session;
       } catch (err) {
         session.pendingConnect = undefined;
         await this.terminateChild(session.child);
         session.child = null;
+        session.browserPid = null;
         throw err;
       } finally {
         if (timer) clearTimeout(timer);
@@ -932,6 +1113,7 @@ export class EdgeBridgeManager {
     const validated = validateEdgeBridgeUrl(options.url, undefined, {
       allowLoopbackForTests: this.allowLoopbackForTests,
     });
+    const session = await this.ensureProfileSession(profileId);
     const tab = await this.rpc<EdgeTabInfo>(
       profileId,
       'tab.open',
@@ -939,6 +1121,7 @@ export class EdgeBridgeManager {
         url: validated.href,
         active: options.active !== false,
         reuseBlank: options.reuseBlank !== false,
+        offscreen: session.spawnedOffscreen,
         ...(options.width ? { width: options.width } : {}),
         ...(options.height ? { height: options.height } : {}),
         ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
@@ -1291,6 +1474,7 @@ export class EdgeBridgeManager {
     }
     await this.terminateChild(session.child);
     session.child = null;
+    session.browserPid = null;
   }
 
   async forgetProfile(profileId: string): Promise<void> {
@@ -1499,6 +1683,43 @@ export class EdgeBridgeSurface {
       this.onUnexpectedClose();
       return;
     }
+    if (ev.event === 'tab.activated') {
+      if (ev.data.tabId === this.tabId) {
+        const nextUrl = typeof ev.data.url === 'string' && ev.data.url ? ev.data.url : this.currentUrl;
+        if (nextUrl && nextUrl !== 'about:blank' && this.navigationMode === 'public_web') {
+          try {
+            validateEdgeBridgeUrl(nextUrl, undefined, {
+              allowLoopbackForTests: this.manager.allowLoopbackForTests,
+            });
+          } catch {
+            this.onEventRecord('request.blocked', { url: sanitizeBrowserDisplayUrl(nextUrl) });
+            void this.manager.navigate(this.profileId, this.tabId, this.currentUrl).catch(() => {});
+            return;
+          }
+        }
+        const urlChanged = nextUrl !== this.currentUrl;
+        this.currentUrl = nextUrl;
+        if (typeof ev.data.title === 'string') this.currentTitle = ev.data.title;
+        if (typeof ev.data.status === 'string') this.loading = ev.data.status === 'loading';
+        if (typeof ev.data.windowId === 'number') this.windowId = ev.data.windowId;
+        this.nativeFocused = true;
+        if (urlChanged) {
+          this.docEpoch++;
+          this.navigationId++;
+          this.pageRevision++;
+          this.refreshAuthAttention(this.currentUrl);
+          this.onUrlChanged();
+        }
+        this.emitState();
+        if (!this.loading) {
+          this.triggerFrameRefresh();
+        }
+      } else if (typeof ev.data.windowId === 'number' && ev.data.windowId === this.windowId && this.nativeFocused) {
+        this.nativeFocused = false;
+        this.emitState();
+      }
+      return;
+    }
     if (ev.event === 'tab.updated' && ev.data.tabId === this.tabId) {
       const nextUrl = typeof ev.data.url === 'string' && ev.data.url ? ev.data.url : this.currentUrl;
       if (nextUrl && nextUrl !== 'about:blank' && this.navigationMode === 'public_web') {
@@ -1549,6 +1770,7 @@ export class EdgeBridgeSurface {
 
   state(): BrowserLiveState {
     this.expireLeases();
+    const edgePid = this.manager.getProfilePid(this.profileId);
     return {
       ...(this.attention ? { attention: this.attention } : {}),
       ...(this.upload ? { upload: this.upload } : {}),
@@ -1573,6 +1795,7 @@ export class EdgeBridgeSurface {
       closed: this.closed,
       navigation_mode: this.navigationMode,
       presentation: 'edge_bridge',
+      ...(edgePid ? { edge_pid: edgePid } : {}),
       native_focused: this.nativeFocused,
       can_go_back: true,
       can_go_forward: true,

@@ -252,14 +252,16 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
 
   chrome.tabs.onActivated.addListener((activeInfo) => {
     chrome.tabs.get(activeInfo.tabId).then((tab) => {
-      pushEvent('tab.updated', {
+      const payload = {
         tabId: tab.id,
         windowId: tab.windowId,
         url: tab.url || tab.pendingUrl || '',
         title: tab.title || '',
         status: tab.status || 'complete',
         active: true,
-      });
+      };
+      pushEvent('tab.activated', payload);
+      pushEvent('tab.updated', payload);
     }).catch(() => {});
   });
 
@@ -1831,26 +1833,28 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
         const url = String(params.url || 'about:blank');
         const active = params.active !== false;
         const reuseBlank = params.reuseBlank !== false;
+        const offscreen = Boolean(params.offscreen);
         const reqWidth = params.width ? Math.max(320, Math.round(Number(params.width))) : undefined;
         const reqHeight = params.height ? Math.max(240, Math.round(Number(params.height))) : undefined;
         const allTabs = await chrome.tabs.query({});
         let targetTab = null;
         if (reuseBlank && allTabs.length === 1 && typeof allTabs[0].id === 'number' && isBlankUrl(allTabs[0].url || allTabs[0].pendingUrl)) {
           const blankTabId = allTabs[0].id;
-          // When msedge.exe is spawned from a background/CREATE_NO_WINDOW host, its initial
-          // startup window can inherit SW_HIDE via SW_SHOWDEFAULT. Moving the initial blank
-          // tab into an explicit state:'normal' window guarantees SW_SHOWNORMAL visibility
-          // and automatically closes the hidden startup window.
-          try {
-            await chrome.windows.create({
-              tabId: blankTabId,
-              focused: active,
-              state: 'normal',
-              ...(reqWidth ? { width: reqWidth } : {}),
-              ...(reqHeight ? { height: reqHeight } : {}),
-            });
-          } catch {
-            // Fallback to existing window if tab move is unsupported.
+          // Only create a fresh normal window when launching visibly (non-embedded).
+          // When spawned off-screen for Win32 SetParent embedding, keep the existing
+          // off-screen window intact so it never flashes on screen before SetParent.
+          if (!offscreen) {
+            try {
+              await chrome.windows.create({
+                tabId: blankTabId,
+                focused: active,
+                state: 'normal',
+                ...(reqWidth ? { width: reqWidth } : {}),
+                ...(reqHeight ? { height: reqHeight } : {}),
+              });
+            } catch {
+              // Fallback to existing window if tab move is unsupported.
+            }
           }
           targetTab = await chrome.tabs.update(blankTabId, { url, active });
         } else {
@@ -1860,8 +1864,9 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
           } else {
             const createdWin = await chrome.windows.create({
               url,
-              focused: active,
+              focused: !offscreen && active,
               state: 'normal',
+              ...(offscreen ? { left: -32000, top: -32000 } : {}),
               ...(reqWidth ? { width: reqWidth } : {}),
               ...(reqHeight ? { height: reqHeight } : {}),
             });
@@ -1871,10 +1876,14 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
         if (!targetTab || typeof targetTab.id !== 'number') {
           throw makeRpcError('EDGE_BRIDGE_UNAVAILABLE', 'Failed to create or reuse Edge tab.');
         }
-        if (isBlankUrl(url)) {
-          return serializeTab(targetTab);
+        const finalTab = isBlankUrl(url)
+          ? serializeTab(targetTab)
+          : await waitForTabLoad(targetTab.id, params.timeoutMs || 30000, { expectLeaveBlank: true });
+        pushEvent('tab.updated', finalTab);
+        if (finalTab.active) {
+          pushEvent('tab.activated', finalTab);
         }
-        return await waitForTabLoad(targetTab.id, params.timeoutMs || 30000, { expectLeaveBlank: true });
+        return finalTab;
       }
 
       case 'tab.navigate': {
@@ -1935,14 +1944,27 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
         const tabId = Number(params.tabId);
         const tab = await chrome.tabs.get(tabId);
         const win = await chrome.windows.get(tab.windowId);
+        const isOffscreen =
+          (typeof win.left === 'number' && win.left <= -10000) ||
+          (typeof win.top === 'number' && win.top <= -10000);
+        const updateOpts = { focused: true };
         if (win.state === 'minimized') {
-          await chrome.windows.update(tab.windowId, { state: 'normal', focused: true });
-        } else {
-          await chrome.windows.update(tab.windowId, { focused: true });
+          updateOpts.state = 'normal';
         }
+        if (isOffscreen) {
+          updateOpts.state = 'normal';
+          updateOpts.left = 120;
+          updateOpts.top = 80;
+          updateOpts.width = Math.max(win.width || 0, 1200);
+          updateOpts.height = Math.max(win.height || 0, 820);
+        }
+        await chrome.windows.update(tab.windowId, updateOpts);
         const updatedTab = await chrome.tabs.update(tabId, { active: true });
+        const serialized = serializeTab(updatedTab);
+        pushEvent('tab.activated', serialized);
+        pushEvent('tab.updated', serialized);
         return {
-          ...serializeTab(updatedTab),
+          ...serialized,
           focused: true,
         };
       }
@@ -1951,15 +1973,27 @@ const EDGE_BRIDGE_BACKGROUND_JS = String.raw`(() => {
         const tabId = Number(params.tabId);
         const tab = await chrome.tabs.get(tabId);
         const win = await chrome.windows.get(tab.windowId);
+        const isOffscreen =
+          (typeof win.left === 'number' && win.left <= -10000) ||
+          (typeof win.top === 'number' && win.top <= -10000);
         if (win.state === 'maximized' || win.state === 'minimized' || win.state === 'fullscreen') {
           await chrome.windows.update(tab.windowId, { state: 'normal' });
         }
         const shouldFocus = params.focused !== false;
+        const restoreOnScreen = shouldFocus && isOffscreen && typeof params.left !== 'number' && typeof params.top !== 'number';
         const updateBounds = {
-          ...(typeof params.left === 'number' ? { left: Math.round(params.left) } : {}),
-          ...(typeof params.top === 'number' ? { top: Math.round(params.top) } : {}),
-          ...(typeof params.width === 'number' ? { width: Math.max(200, Math.round(params.width)) } : {}),
-          ...(typeof params.height === 'number' ? { height: Math.max(200, Math.round(params.height)) } : {}),
+          ...(typeof params.left === 'number' ? { left: Math.round(params.left) } : restoreOnScreen ? { left: 120 } : {}),
+          ...(typeof params.top === 'number' ? { top: Math.round(params.top) } : restoreOnScreen ? { top: 80 } : {}),
+          ...(typeof params.width === 'number'
+            ? { width: Math.max(200, Math.round(params.width)) }
+            : restoreOnScreen
+              ? { width: Math.max(win.width || 0, 1200) }
+              : {}),
+          ...(typeof params.height === 'number'
+            ? { height: Math.max(200, Math.round(params.height)) }
+            : restoreOnScreen
+              ? { height: Math.max(win.height || 0, 820) }
+              : {}),
           focused: shouldFocus,
         };
         const updatedWin = await chrome.windows.update(tab.windowId, updateBounds);
