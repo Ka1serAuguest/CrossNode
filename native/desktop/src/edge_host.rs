@@ -16,13 +16,18 @@ pub const STYLE_WS_MAXIMIZEBOX: u32 = 0x0001_0000;
 pub const EX_STYLE_WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const EX_STYLE_WS_EX_APPWINDOW: u32 = 0x0004_0000;
 
-pub const STRIP_STYLE_MASK: u32 = STYLE_WS_POPUP
+pub const STYLE_WS_BORDER: u32 = 0x0080_0000;
+pub const STYLE_WS_DLGFRAME: u32 = 0x0040_0000;
+
+pub const STRIP_STYLE_MASK: u32 = STYLE_WS_CHILD
     | STYLE_WS_CAPTION
+    | STYLE_WS_BORDER
+    | STYLE_WS_DLGFRAME
     | STYLE_WS_THICKFRAME
     | STYLE_WS_MINIMIZEBOX
     | STYLE_WS_MAXIMIZEBOX
     | STYLE_WS_SYSMENU;
-pub const ADD_STYLE_MASK: u32 = STYLE_WS_CHILD | STYLE_WS_CLIPCHILDREN | STYLE_WS_CLIPSIBLINGS;
+pub const ADD_STYLE_MASK: u32 = STYLE_WS_POPUP | STYLE_WS_CLIPCHILDREN | STYLE_WS_CLIPSIBLINGS;
 
 pub fn compute_embedded_styles(orig_style: isize, orig_ex_style: isize) -> (isize, isize) {
     let style = ((orig_style as u32) & !STRIP_STYLE_MASK) | ADD_STYLE_MASK;
@@ -356,24 +361,23 @@ mod win {
     use tokio::sync::oneshot;
     use windows::{
         Win32::{
-            Foundation::{HWND, LPARAM, WPARAM},
+            Foundation::{HWND, LPARAM, POINT, WPARAM},
             UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-                GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextLengthW,
-                GetWindowThreadProcessId, HWND_TOP, IsWindow, IsWindowVisible, MoveWindow,
-                PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
-                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-                SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-                WINDOW_EX_STYLE, WM_CLOSE, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-                WS_CLIPSIBLINGS, WS_SYSMENU, WS_THICKFRAME,
+                EnumWindows, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT, GetClassNameW,
+                GetWindow, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId,
+                HWND_TOP, IsWindow, IsWindowVisible, PostMessageW, SW_HIDE, SW_SHOW, SW_SHOWNA,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+                WM_CLOSE, WS_CAPTION, WS_SYSMENU, WS_THICKFRAME,
             },
         },
-        core::{BOOL, PCWSTR, Result as WinResult, w},
+        core::BOOL,
     };
 
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn SetFocus(hwnd: HWND) -> HWND;
+        fn ClientToScreen(hwnd: HWND, point: *mut POINT) -> i32;
+        fn IsIconic(hwnd: HWND) -> i32;
     }
 
     const DETACH_LEFT: i32 = 120;
@@ -389,60 +393,12 @@ mod win {
         crate::browser_dock::owner_shell(webview.app_handle(), webview, "main")
     }
 
-    struct OwnedHwnd(HWND);
-    impl OwnedHwnd {
-        fn create(parent: HWND) -> WinResult<Self> {
-            unsafe {
-                let hwnd = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    PCWSTR::null(),
-                    WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                    0,
-                    0,
-                    1,
-                    1,
-                    Some(parent),
-                    None,
-                    None,
-                    None,
-                )?;
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_ASYNCWINDOWPOS
-                        | SWP_NOACTIVATE
-                        | SWP_NOMOVE
-                        | SWP_NOOWNERZORDER
-                        | SWP_NOSIZE,
-                );
-                Ok(Self(hwnd))
-            }
-        }
-        fn handle(&self) -> HWND {
-            self.0
-        }
-    }
-    impl Drop for OwnedHwnd {
-        fn drop(&mut self) {
-            if !self.0.is_invalid() {
-                unsafe {
-                    let _ = DestroyWindow(self.0);
-                }
-            }
-        }
-    }
-
     struct WinEdgeHandle {
         window: WebviewWindow,
-        host: OwnedHwnd,
         edge_hwnd: HWND,
         orig_style: isize,
         orig_ex_style: isize,
+        orig_owner: isize,
     }
 
     impl WinEdgeHandle {
@@ -450,79 +406,72 @@ mod win {
             !self.edge_hwnd.is_invalid() && unsafe { IsWindow(Some(self.edge_hwnd)).as_bool() }
         }
 
+        fn screen_rect(&self, bounds: Bounds) -> Option<(i32, i32, i32, i32)> {
+            let main_hwnd = self.window.hwnd().ok()?;
+            unsafe {
+                if IsIconic(main_hwnd) != 0 || !IsWindowVisible(main_hwnd).as_bool() {
+                    return None;
+                }
+                let mut origin = POINT { x: 0, y: 0 };
+                if ClientToScreen(main_hwnd, &mut origin) == 0 {
+                    return None;
+                }
+                let scale = self.window.scale_factor().unwrap_or(1.0);
+                let rect = bounds.physical_rect(scale);
+                Some((origin.x + rect.x, origin.y + rect.y, rect.width, rect.height))
+            }
+        }
+
         fn apply_layout(&self, bounds: Bounds, visible: bool) {
             if !self.is_alive() {
                 return;
             }
-            let scale = self.window.scale_factor().unwrap_or(1.0);
-            let rect = bounds.physical_rect(scale);
-            let show = visible && rect.width > 0 && rect.height > 0;
+            let target = if visible {
+                self.screen_rect(bounds)
+            } else {
+                None
+            };
             unsafe {
-                if show {
+                if let Some((sx, sy, w, h)) = target
+                    && w > 0
+                    && h > 0
+                {
                     let _ = SetWindowPos(
-                        self.host.handle(),
-                        Some(HWND_TOP),
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+                        self.edge_hwnd,
+                        None,
+                        sx,
+                        sy,
+                        w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    let _ = MoveWindow(self.edge_hwnd, 0, 0, rect.width, rect.height, true);
                     let _ = ShowWindow(self.edge_hwnd, SW_SHOWNA);
                 } else {
-                    let _ = ShowWindow(self.host.handle(), SW_HIDE);
-                    if rect.width > 0 && rect.height > 0 {
-                        let _ = MoveWindow(self.edge_hwnd, 0, 0, rect.width, rect.height, false);
-                    }
+                    let _ = ShowWindow(self.edge_hwnd, SW_HIDE);
                 }
             }
         }
 
         fn apply_visible(&self, bounds: Bounds, visible: bool) {
-            if !self.is_alive() {
-                return;
-            }
-            let scale = self.window.scale_factor().unwrap_or(1.0);
-            let rect = bounds.physical_rect(scale);
-            let show = visible && rect.width > 0 && rect.height > 0;
-            unsafe {
-                if show {
-                    let _ = SetWindowPos(
-                        self.host.handle(),
-                        Some(HWND_TOP),
-                        rect.x,
-                        rect.y,
-                        rect.width,
-                        rect.height,
-                        SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
-                    );
-                    let _ = ShowWindow(self.host.handle(), SW_SHOWNA);
-                    let _ = MoveWindow(self.edge_hwnd, 0, 0, rect.width, rect.height, true);
-                    let _ = ShowWindow(self.edge_hwnd, SW_SHOWNA);
-                } else {
-                    let _ = ShowWindow(self.host.handle(), SW_HIDE);
-                }
-            }
+            self.apply_layout(bounds, visible);
         }
 
         fn focus(&self, bounds: Bounds) {
             if !self.is_alive() {
                 return;
             }
-            self.apply_visible(bounds, true);
+            self.apply_layout(bounds, true);
             unsafe {
-                let _ = SetFocus(self.edge_hwnd);
+                let _ = SetForegroundWindow(self.edge_hwnd);
             }
         }
 
-        /// Un-parents the Edge window and restores its original top-level styles.
-        /// Must run before `self.host` is dropped so `DestroyWindow(host_hwnd)` never
-        /// tears down the reparented Edge window.
+        /// Restores the Edge window's original top-level owner, frame, and taskbar entry.
         fn detach_and_restore(self, move_on_screen: bool) {
             if self.is_alive() {
                 unsafe {
-                    let _ = SetParent(self.edge_hwnd, None);
+                    let _ = ShowWindow(self.edge_hwnd, SW_HIDE);
+                    let _ = SetWindowLongPtrW(self.edge_hwnd, GWLP_HWNDPARENT, self.orig_owner);
                     let _ = SetWindowLongPtrW(self.edge_hwnd, GWL_STYLE, self.orig_style);
                     let _ = SetWindowLongPtrW(self.edge_hwnd, GWL_EXSTYLE, self.orig_ex_style);
                     if move_on_screen {
@@ -536,6 +485,7 @@ mod win {
                             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                         );
                         let _ = ShowWindow(self.edge_hwnd, SW_SHOW);
+                        let _ = SetForegroundWindow(self.edge_hwnd);
                     } else {
                         let _ = SetWindowPos(
                             self.edge_hwnd,
@@ -549,7 +499,6 @@ mod win {
                     }
                 }
             }
-            drop(self.host);
         }
 
         fn detach_and_close(self) {
@@ -644,7 +593,6 @@ mod win {
         revision: Option<u64>,
     ) -> Result<isize, String> {
         HOSTED.with_borrow_mut(|table| {
-            // Re-check if already attached by a concurrent attach or sibling tab.
             if let Some(existing) = table.get_by_pid(edge_pid) {
                 if existing.handle.is_alive() {
                     let entry = table
@@ -653,9 +601,7 @@ mod win {
                     entry.handle.apply_layout(entry.bounds, entry.visible);
                     return Ok(entry.handle.edge_hwnd.0 as isize);
                 }
-                if let Some(stale) = table.remove_pid(edge_pid) {
-                    drop(stale.handle.host);
-                }
+                let _ = table.remove_pid(edge_pid);
             }
 
             let edge_hwnd = HWND(edge_hwnd_raw as *mut std::ffi::c_void);
@@ -663,18 +609,21 @@ mod win {
                 return Err(err("Edge window closed before attach"));
             }
 
-            let parent = window.hwnd().map_err(err)?;
-            let host = OwnedHwnd::create(parent).map_err(err)?;
-            let host_hwnd = host.handle();
+            let main_hwnd = window.hwnd().map_err(err)?;
 
             unsafe {
                 let orig_style = GetWindowLongPtrW(edge_hwnd, GWL_STYLE);
                 let orig_ex_style = GetWindowLongPtrW(edge_hwnd, GWL_EXSTYLE);
+                let orig_owner = GetWindowLongPtrW(edge_hwnd, GWLP_HWNDPARENT);
                 let (new_style, new_ex_style) = compute_embedded_styles(orig_style, orig_ex_style);
 
+                // Hide briefly before switching WS_EX_TOOLWINDOW + owner so Windows shell drops
+                // the separate taskbar icon immediately, while keeping a real top-level WS_POPUP
+                // so Chromium WM_ACTIVATE, keyboard input, and Chinese IME stay 100% native.
+                let _ = ShowWindow(edge_hwnd, SW_HIDE);
                 let _ = SetWindowLongPtrW(edge_hwnd, GWL_STYLE, new_style);
                 let _ = SetWindowLongPtrW(edge_hwnd, GWL_EXSTYLE, new_ex_style);
-                let _ = SetParent(edge_hwnd, Some(host_hwnd));
+                let _ = SetWindowLongPtrW(edge_hwnd, GWLP_HWNDPARENT, main_hwnd.0 as isize);
                 let _ = SetWindowPos(
                     edge_hwnd,
                     None,
@@ -687,10 +636,10 @@ mod win {
 
                 let handle = WinEdgeHandle {
                     window,
-                    host,
                     edge_hwnd,
                     orig_style,
                     orig_ex_style,
+                    orig_owner,
                 };
                 let entry =
                     table.insert_new(&browser_id, edge_pid, handle, bounds, visible, revision);
@@ -715,7 +664,6 @@ mod win {
         let bounds = Bounds::parse(&bounds)?;
         let window = owner(&webview)?;
 
-        // Fast path: if this edge_pid is already attached and live, reuse immediately on main thread.
         let (fast_tx, fast_rx) = oneshot::channel::<Option<isize>>();
         let fast_browser_id = browser_id.clone();
         window
@@ -733,8 +681,8 @@ mod win {
                                 entry.handle.apply_layout(entry.bounds, entry.visible);
                                 return Some(entry.handle.edge_hwnd.0 as isize);
                             }
-                        } else if let Some(stale) = table.remove_pid(edge_pid) {
-                            drop(stale.handle.host);
+                        } else {
+                            let _ = table.remove_pid(edge_pid);
                         }
                     }
                     None
@@ -747,7 +695,6 @@ mod win {
             return Ok(json!({ "attached": true, "hwnd": hwnd }));
         }
 
-        // Poll up to 5s in 100ms ticks while Edge finishes creating its top-level Chrome_WidgetWin_1.
         let mut found: Option<isize> = None;
         for attempt in 0..50 {
             if let Some(hwnd) = find_edge_window(edge_pid) {
@@ -940,7 +887,9 @@ mod win {
 
     pub fn watch_main(window: &WebviewWindow) {
         window.on_window_event(|event| match event {
-            WindowEvent::ScaleFactorChanged { .. } => {
+            WindowEvent::Moved(_)
+            | WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. } => {
                 HOSTED.with_borrow(|table| {
                     for entry in table.values() {
                         entry.handle.apply_layout(entry.bounds, entry.visible);
@@ -1000,7 +949,7 @@ mod tests {
 
     #[test]
     fn embedded_style_masks_strip_top_level_chrome_and_taskbar_entry() {
-        let orig_style = (STYLE_WS_POPUP
+        let orig_style = (STYLE_WS_CHILD | STYLE_WS_BORDER | STYLE_WS_DLGFRAME
             | STYLE_WS_CAPTION
             | STYLE_WS_THICKFRAME
             | STYLE_WS_MINIMIZEBOX
