@@ -1,5 +1,6 @@
 import type { Backend } from './backend.ts';
 import type { procedures } from './contracts.ts';
+import { listBackgroundTasks, stopBackgroundTask } from './background-tasks.ts';
 import { agentControlCapabilities, resolveProfileDefaultPermission } from '../../agent-host/src/native-controls.ts';
 import * as fs from 'node:fs/promises';
 import { tokenHash, hash, canonical } from '../../p0-host/src/hash.ts';
@@ -313,6 +314,8 @@ export async function dispatchManagementProcedure(
   admit: (work: (assertCurrent?: () => void) => Promise<unknown>) => Promise<unknown> = work => work(),
 ): Promise<unknown> {
   if ((method as string) === 'system.update.status') return backend.updates.status();
+  if (method === 'background_tasks.list') return listBackgroundTasks(backend, p);
+  if (method === 'background_tasks.stop') return stopBackgroundTask(backend, p, requestId);
   if (method.startsWith('terminals.')) {
     backend.requireOpen(p.project_id);
     if (method === 'terminals.targets') return backend.terminals.targets(p);

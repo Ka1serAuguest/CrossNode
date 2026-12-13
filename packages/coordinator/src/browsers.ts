@@ -320,6 +320,42 @@ export class Browsers {
       proxy: this.sharedProxy?.stats() ?? null,
     };
   }
+  activeInteractiveLogins(): Array<{
+    profile_id: string;
+    owner_browser_id: string;
+    project_id: string;
+    url: string;
+    title: string;
+  }> {
+    const items: Array<{
+      profile_id: string;
+      owner_browser_id: string;
+      project_id: string;
+      url: string;
+      title: string;
+    }> = [];
+    for (const [profileId, login] of this.logins) {
+      const ownerTab = login.tabs.get(login.ownerId);
+      const state = ownerTab?.state;
+      items.push({
+        profile_id: profileId,
+        owner_browser_id: login.ownerId,
+        project_id: login.host.config.workspace.id,
+        url: state?.display_url ?? state?.url ?? ownerTab?.surface.origin ?? '',
+        title: state?.title?.trim() || '',
+      });
+    }
+    return items;
+  }
+  activeCreations(): Array<{ browser_id: string; project_id: string }> {
+    const items: Array<{ browser_id: string; project_id: string }> = [];
+    for (const [browserId, entry] of this.creating) {
+      if (!this.live.has(browserId)) {
+        items.push({ browser_id: browserId, project_id: entry.projectId });
+      }
+    }
+    return items;
+  }
   prewarmEnabled(): boolean {
     return process.env.CROSSNODE_BROWSER_PREWARM !== '0';
   }

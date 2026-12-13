@@ -1454,6 +1454,9 @@ export class NodeOnboarding {
   get activeCount() {
     return this.live.size;
   }
+  listActive(): NodeOnboardingRecord[] {
+    return [...this.live.values()].map((entry) => ({ ...entry.record }));
+  }
   async close() {
     this.closed = true;
     this.identities.close();

@@ -278,6 +278,12 @@
                     "$ref": "#/components/schemas/dashboard.events"
                   },
                   {
+                    "$ref": "#/components/schemas/background_tasks.list"
+                  },
+                  {
+                    "$ref": "#/components/schemas/background_tasks.stop"
+                  },
+                  {
                     "$ref": "#/components/schemas/usage.summary"
                   },
                   {
@@ -1758,6 +1764,90 @@
               "project_id",
               "after",
               "limit"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "background_tasks.list": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "background_tasks.list"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "background_tasks.stop": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "background_tasks.stop"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "task_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 240
+              },
+              "action": {
+                "default": "stop",
+                "type": "string",
+                "enum": [
+                  "stop",
+                  "pause",
+                  "resume"
+                ]
+              },
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "task_id",
+              "action"
             ],
             "additionalProperties": false
           }
@@ -29562,6 +29652,8 @@
     "dashboard.profile_quota",
     "dashboard.capabilities",
     "dashboard.events",
+    "background_tasks.list",
+    "background_tasks.stop",
     "usage.summary",
     "trash.list",
     "trash.count",

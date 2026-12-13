@@ -79,6 +79,9 @@ function mergeReports(first: AgentDiscoveryReport, next: AgentDiscoveryReport): 
 export class AgentDiscoveryService {
   private jobs = new Map<string, AgentDiscoveryJob>();
   get activeCount() { return [...this.jobs.values()].filter(job => job.state === 'running').length; }
+  listActive(): AgentDiscoveryJob[] {
+    return [...this.jobs.values()].filter((job) => job.state === 'running').map((job) => ({ ...job }));
+  }
   private work = new Map<string, Work>();
   private owned = new Set<Work>();
   private jobWork = new Map<string, Work>();

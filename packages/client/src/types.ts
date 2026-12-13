@@ -146,6 +146,24 @@ import type {
   SwarmTimelineRun,
 } from '../../swarm/src/index.ts';
 import type {
+  BackgroundTaskAction,
+  BackgroundTaskCategory,
+  BackgroundTaskItem,
+  BackgroundTaskNavigation,
+  BackgroundTaskStatus,
+  BackgroundTaskStopResult,
+  BackgroundTasksListResult,
+} from '../../coordinator/src/background-tasks.ts';
+export type {
+  BackgroundTaskAction,
+  BackgroundTaskCategory,
+  BackgroundTaskItem,
+  BackgroundTaskNavigation,
+  BackgroundTaskStatus,
+  BackgroundTaskStopResult,
+  BackgroundTasksListResult,
+};
+import type {
   HistoryDocumentResult,
   HistorySearchHit,
   HistorySearchResult,
@@ -227,6 +245,8 @@ type KnownResults = {
   'dashboard.profile_quota': import('../../contracts/src/dashboard.ts').DashboardSnapshot;
   'dashboard.events': ReturnType<Backend['dashboard']['events']>;
   'dashboard.capabilities': ReturnType<Backend['dashboard']['capabilities']>;
+  'background_tasks.list': BackgroundTasksListResult;
+  'background_tasks.stop': BackgroundTaskStopResult;
   'usage.summary': import('../../coordinator/src/usage.ts').UsageSummary;
   'teams.chat': import('../../teams/src/contracts.ts').TeamChatPage;
   'team_conversations.create': ReturnType<TeamConversations['get']>;

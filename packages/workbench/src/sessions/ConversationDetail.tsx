@@ -56,6 +56,7 @@ import { queueCelebration } from '../lib-celebrations.ts';
 import { audienceTheme, CallAudience, CallAudienceChip } from '../ui-call-audience.tsx';
 import { audienceMember, audienceMembers, type AudienceMember } from '../lib-call-audience.ts';
 import { AgentActivityPill } from '../ui-agent-activity.tsx';
+import { BackgroundTasksIndicator } from '../ui-background-tasks.tsx';
 import { clock, field } from '../lib-format.ts';
 import {
   consumeHistoryJump,
@@ -5467,6 +5468,7 @@ export function ConversationDetail({
                       onOpenDialog={() => setWorktreeDialogOpen(true)}
                     />
                     {controls.modeIndicator}
+                    {isFocused ? <BackgroundTasksIndicator projectId={project.id} /> : null}
                   </>
                 }
                 toolbarEnd={

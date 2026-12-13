@@ -42,7 +42,7 @@ export interface BrowserProfileRecord {
 
 export class BrowserProfileStore {
   private db: DatabaseSync;
-  private stateDir: string;
+  readonly stateDir: string;
 
   constructor(db: DatabaseSync, stateDir: string) {
     this.db = db;
@@ -458,11 +458,16 @@ export class BrowserDaemonPool {
     return this.options.launcher ?? (await import('playwright-core')).chromium;
   }
 
+  private get effectiveStateDir(): string | undefined {
+    return this.options.stateDir ?? this.options.profiles?.stateDir;
+  }
+
   private async executable(channel?: Channel, visible = false): Promise<BrowserExecutableResolution> {
     if (this.options.resolveExecutable) return this.options.resolveExecutable(channel);
-    return this.options.stateDir
+    const stateDir = this.effectiveStateDir;
+    return stateDir
       ? ensureManagedChromium({
-          stateDir: this.options.stateDir,
+          stateDir,
           preferredChannel: channel,
           visible,
           signal: this.shutdownSignal.signal,
@@ -577,17 +582,18 @@ export class BrowserDaemonPool {
         return verified;
       };
       let ok = await launchAndVerify(initial);
+      const fallbackStateDir = this.effectiveStateDir;
       if (
         !ok &&
         (initial.source === 'system' || initial.source === 'playwright_channel') &&
-        this.options.stateDir &&
+        fallbackStateDir &&
         !this.options.resolveExecutable &&
         process.env.CROSSNODE_BROWSER_AUTO_DOWNLOAD !== '0'
       ) {
         await context?.close().catch(() => {});
         context = undefined;
         const managed = await ensureManagedChromium({
-          stateDir: this.options.stateDir,
+          stateDir: fallbackStateDir,
           preferredChannel: options.channel,
           signal: this.shutdownSignal.signal,
           skipSystemBrowsers: true,

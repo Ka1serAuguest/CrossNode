@@ -4,6 +4,7 @@ import { attachmentTransportLimits } from '../../agent-host/src/image-input.ts';
 import { userAnswersSchema } from '../../contracts/src/user-input.ts';
 import { elicitationResponseSchema } from '../../contracts/src/elicitation.ts';
 import { dashboardProcedures } from './dashboard-contracts.ts';
+import { backgroundTaskProcedures } from './background-tasks.ts';
 import { usageProcedures } from './usage-contracts.ts';
 import { trashProcedures } from './trash-contracts.ts';
 import { historyOwnerProcedures } from './history-search.ts';
@@ -88,6 +89,7 @@ const optionalFontFamilySchema = z
   .optional();
 export const procedures = {
   ...dashboardProcedures,
+  ...backgroundTaskProcedures,
   ...usageProcedures,
   ...trashProcedures,
   ...taskBrowserProcedures,

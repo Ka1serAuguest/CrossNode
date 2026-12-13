@@ -2,7 +2,7 @@ import { t as tr, useLocale, getLocale } from './lib-i18n.ts';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { forgetIntent, intents, mutate, newId, read, toApiError, type Data, type Intent } from './lib-api.ts';
-import { createStore, useStore } from './lib-store.ts';
+import { createStore, useStore, dockToolOpenStore, consumeDockToolOpen } from './lib-store.ts';
 import { Button, ErrorNote, Loading } from './ui-kit.tsx';
 import {
   isActiveSwarmStatus,
@@ -633,6 +633,30 @@ export function TaskBrowserWorkspace({
     setAutoOpenSuppressed(false);
     selectToolRef.current('swarm', true);
   }, []);
+  const dockOpenRequest = useStore(dockToolOpenStore);
+  useEffect(() => {
+    if (!dockOpenRequest || viewer) return;
+    if (
+      dockOpenRequest.projectId !== projectId ||
+      dockOpenRequest.targetKind !== target.kind ||
+      dockOpenRequest.targetId !== target.id
+    ) {
+      return;
+    }
+    if (dockOpenRequest.browserId) {
+      selectedRef.current = dockOpenRequest.browserId;
+      setSelected(dockOpenRequest.browserId);
+      setAdding(false);
+    }
+    if (dockOpenRequest.terminalId) {
+      setTerminalFocus({
+        terminal_id: dockOpenRequest.terminalId,
+        nonce: dockOpenRequest.nonce,
+      });
+    }
+    selectToolRef.current(dockOpenRequest.tool, true);
+    consumeDockToolOpen(dockOpenRequest.nonce);
+  }, [dockOpenRequest, viewer, projectId, target.kind, target.id]);
   const consumeSideQuestionRequest = useCallback((nonce: number) => {
     setSideQuestionRequest((previous) => (previous && previous.nonce === nonce ? null : previous));
   }, []);

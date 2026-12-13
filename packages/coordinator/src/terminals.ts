@@ -180,6 +180,7 @@ export class Terminals {
     }
   })();}
   isNodeBusy(nodeId:string){return [...this.live.values()].some(state=>state.record.node_id===nodeId&&active(state.record));}
+  listActive(projectId?:string):TerminalRecord[]{return [...this.live.values()].filter(state=>active(state.record)&&(!projectId||state.record.project_id===projectId)).map(state=>copy(state.record));}
   async closeTarget(scope:TerminalScope){await Promise.allSettled([...this.live.values()].filter(state=>sameScope(state.record,scope)).map(state=>this.stop(state.record.id)));}
   async closeProject(projectId:string){await Promise.allSettled([...this.live.values()].filter(state=>state.record.project_id===projectId).map(state=>this.stop(state.record.id,'disconnected',{code:'TERMINAL_PROJECT_CLOSED',message:'The project was closed. Open a new terminal to continue.'})));}
   async closeNode(nodeId:string){await Promise.allSettled([...this.live.values()].filter(state=>state.record.node_id===nodeId).map(state=>this.stop(state.record.id,'disconnected',{code:'TERMINAL_NODE_DISCONNECTED',message:'The terminal machine disconnected. Reconnect it before opening a new terminal.'})));}

@@ -28,6 +28,7 @@ import {
   type TurnNavItem,
 } from "./lib-turn-navigator.ts";
 import { TurnNavigator, scrollTurnIntoView, useTurnNavActiveId } from "./ui-turn-navigator.tsx";
+import { BackgroundTasksIndicator } from "./ui-background-tasks.tsx";
 import "./styles-team-chat.css";
 
 type ChatFeed = Data<"teams.chat">;
@@ -562,7 +563,7 @@ function TeamChatSurface({teamId, conversationId, projectId, team, bound, goal, 
             </div>
           </div>
           <div className="chat-composer-toolbar" ref={toolbar}>
-            <div className="chat-composer-start">{permissionControl}{composeHint ? <span className="tc-composer-hint" title={composeHint}>{composeHint}</span> : null}</div>
+            <div className="chat-composer-start">{permissionControl}<BackgroundTasksIndicator projectId={projectId} />{composeHint ? <span className="tc-composer-hint" title={composeHint}>{composeHint}</span> : null}</div>
             <div className="chat-composer-end">{dashboard}</div>
           </div>
         </form>

@@ -115,6 +115,9 @@ export interface AppState {
   openScratch?: () => Promise<string>;
 }
 const AppContext = createContext<AppState | null>(null);
+export function useOptionalApp(): AppState | null {
+  return useContext(AppContext);
+}
 export function useApp() {
   const value = useContext(AppContext);
   if (!value) throw new Error('AppContext missing');

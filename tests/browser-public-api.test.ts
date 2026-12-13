@@ -15,6 +15,7 @@ import { PROTOCOL_VERSION, toolSchemas, type ToolName } from '../packages/contra
 import { PUBLIC_WEB_SERVICE_ID } from '../packages/contracts/src/browser-target.ts';
 import { taskBrowserProcedures } from '../packages/coordinator/src/task-browser-contracts.ts';
 import { SharedBrowserProxy } from '../packages/coordinator/src/browser-shared-proxy.ts';
+import { seedLegacyApproval } from './helpers/legacy-approval.ts';
 
 async function setup(t: TestContext) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-public-browser-api-'));
@@ -309,7 +310,8 @@ test(
     const scope = await f.chat('approval-chat');
     const agent = await f.agent(scope.target.id, 'ask');
     const args = { url: 'http://approval.example.test/', idempotency_key: 'approved-open' };
-    const waiting = await agent.raw('browser_open', args);
+    const grant = f.host.config.grants.find((entry) => entry.id === agent.grant.id)!;
+    const waiting = await seedLegacyApproval(f.host, grant, 'browser_open', args);
     assert.equal(waiting.status, 'awaiting_approval');
     assert.equal(
       f.owner.backend.browsers.live.size,
@@ -325,6 +327,12 @@ test(
     const completed = await agent.raw('browser_open', args);
     assert.equal(completed.id, waiting.id);
     assert.equal(completed.status, 'succeeded');
+    const directAsk = await agent.raw('browser_open', {
+      url: 'http://direct-ask.example.test/',
+      idempotency_key: 'direct-ask-open',
+    });
+    assert.equal(directAsk.status, 'succeeded');
+    assert.equal((await f.call('approvals.list', { project_id: f.project })).length, 0);
     const readOnly = await f.agent(scope.target.id, 'read_only');
     assert.equal((await readOnly.call('browser_tabs')).public_web.can_open, false);
     await assert.rejects(
@@ -334,7 +342,7 @@ test(
       }),
       { code: 'SCOPE_DENIED' },
     );
-    assert.equal(f.owner.backend.browsers.live.size, 1);
+    assert.equal(f.owner.backend.browsers.live.size, 2);
     f.assertNoModel();
   },
 );

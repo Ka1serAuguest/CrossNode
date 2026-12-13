@@ -93,6 +93,9 @@ export class SkillInstalls {
     return this.db.prepare('SELECT id FROM skill_installs ORDER BY rowid DESC LIMIT 100').all()
       .map(row => this.status(String(row.id)));
   }
+  listActive(): SkillInstallJob[] {
+    return [...this.jobs.values()].filter(active).map((job) => structuredClone(job));
+  }
   cancel(id: string, sessionId?: string): SkillInstallJob {
     const job = this.status(id, sessionId);
     if (active(job)) { job.state = 'cancelled'; delete job.auth; this.save(job); }

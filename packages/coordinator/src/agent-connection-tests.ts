@@ -187,6 +187,9 @@ export class AgentConnectionTests {
   get activeCount() {
     return this.live.size;
   }
+  listActive(): AgentConnectionTest[] {
+    return [...this.live.values()].map((test) => ({ ...test.record }));
+  }
   isRuntimeBusy(nodeId: string, provider: string) {
     return [...this.live.values()].some(
       (test) => test.record.node_id === nodeId && test.record.provider === provider,

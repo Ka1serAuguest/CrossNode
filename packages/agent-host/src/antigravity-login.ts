@@ -558,4 +558,10 @@ export class AntigravityLoginSessionManager {
     await Promise.allSettled(ids.map((id) => this.cancel(id)));
     this.sessions.clear();
   }
+
+  listActive(): AntigravityLoginSessionView[] {
+    return [...this.sessions.values()]
+      .filter((session) => !session.settled && !isTerminalState(session.view.state))
+      .map((session) => ({ ...session.view }));
+  }
 }

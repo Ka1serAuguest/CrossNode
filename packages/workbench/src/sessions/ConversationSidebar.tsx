@@ -59,6 +59,7 @@ import type { ConversationSort } from '../lib-conversation-tree.ts';
 /** The sidebar's own empty space, not a row, folder heading or control. */
 const SIDEBAR_BLANK = '.chat-list, .chat-list-top, .chat-list-body, .chat-folder, .chat-folder-body, .chat-conversation-tree, .chat-list-none, .chat-folder-none, .chat-list-divider';
 import { Icon } from '../ui-icons.tsx';
+import { BackgroundTasksIndicator } from '../ui-background-tasks.tsx';
 import { PAGE, PENDING_NEW, actionTarget, mergeConversations, type Conversation, type ConversationEntry } from './session-helpers.tsx';
 
 
@@ -1098,6 +1099,9 @@ export function ConversationsView({
                 }
               />
             ) : null}
+            <div className="chat-empty-bg-bar">
+              <BackgroundTasksIndicator projectId={project.id} />
+            </div>
           </section>
         )}
       </div>

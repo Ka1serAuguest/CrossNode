@@ -20,6 +20,8 @@
           "dashboard.profile_quota",
           "dashboard.capabilities",
           "dashboard.events",
+          "background_tasks.list",
+          "background_tasks.stop",
           "usage.summary",
           "trash.list",
           "trash.count",
@@ -603,6 +605,46 @@
         "project_id",
         "after",
         "limit"
+      ],
+      "additionalProperties": false
+    },
+    "background_tasks.list": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "background_tasks.stop": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "action": {
+          "default": "stop",
+          "type": "string",
+          "enum": [
+            "stop",
+            "pause",
+            "resume"
+          ]
+        },
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "task_id",
+        "action"
       ],
       "additionalProperties": false
     },
