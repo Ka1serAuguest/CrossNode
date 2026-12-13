@@ -109,15 +109,25 @@ mod win {
                             );
                             continue;
                         }
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::AcqRel);
+                            }
+                        }
                         let win = window.clone();
                         let tok = thread_token.clone();
-                        let counter = active_conns.clone();
-                        let _ = std::thread::Builder::new()
+                        let guard = ConnGuard(active_conns.clone());
+                        if std::thread::Builder::new()
                             .name("crossnode-native-com-req".into())
                             .spawn(move || {
+                                let _guard = guard;
                                 handle_bridge_connection(stream, &win, &tok);
-                                counter.fetch_sub(1, Ordering::AcqRel);
-                            });
+                            })
+                            .is_err()
+                        {
+                            // guard dropped on error if moved, wait: if spawn fails, closure is dropped so guard drops automatically.
+                        }
                     }
                 })
                 .map_err(err)?;
@@ -918,6 +928,15 @@ mod win {
         })
     }
 
+    fn wait_with_timeout<T: Send + 'static>(
+        timeout: Duration,
+        rx: oneshot::Receiver<T>,
+    ) -> Option<T> {
+        tauri::async_runtime::block_on(async move {
+            tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok)
+        })
+    }
+
     fn capture_tab_preview(
         window: &WebviewWindow,
         browser_id: String,
@@ -1013,12 +1032,13 @@ mod win {
                 })?;
                 let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
                 let mut current_rx = nav_rx;
+                let mut stale_grace_used = false;
                 loop {
                     let remain = deadline.saturating_duration_since(std::time::Instant::now());
                     if remain.is_zero() {
                         break;
                     }
-                    let _ = tauri::async_runtime::block_on(tokio::time::timeout(remain, current_rx));
+                    let _ = wait_with_timeout(remain, current_rx);
                     if !expect_non_blank {
                         break;
                     }
@@ -1029,7 +1049,10 @@ mod win {
                         return Ok(state);
                     }
                     if !still_loading {
-                        // Give WebView2 a tiny grace window for NavigationStarting of the new URL
+                        if stale_grace_used {
+                            return Ok(state);
+                        }
+                        stale_grace_used = true;
                         let bid2 = browser_id.clone();
                         let next_rx = run_main_async(window, Duration::from_secs(2), move |tx| {
                             let Some(t) = tab(&bid2) else {
@@ -1038,12 +1061,31 @@ mod win {
                             };
                             let _ = tx.send(Ok(t.register_nav_waiter()));
                         })?;
-                        let grace = deadline.saturating_duration_since(std::time::Instant::now()).min(Duration::from_millis(4000));
+                        let grace = deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .min(Duration::from_millis(500));
                         if grace.is_zero() {
                             return Ok(state);
                         }
-                        let _ = tauri::async_runtime::block_on(tokio::time::timeout(grace, next_rx));
-                        return bridge_tab_state(window, browser_id);
+                        if wait_with_timeout(grace, next_rx).is_some() {
+                            let post = bridge_tab_state(window, browser_id.clone())?;
+                            let post_url = post["url"].as_str().unwrap_or("");
+                            if !post_url.is_empty() && post_url != "about:blank" {
+                                return Ok(post);
+                            }
+                            if !post["loading"].as_bool().unwrap_or(false) {
+                                return Ok(post);
+                            }
+                        } else {
+                            let post = bridge_tab_state(window, browser_id.clone())?;
+                            let post_url = post["url"].as_str().unwrap_or("");
+                            if !post_url.is_empty() && post_url != "about:blank" {
+                                return Ok(post);
+                            }
+                            if !post["loading"].as_bool().unwrap_or(false) {
+                                return Ok(post);
+                            }
+                        }
                     }
                     let bid2 = browser_id.clone();
                     current_rx = run_main_async(window, Duration::from_secs(2), move |tx| {
@@ -1116,10 +1158,7 @@ mod win {
                     let _ = tx.send(out);
                 })?;
                 if let Some(rx) = maybe_rx {
-                    let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                        Duration::from_millis(wait_ms),
-                        rx,
-                    ));
+                    let _ = wait_with_timeout(Duration::from_millis(wait_ms), rx);
                 }
                 bridge_tab_state(window, browser_id)
             }

@@ -324,3 +324,149 @@ test('non-overlapping inline listboxes (e.g. turn-nav-bar-list) do not occlude t
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
   }), slot), true);
 });
+
+test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and manages cookies without CDP',
+  { skip: process.platform !== 'win32' || !existsSync(desktop), timeout: 60000 }, async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'embedded-native-com-'));
+    const oldRoot = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+    await mkdir('.crossnode', { recursive: true });
+    const stage = await mkdtemp(path.resolve('.crossnode', 'embedded-native-com-test-'));
+    const fixture = await createFixture(path.join(root, 'fixture'));
+    const host = await Host.open(fixture.config);
+    const db = new DatabaseSync(':memory:');
+    const browsers = new Browsers(new Artifacts(db), db, root);
+    const project_id = host.config.workspace.id;
+    const target = { kind: 'conversation' as const, id: 'native-com-chat' };
+    const profile_id = browsers.profiles.ensureProjectProfile(project_id).id;
+    type NativeComReady = { bridge_mode: 'native_com'; native_url: string; target_hint: string };
+    const ready = deferred<NativeComReady>();
+    const runCookies = deferred<void>();
+    const cookieResult = deferred<{
+      imp: { imported: number; skipped: number; domains: string[] };
+      listed: { total_cookies: number; domains: Array<{ domain: string; count: number }> };
+      cleared: { deleted: number };
+    }>();
+    const finish = deferred<void>();
+    const nonce = randomUUID();
+    const shell = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks).toString();
+      if (req.url === '/' + nonce) {
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<script>(' + (async function() {
+          const bridge = (window as unknown as { crossnodeDesktop: {
+            embeddedBrowser: EmbeddedBrowser; windowControls: { close(): Promise<void> };
+          } }).crossnodeDesktop;
+          try {
+            const prepared = await (await fetch(location.pathname + '/prepare')).json();
+            const bounds = { x: 10, y: 10, width: 640, height: 420 };
+            const ensured = await bridge.embeddedBrowser.ensure({ ...prepared, bounds });
+            await bridge.embeddedBrowser.setBounds(prepared.browser_id, bounds, true);
+            await fetch(location.pathname + '/ready', { method: 'POST', body: JSON.stringify(ensured) });
+            const imp = await bridge.embeddedBrowser.importCookies!(prepared.browser_id, [
+              { name: 'cn_test', value: 'v1', domain: '.fixture.invalid', path: '/', secure: true, same_site: 'lax' },
+            ]);
+            const listed = await bridge.embeddedBrowser.listCookies!(prepared.browser_id);
+            const cleared = await bridge.embeddedBrowser.clearCookies!(prepared.browser_id, 'fixture.invalid');
+            await fetch(location.pathname + '/cookies', { method: 'POST', body: JSON.stringify({ imp, listed, cleared }) });
+          } catch (error) {
+            await fetch(location.pathname + '/error', { method: 'POST', body: String(error) });
+          } finally {
+            await bridge.windowControls.close();
+          }
+        }).toString() + ')()</script>');
+        return;
+      }
+      if (req.url === '/' + nonce + '/root') {
+        process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = body;
+      } else if (req.url === '/' + nonce + '/prepare') {
+        const prepared = await browsers.prepareNative(host, target, 'native-tab-1', profile_id, 'native_com');
+        assert.equal(prepared.bridge_mode, 'native_com');
+        assert.equal(prepared.proxy_url, null);
+        res.end(JSON.stringify(prepared));
+        return;
+      } else if (req.url === '/' + nonce + '/ready') {
+        ready.resolve(JSON.parse(body));
+        await runCookies.promise;
+      } else if (req.url === '/' + nonce + '/cookies') {
+        cookieResult.resolve(JSON.parse(body));
+        await finish.promise;
+      } else if (req.url === '/' + nonce + '/error') {
+        ready.reject(new Error(body));
+      }
+      res.end();
+    });
+    await new Promise<void>(resolve => shell.listen(0, '127.0.0.1', resolve));
+    const endpoint = 'http://127.0.0.1:' + (shell.address() as net.AddressInfo).port + '/' + nonce;
+    const entry = path.join(stage, 'fixture-native-com.mjs');
+    await writeFile(entry, [
+      'const desktop_launch = ' + JSON.stringify(endpoint),
+      'await fetch(desktop_launch + "/root", { method: "POST", body: process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT })',
+      'console.log(JSON.stringify({ desktop_launch }))',
+      'process.stdin.on("data", () => process.exit(0))',
+      'process.stdin.on("end", () => process.exit(0))',
+    ].join('\n'));
+    const child = spawn(desktop, ['--native-browser-test', '--config', entry, '--host-entry', entry], { windowsHide: true });
+    const exited = once(child, 'exit');
+    void exited.then(() => ready.reject(new Error('Desktop native_com fixture exited before binding.')));
+    t.after(async () => {
+      const profileRoot = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+      if (oldRoot === undefined) delete process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+      else process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = oldRoot;
+      await browsers.closeAll().catch(() => {});
+      runCookies.resolve();
+      finish.resolve();
+      const timer = setTimeout(() => child.kill(), 5000);
+      await exited.catch(() => {});
+      clearTimeout(timer);
+      shell.close();
+      await host.close();
+      db.close();
+      await rm(root, { recursive: true, force: true, maxRetries: 5 });
+      await rm(stage, { recursive: true, force: true });
+      if (profileRoot && path.dirname(path.dirname(profileRoot)) === path.resolve('.crossnode') &&
+          /^native-browser-test-[a-f0-9]{32}$/.test(path.basename(path.dirname(profileRoot))))
+        await rm(path.dirname(profileRoot), { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+    });
+
+    const ensured = await ready.promise;
+    assert.equal(ensured.bridge_mode, 'native_com');
+    assert.match(ensured.native_url, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.equal(ensured.target_hint, 'native-tab-1');
+
+    // Exercises /v1/state + /v1/navigate (wait_with_timeout inside Tokio runtime) end-to-end.
+    await browsers.create(host, {
+      id: 'native-tab-1',
+      url: 'https://fixture.invalid/',
+      channel: 'msedge',
+      width: 640,
+      height: 420,
+      navigation_mode: 'public_web',
+      profile_id,
+      native: ensured,
+      native_target: { project_id, target },
+      initial_snapshot: false,
+    });
+    assert.equal(browsers.list(host)[0]?.presentation, 'native');
+    const actor = { session_id: 'native-com-agent' };
+    const evalRes = await browsers.evaluate(host, 'native-tab-1', {
+      expression: '({ webdriver: navigator.webdriver, tauri: "__TAURI_INTERNALS__" in window })',
+    }, actor);
+    assert.deepEqual(evalRes.value, { webdriver: false, tauri: false });
+
+    const shot = await browsers.screenshot(host, 'native-tab-1', actor, { format: 'auto' });
+    assert.ok(shot.bytes > 0);
+    assert.ok(shot.mime_type === 'image/png' || shot.mime_type === 'image/jpeg');
+
+    // Exercises /v1/nav reload (wait_with_timeout inside Tokio runtime) end-to-end.
+    await browsers.navigate(host, 'native-tab-1', 'reload', {}, actor);
+
+    runCookies.resolve();
+    const cookies = await cookieResult.promise;
+    assert.equal(cookies.imp.imported, 1);
+    assert.ok(cookies.listed.domains.some(d => d.domain === 'fixture.invalid' && d.count >= 1));
+    assert.ok(cookies.cleared.deleted >= 1);
+
+    await browsers.close(host, 'native-tab-1');
+  });
