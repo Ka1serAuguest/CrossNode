@@ -1,40 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { mutate, newId, read } from './lib-api.ts';
+import { useEffect, useRef, useState } from 'react';
+import { client, mutate, read, toApiError, type Data } from './lib-api.ts';
 import { useLiveResource } from './lib-live-resource.ts';
 import { t as tr, useLocale } from './lib-i18n.ts';
 import { Button, ErrorNote, useAction } from './ui-kit.tsx';
-import { LiveBrowser } from './ui-browser-live.tsx';
+import type { TaskBrowserBase } from './ui-browser-live.tsx';
 import {
-  WEB_AI_SITES,
-  describeAttention,
-  extractSendConfirmation,
-  formatProfileBytes,
-  parseCenterStagePreference,
-  resolveSplitTabs,
-  matchesWebAiSite,
-  isWebAiHubTab,
-  toggleSplitTab,
-  webAiAppWindow,
-  webAiHubOpenParams,
-  webAiSiteStatus,
-  type CenterStagePreference,
-  type WebAiSite,
+  WEB_AI_SITES, describeAttention, extractSendConfirmation, formatProfileBytes,
+  isWebAiHubTab, matchesWebAiSite, mergeCustomWebAiSites, normalizeCustomWebAiSite,
+  parseCenterStagePreference, webAiAppWindow, webAiHubOpenParams, type WebAiSite,
 } from './lib-center-stage.ts';
 import './styles-center-stage.css';
 
-type TabLike = {
-  browser_id: string;
-  profile_name?: string | null;
-  persistent?: boolean;
-  url?: string | null;
-  status?: string | null;
-  active?: boolean;
-  title?: string | null;
-  source?: string | null;
-  attention?: unknown;
-  human_attention_required?: boolean;
-  state?: unknown;
-};
+type BrowserList = Data<'task_browsers.list'>;
+type BrowserTab = BrowserList['tabs'][number];
 
 type RecipeEntry = {
   site: string;
@@ -61,85 +39,70 @@ type ProfileStatus = {
 
 const RECIPE_FIELDS = ['editor', 'send', 'stop', 'response', 'upload'] as const;
 
-/** A stable empty list keeps the derived tab identities from changing on every render. */
-const NO_TABS: TabLike[] = [];
+// Optional on older coordinators. Keep this one procedure outside the durable intent queue.
+type LoginRpc = (method: 'task_browsers.open_interactive_login', params: { project_id: string; id: string }) => Promise<unknown>;
+const rpc = client.call.bind(client) as unknown as LoginRpc;
 
-function preferenceKey(projectId: string, conversationId: string) {
-  return `crossnode.center-stage.v1.${projectId}.${conversationId}`;
-}
-
-/**
- * Center Stage: the Web AI hub shortcuts, a keep-alive monitor for the conversation's browser
- * tabs (single or split), the Set-of-Mark switch, the hot-editable Web AI recipes and the manual
- * gate for high-risk sends. Everything is driven by the task-browser procedures, so it never
- * guesses state the backend does not report.
- */
-export function CenterStagePanel({
-  projectId,
-  conversationId,
-  readOnly = false,
+export function BrowserSiteBar({
+  base, list, tabs, current, onSelect, onOpen, onReload, readOnly, onToggleUrl, urlOpen,
 }: {
-  projectId: string;
-  conversationId: string;
-  readOnly?: boolean;
+  base: TaskBrowserBase;
+  list: BrowserList | null;
+  tabs: BrowserTab[];
+  current?: BrowserTab;
+  onSelect: (id: string) => void;
+  onOpen: (site: WebAiSite) => void;
+  onReload: () => void;
+  readOnly: boolean;
+  onToggleUrl: () => void;
+  urlOpen: boolean;
 }) {
   useLocale();
-  const base = useMemo(
-    () => ({ project_id: projectId, target: { kind: 'conversation' as const, id: conversationId } }),
-    [projectId, conversationId],
-  );
-  const storageKey = preferenceKey(projectId, conversationId);
-  const [prefs, setPrefs] = useState<CenterStagePreference>(() =>
-    parseCenterStagePreference(
-      typeof localStorage === 'undefined' ? null : localStorage.getItem(storageKey),
-    ),
-  );
-  const [splitTabs, setSplitTabs] = useState<string[]>([]);
-  const [focusedTab, setFocusedTab] = useState<string | null>(null);
-  const [pendingUrls, setPendingUrls] = useState<string[]>([]);
+  const projectId = base.project_id;
+  const storageKey = 'crossnode.center-stage.v1.' + projectId + '.' + base.target.id;
+  const [prefs, setPrefs] = useState(() => {
+    try { return parseCenterStagePreference(localStorage.getItem(storageKey)); }
+    catch { return parseCenterStagePreference(null); }
+  });
+  const [menu, setMenu] = useState<'settings' | 'add' | null>(null);
+  const [url, setUrl] = useState('');
+  const [label, setLabel] = useState('');
+  const [loginHint, setLoginHint] = useState('');
+  const root = useRef<HTMLDivElement>(null);
   const [recipeSite, setRecipeSite] = useState<'grokbot' | 'chatgpt' | 'gemini' | 'flow'>('grokbot');
   const [recipesOpen, setRecipesOpen] = useState(false);
-  /** Which app window has its `URL` pill open; one at a time keeps the stage uncluttered. */
-  const [urlPeekId, setUrlPeekId] = useState<string | null>(null);
   const action = useAction();
-
+  const busy = Boolean(action.busy);
+  const appMode = list?.app_mode ?? true;
+  const somOn = Boolean(list?.som_annotate_default);
   useEffect(() => {
-    setPrefs(
-      parseCenterStagePreference(
-        typeof localStorage === 'undefined' ? null : localStorage.getItem(storageKey),
-      ),
-    );
-    setSplitTabs([]);
-    setFocusedTab(null);
-  }, [storageKey]);
+    if (!menu) return;
+    const outside = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setMenu(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { setMenu(null); event.stopPropagation(); }
+    };
+    document.addEventListener('pointerdown', outside);
+    document.addEventListener('keydown', escape, true);
+    return () => {
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape, true);
+    };
+  }, [menu]);
 
-  const savePrefs = useCallback(
-    (next: CenterStagePreference) => {
-      setPrefs(next);
-      try {
-        localStorage.setItem(storageKey, JSON.stringify(next));
-      } catch {
-        /* Private mode or quota: the preference still applies to this session. */
-      }
-    },
-    [storageKey],
-  );
-
-  const list = useLiveResource('center-stage-tabs:' + projectId + ':' + conversationId, (signal) =>
-    read('task_browsers.list', base, signal),
-  );
-  const recipes = useLiveResource('center-stage-recipes:' + projectId + ':' + conversationId, (signal) =>
+  const saveSites = (customSites: WebAiSite[]) => {
+    const next = { ...prefs, customSites };
+    setPrefs(next);
+    try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Session only. */ }
+  };
+  const custom = normalizeCustomWebAiSite({ url, label });
+  const recipes = useLiveResource('browser-recipes:' + storageKey, (signal) =>
     read('task_browsers.web_ai_recipes.list', base, signal),
   );
-  const profile = useLiveResource('center-stage-profile:' + projectId + ':' + conversationId, (signal) =>
+  const profile = useLiveResource('browser-profile:' + storageKey, (signal) =>
     read('task_browsers.web_ai_profile.status', base, signal),
   );
-
-  const tabs = (list.data?.tabs ?? NO_TABS) as unknown as TabLike[];
-  const openTabs = useMemo(() => tabs.filter((tab) => tab.active !== false), [tabs]);
-  const activeIds = useMemo(() => openTabs.map((tab) => tab.browser_id), [openTabs]);
-  const appMode = list.data?.app_mode ?? true;
-  const somOn = Boolean((list.data as { som_annotate_default?: boolean } | undefined)?.som_annotate_default);
   const recipesData = recipes.data as { recipes?: RecipeEntry[] } | undefined;
   const recipeEntries = recipesData?.recipes ?? [];
   const currentRecipe = recipeEntries.find((entry) => entry.site === recipeSite);
@@ -159,69 +122,29 @@ export function CenterStagePanel({
     // Only re-seed the form when the selected site or the backend recipe changes.
   }, [recipeSite, recipesData]);
 
-  useEffect(() => {
-    setSplitTabs((current) => resolveSplitTabs(current, activeIds));
-    setFocusedTab((current) => (current && activeIds.includes(current) ? current : activeIds[0] ?? null));
-  }, [activeIds]);
-
   const run = (name: string, fn: () => Promise<unknown>) =>
     void action.run(name, async () => {
       await fn();
-      list.reload(true);
-      recipes.reload(true);
-      profile.reload(true);
+      onReload();
+      if (name === 'recipe') recipes.reload(true);
+      if (name === 'reset-profile') profile.reload(true);
     });
 
   const openSite = (site: WebAiSite) => {
-    const existing = openTabs.find(tab => matchesWebAiSite(site, tab.url) && isWebAiHubTab(tab, new Set(hubProfile?.profile_id ? [hubProfile.profile_id] : [])));
-    if (existing) {
-      setFocusedTab(existing.browser_id);
-      setSplitTabs(ids => ids.includes(existing.browser_id) ? ids : [...ids, existing.browser_id].slice(-4));
-      return;
-    }
-    const hub = webAiHubOpenParams(site);
-    setPendingUrls((current) => [...current, site.url]);
-    const id = newId('task-browser');
-    run('open:' + site.id, async () => {
-      try {
-        await mutate(
-          'task_browsers.open',
-          {
-            ...base,
-            id,
-            url: site.url,
-            ...(hub ?? {}),
-          },
-          tr(`打开 ${site.label}`, `Open ${site.label}`),
-          { project_id: projectId },
-        );
-        setFocusedTab(id);
-        setSplitTabs(ids => [...ids, id].slice(-4));
-      } finally {
-        setPendingUrls((current) => current.filter((url) => url !== site.url));
-      }
-    });
+    const known = new Set(hubProfile?.profile_id ? [hubProfile.profile_id] : []);
+    const existing = tabs.find(tab => webAiHubOpenParams(site)
+      ? matchesWebAiSite(site, tab.url) && isWebAiHubTab(tab, known)
+      : tab.url === site.url);
+    if (existing) onSelect(existing.browser_id);
+    else onOpen(site);
   };
 
   const toggleSom = (next: boolean, app = appMode) => {
-    const current = list.data as
-      | { auto_open?: boolean; service_ids?: string[]; web_enabled?: boolean }
-      | undefined;
-    run('som', () =>
-      mutate(
-        'task_browsers.configure',
-        {
-          ...base,
-          enabled: current?.auto_open ?? true,
-          service_ids: current?.service_ids ?? [],
-          ...(current?.web_enabled === undefined ? {} : { web_enabled: current.web_enabled }),
-          app_mode: app,
-          som_annotate_default: next,
-        },
-        tr('切换角标标注', 'Toggle Set-of-Mark annotation'),
-        { project_id: projectId },
-      ),
-    );
+    if (!list) return;
+    run('som', () => mutate('task_browsers.configure', {
+      ...base, enabled: list.auto_open, service_ids: list.service_ids, web_enabled: list.web_enabled,
+      app_mode: app, som_annotate_default: next,
+    }, tr('浏览器设置', 'Browser settings'), { project_id: projectId }));
   };
 
   const saveRecipe = (reset = false) => {
@@ -263,273 +186,79 @@ export function CenterStagePanel({
       ),
     );
 
-  const focusedTabView = openTabs.find((tab) => tab.browser_id === focusedTab) ?? null;
-  const gatePending = openTabs.some((tab) => extractSendConfirmation(tab.attention) !== null);
-  /** App Mode plus at least one hub tab: the stage collapses into desktop-app windows. */
-  const appShell = appMode && openTabs.some((tab) => webAiAppWindow(tab.url) !== null);
-
-  const monitored = prefs.layout === 'split'
-    ? splitTabs
-    : focusedTab && activeIds.includes(focusedTab)
-      ? [focusedTab]
-      : activeIds.slice(0, 1);
-  const busy = !!action.busy;
-
+  const login = (id: string) => {
+    setMenu(null);
+    setLoginHint('');
+    void action.run('login', async () => {
+      try {
+        await rpc('task_browsers.open_interactive_login', { project_id: projectId, id });
+        onReload();
+      } catch (error) {
+        const failure = toApiError(error);
+        setLoginHint(tr('无法打开独立窗口，请在当前页面登录。', 'Window unavailable. Sign in on the current page.') + ' ' + failure.message);
+      }
+    });
+  };
+  const loginButton = (id?: string) => (
+    <Button small variant="quiet" icon="external" disabled={!id || readOnly || busy}
+      onClick={() => id && login(id)}>{tr('独立窗口登录', 'Sign in in visible window')}</Button>
+  );
+  const gates = tabs.flatMap(tab => {
+    const gate = extractSendConfirmation(tab.attention);
+    return gate ? [{ tab, gate }] : [];
+  });
+  const attention = current?.attention;
+  const reason = attention && typeof attention === 'object' && 'reason' in attention ? String(attention.reason) : '';
+  const needsLogin = current && !extractSendConfirmation(attention) && (reason || ('human_attention_required' in current && current.human_attention_required === true));
   return (
-    <section className="center-stage" aria-label={tr('浏览器舞台', 'Browser stage')}>
-      <header className="center-stage-head">
-        <span className="center-stage-title">{tr('浏览器舞台', 'Browser stage')}</span>
-        <div className="center-stage-head-tools">
-          <button
-            type="button"
-            className="center-stage-chip"
-            data-active={prefs.layout === 'split' || undefined}
-            disabled={readOnly}
-            onClick={() =>
-              savePrefs({ ...prefs, layout: prefs.layout === 'split' ? 'focus' : 'split' })
-            }
-          >
-            {prefs.layout === 'split' ? tr('分屏监视', 'Split monitor') : tr('单屏监视', 'Single monitor')}
-          </button>
-          <button type="button" className="center-stage-chip" role="switch" aria-checked={appMode}
-            data-active={appMode || undefined} disabled={readOnly || busy || !list.data}
-            onClick={() => toggleSom(somOn, !appMode)}>{tr('应用模式', 'App mode')}</button>
-          <button
-            type="button"
-            className="center-stage-chip"
-            role="switch"
-            aria-checked={somOn}
-            data-active={somOn || undefined}
-            data-testid="center-stage-som"
-            disabled={readOnly || busy}
-            onClick={() => toggleSom(!somOn)}
-          >
-            {tr('角标标注', 'Set-of-Mark')}
-            <span className="center-stage-switch" aria-hidden="true" data-on={somOn ? '1' : '0'} />
-          </button>
+    <div className="browser-sites" ref={root}>
+      <div className="browser-sites-bar">
+        <div className="browser-sites-list" role="group" aria-label={tr('固定站点', 'Pinned sites')}>
+          {[WEB_AI_SITES[1]!, WEB_AI_SITES[0]!, ...WEB_AI_SITES.slice(2), ...prefs.customSites].map(site =>
+            <button key={site.id} type="button" title={site.url} disabled={readOnly || busy}
+              aria-pressed={matchesWebAiSite(site, current?.url)} onClick={() => openSite(site)}>
+              <i aria-hidden="true" />{webAiAppWindow(site.url)?.appName ?? site.label}
+            </button>)}
         </div>
-      </header>
-
-      {appShell ? (
-        <div className="center-stage-apps" role="group" aria-label={tr('Web AI 应用', 'Web AI apps')}>
-          {WEB_AI_SITES.map((site) => {
-            const status = webAiSiteStatus(site, {
-              tabs: tabs as unknown as Parameters<typeof webAiSiteStatus>[1]['tabs'],
-              pendingUrls,
-            });
-            const appName = webAiAppWindow(site.url)?.appName ?? site.label;
-            const active = focusedTabView ? matchesWebAiSite(site, focusedTabView.url) : false;
-            return (
-              <button
-                key={site.id}
-                type="button"
-                className="center-stage-app"
-                data-status={status}
-                data-active={active || undefined}
-                disabled={readOnly || busy}
-                title={site.hint}
-                onClick={() => openSite(site)}
-              >
-                <span className="center-stage-app-glyph" aria-hidden="true">{appName.slice(0, 1)}</span>
-                <span className="center-stage-app-name">{appName}</span>
-              </button>
-            );
-          })}
-        </div>
-      ) : (
-      <div className="center-stage-hub" role="group" aria-label={tr('Web AI 站点', 'Web AI sites')}>
-        {WEB_AI_SITES.map((site) => {
-          const status = webAiSiteStatus(site, {
-            tabs: tabs as unknown as Parameters<typeof webAiSiteStatus>[1]['tabs'],
-            pendingUrls,
-          });
-          return (
-            <button
-              key={site.id}
-              type="button"
-              className="center-stage-site"
-              data-status={status}
-              disabled={readOnly || busy}
-              title={site.hint}
-              onClick={() => openSite(site)}
-            >
-              <span className="center-stage-site-dot" aria-hidden="true" />
-              <span className="center-stage-site-label">{site.label}</span>
-              <span className="center-stage-site-status">
-                {status === 'live'
-                  ? tr('已打开', 'Open')
-                  : status === 'opening'
-                    ? tr('打开中…', 'Opening…')
-                    : status === 'attention'
-                      ? tr('需人工', 'Needs you')
-                      : tr('未打开', 'Closed')}
-              </span>
-            </button>
-          );
-        })}
+        <button type="button" aria-label={tr('固定自定义站点', 'Pin custom site')} aria-expanded={menu === 'add'}
+          onClick={() => setMenu(menu === 'add' ? null : 'add')}>＋</button>
+        {appMode && webAiAppWindow(current?.url) && <button type="button" aria-pressed={urlOpen} onClick={onToggleUrl}>URL</button>}
+        <button type="button" className="browser-sites-more" data-pending={gates.length > 0 || undefined}
+          aria-label={tr('浏览器设置', 'Browser settings')} aria-expanded={menu === 'settings'}
+          onClick={() => setMenu(menu === 'settings' ? null : 'settings')}>•••</button>
       </div>
-      )}
-
-      {openTabs.map((tab) => {
-        const confirmation = extractSendConfirmation(tab.attention);
-        const reason =
-          confirmation
-            ? null
-            : typeof tab.attention === 'object' && tab.attention
-              ? String((tab.attention as { reason?: unknown }).reason ?? '')
-              : '';
-        if (!confirmation && !reason && tab.human_attention_required !== true) return null;
-        return (
-          <div className="center-stage-attention" key={'attention:' + tab.browser_id} role="status">
-            <span className="center-stage-attention-text">
-              {confirmation
-                ? tr('高风险发送待人工确认', 'High-risk send needs your confirmation')
-                : describeAttention(reason || null)}
-            </span>
-            {confirmation ? (
-              <span className="center-stage-attention-actions">
-                <Button
-                  small
-                  variant="primary"
-                  disabled={readOnly || busy}
-                  onClick={() => confirmSend(tab.browser_id, confirmation.confirmationId, 'approve')}
-                >
-                  {tr('放行', 'Approve')}
-                </Button>
-                <Button
-                  small
-                  disabled={readOnly || busy}
-                  onClick={() => confirmSend(tab.browser_id, confirmation.confirmationId, 'reject')}
-                >
-                  {tr('拒绝', 'Reject')}
-                </Button>
-              </span>
-            ) : null}
-            {confirmation?.promptPreview ? (
-              <span className="center-stage-attention-preview">{confirmation.promptPreview}</span>
-            ) : null}
-          </div>
-        );
-      })}
-
-      {prefs.layout === 'split' && openTabs.length > 1 ? (
-        <div className="center-stage-tabbar" role="group" aria-label={tr('监视标签', 'Monitored tabs')}>
-          {openTabs.map((tab) => (
-            <button
-              key={tab.browser_id}
-              type="button"
-              className="center-stage-tab"
-              data-active={splitTabs.includes(tab.browser_id) || undefined}
-              onClick={() => setSplitTabs((current) => toggleSplitTab(current, tab.browser_id, activeIds, 4))}
-            >
-              {tab.title || tab.url || tab.browser_id}
-            </button>
-          ))}
-        </div>
-      ) : null}
-
-      <div className="center-stage-monitor" data-layout={prefs.layout} data-count={monitored.length}>
-        {monitored.length === 0 ? (
-          <p className="center-stage-empty">
-            {tr('还没有打开的标签。点上面的站点即可在登录态下打开。', 'No tab is open yet. Pick a site above to open it signed in.')}
-          </p>
-        ) : (
-          monitored.map((id) => {
-            const tab = openTabs.find((item) => item.browser_id === id);
-            if (!tab) return null;
-            const app = appMode ? webAiAppWindow(tab.url) : null;
-            const urlOpen = urlPeekId === id;
-            return (
-              <div
-                className="center-stage-cell"
-                key={id}
-                data-focused={focusedTab === id || undefined}
-                data-app-window={app ? 'true' : undefined}
-                onFocus={() => setFocusedTab(id)}
-              >
-                {app ? (
-                  <div
-                    className="center-stage-appbar"
-                    role="toolbar"
-                    aria-label={tr(`${app.appName} 应用窗口`, `${app.appName} app window`)}
-                  >
-                    <span className="center-stage-appbar-id">
-                      <span className="center-stage-appbar-dot" aria-hidden="true" />
-                      <span className="center-stage-appbar-name">{app.appName}</span>
-                    </span>
-                    <span className="center-stage-appbar-tools">
-                      <button
-                        type="button"
-                        className="center-stage-pill"
-                        role="switch"
-                        aria-checked={appMode}
-                        data-active={appMode || undefined}
-                        disabled={readOnly || busy || !list.data}
-                        onClick={() => toggleSom(somOn, !appMode)}
-                      >
-                        {tr('应用模式', 'App mode')}
-                      </button>
-                      <button
-                        type="button"
-                        className="center-stage-pill"
-                        role="switch"
-                        aria-checked={somOn}
-                        data-active={somOn || undefined}
-                        disabled={readOnly || busy}
-                        onClick={() => toggleSom(!somOn)}
-                      >
-                        {tr('角标', 'SoM')}
-                      </button>
-                      <span
-                        className="center-stage-pill"
-                        data-tone="gate"
-                        data-pending={gatePending || undefined}
-                        title={
-                          gatePending
-                            ? tr('有高风险发送待人工确认', 'A high-risk send is waiting for you')
-                            : tr('发送闸门空闲', 'Send gate is idle')
-                        }
-                      >
-                        {tr('发送闸门', 'Send gate')}
-                      </span>
-                      <button
-                        type="button"
-                        className="center-stage-pill"
-                        aria-expanded={recipesOpen}
-                        data-active={recipesOpen || undefined}
-                        onClick={() => setRecipesOpen((value) => !value)}
-                      >
-                        {tr('配方', 'Recipe')}
-                      </button>
-                      <button
-                        type="button"
-                        className="center-stage-pill"
-                        data-quiet="true"
-                        aria-pressed={urlOpen}
-                        title={tr('展开地址栏查看或编辑原始 URL', 'Expand the address bar to inspect or edit the raw URL')}
-                        onClick={() => setUrlPeekId((current) => (current === id ? null : id))}
-                      >
-                        URL
-                      </button>
-                    </span>
-                  </div>
-                ) : null}
-                <LiveBrowser
-                  base={base}
-                  browserId={id}
-                  stageAppMode={appMode}
-                  appWindow={Boolean(app)}
-                  appUrlOpen={urlOpen}
-                  initialState={(tab.state ?? null) as never}
-                  active={tab.active !== false}
-                  source={(tab.source as 'web' | 'service' | 'local' | undefined) ?? 'web'}
-                />
-              </div>
-            );
-          })
-        )}
-      </div>
-
+      {needsLogin && <div className="browser-attention" role="status">
+        <span>{tr(describeAttention(reason), 'Sign in or complete verification.')}</span>
+        {loginButton(current.browser_id)}
+      </div>}
+      {loginHint && <div className="browser-attention" role="status">{loginHint}
+        <Button small variant="quiet" onClick={() => setLoginHint('')}>{tr('关闭', 'Dismiss')}</Button>
+      </div>}
+      <ErrorNote error={action.error} onDismiss={action.clear}/>
+      {menu === 'add' && <form className="browser-site-menu" onSubmit={event => {
+        event.preventDefault();
+        if (!custom) return;
+        saveSites(mergeCustomWebAiSites(prefs.customSites, custom));
+        setMenu(null); setLabel(''); setUrl('');
+      }}>
+        <input autoFocus className="input" placeholder="https://" aria-label={tr('站点地址', 'Site URL')} value={url} onChange={event => setUrl(event.currentTarget.value)}/>
+        <input className="input" placeholder={tr('名称（可选）', 'Name (optional)')} value={label} onChange={event => setLabel(event.currentTarget.value)}/>
+        <Button type="submit" small disabled={!custom}>{tr('固定站点', 'Pin site')}</Button>
+        {prefs.customSites.map(site => <Button key={site.id} small variant="quiet"
+          onClick={() => saveSites(prefs.customSites.filter(item => item.id !== site.id))}>× {site.label}</Button>)}
+      </form>}
+      {menu === 'settings' && <div className="browser-site-menu">
+        {loginButton(current?.browser_id)}
+        <label><input type="checkbox" checked={somOn} disabled={readOnly || busy || !list}
+          onChange={() => toggleSom(!somOn)} />{tr('角标标注 · SoM', 'Set-of-Mark overlay')}</label>
+        <label><input type="checkbox" checked={appMode} disabled={readOnly || busy || !list}
+          onChange={() => toggleSom(somOn, !appMode)} />{tr('应用模式 · 精简地址栏', 'App mode · compact header')}</label>
+        <span data-tone="gate">{tr('GrokBot 发送确认', 'GrokBot send gate')} · {gates.length || tr('无待确认', 'Idle')}</span>
+        {gates.map(({ tab, gate }) => <div key={gate.confirmationId}>
+          <p>{tab.title || tab.url} · {gate.summary} {gate.promptPreview}</p>
+          <Button small disabled={readOnly || busy} onClick={() => confirmSend(tab.browser_id, gate.confirmationId, 'approve')}>{tr('放行', 'Approve')}</Button>
+          <Button small disabled={readOnly || busy} onClick={() => confirmSend(tab.browser_id, gate.confirmationId, 'reject')}>{tr('拒绝', 'Reject')}</Button>
+        </div>)}
       <div className="center-stage-recipes">
         <button
           type="button"
@@ -537,7 +266,7 @@ export function CenterStagePanel({
           aria-expanded={recipesOpen}
           onClick={() => setRecipesOpen((value) => !value)}
         >
-          {tr('站点配方（热编辑）', 'Site recipes (hot edit)')}
+          {tr('站点配方', 'Site recipes')}
         </button>
         {recipesOpen ? (
           <div className="center-stage-recipes-body">
@@ -601,7 +330,8 @@ export function CenterStagePanel({
           {tr('重置登录', 'Reset login')}
         </Button>
       </footer>
-      <ErrorNote error={action.error ?? list.error ?? recipes.error ?? profile.error} />
-    </section>
+        <ErrorNote error={recipes.error ?? profile.error} />
+      </div>}
+    </div>
   );
 }

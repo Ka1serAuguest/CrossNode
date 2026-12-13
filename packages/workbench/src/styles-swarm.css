@@ -1236,112 +1236,50 @@ button.swarm-card { cursor: pointer; }
   opacity: 1;
 }
 
-.swarm-orch { display: grid; gap: 10px; }
-.swarm-orch-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
+.swarm-orch { min-width: 0; container-type: inline-size; }
+.swarm-orch .swarm-graph-head { gap: 6px; flex-wrap: wrap; }
+.swarm-orch .swarm-seg { flex: none; }
+.swarm-orch .swarm-seg button { padding-inline: 10px; }
+.swarm-orch-select, .swarm-orch-links select {
+  width: 66px; margin-left: auto; height: 28px; padding: 0 5px;
+  border: 0; border-radius: 6px; color: var(--ink-2); background: var(--paper);
+  cursor: pointer; font: 500 12px/1.4 var(--sans);
 }
-.swarm-orch-select { min-width: 132px; }
-/* The unified Select is full-width by default; the toolbar keeps it to its content. */
-.swarm-orch-toolbar .swarm-orch-select { flex: 0 1 auto; width: auto; max-width: 260px; }
-.swarm-orch-zoom { display: inline-flex; align-items: center; gap: 2px; }
-.swarm-orch-canvas {
-  height: 520px;
-  min-height: 440px;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--paper);
-  cursor: grab;
-  touch-action: none;
-  user-select: none;
-  -webkit-user-select: none;
+.swarm-orch-select:hover, .swarm-orch-links select:hover { background: var(--hover); }
+.swarm-orch-scroll { overflow-x: auto; scrollbar-width: thin; }
+.swarm-orch-canvas { min-height: 0; user-select: none; }
+.swarm-orch-edge { cursor: pointer; pointer-events: auto; outline: none; }
+.swarm-graph .swarm-orch-edge-hit { stroke: transparent; stroke-width: 16; pointer-events: stroke; }
+.swarm-graph .swarm-orch-edge-line { stroke-width: 1.4; stroke: color-mix(in srgb, var(--ink-3) 38%, var(--paper)); }
+.swarm-orch-edge[data-kind='review'] .swarm-orch-edge-line,
+.swarm-orch-edge[data-kind='report'] .swarm-orch-edge-line { stroke-dasharray: 3 3; }
+.swarm-orch-edge:is(:hover,:focus-visible,[data-selected]) .swarm-orch-edge-line { stroke: var(--persimmon); }
+.swarm-orch-pill rect { fill: var(--paper); stroke: var(--line); }
+.swarm-orch-pill text { fill: var(--ink-2); font: 10px var(--sans); }
+.swarm-orch-edge[data-kind=supervise]:not(:hover,:focus-visible,[data-selected]) .swarm-orch-pill { visibility: hidden; }
+.swarm-orch-node { position: absolute; transform: translateX(-50%); text-align: center; width: 104px; }
+.swarm-orch-node .swarm-node {
+  position: static; transform: none; margin: auto; padding: 0; gap: 3px;
+  background: none; border: 0; touch-action: none; cursor: grab;
 }
-.swarm-orch-canvas:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--persimmon) 55%, transparent);
-  outline-offset: 1px;
+.swarm-orch-node .swarm-figure { pointer-events: none; border-radius: 50%; }
+.swarm-orch-node:is(:hover,[data-selected]) .swarm-figure { box-shadow: 0 0 0 2px color-mix(in srgb, var(--persimmon) 40%, transparent); }
+.swarm-orch-node[data-target] .swarm-figure { outline: 2px solid var(--persimmon); outline-offset: 4px; }
+.swarm-orch-node[data-reorder] .swarm-figure { transform: translateY(-4px); }
+.swarm-orch-node[data-moving] { opacity: .58; z-index: 2; }
+.swarm-orch-node[data-moving] .swarm-node { cursor: grabbing; }
+.swarm-orch-node b { line-height: 17px; }
+.swarm-orch-node small { color: var(--ink-3); font: 11px/15px var(--sans); max-width: 100px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.swarm-orch-add {
+  position: absolute; left: 50%; top: 100%; transform: translateX(-50%);
+  width: 20px; height: 20px; border-radius: 50%; background: var(--paper); border: 1px solid var(--line-2);
+  padding: 0; font: 15px/17px var(--sans); color: var(--ink-2); opacity: 0; cursor: pointer; pointer-events: none;
 }
-.swarm-orch-layer {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transform-origin: 0 0;
-}
-/* The orchestrator canvas reuses `.swarm-graph`, whose `svg` / `path` rules stretch every svg over
-   the (0×0) node layer and switch pointer events off — the typed edges would neither paint nor be
-   clickable. These rules give the edge layer its own box, hit area and per-kind stroke. */
-.swarm-graph .swarm-orch-edges {
-  position: absolute;
-  inset: auto;
-  left: 0;
-  top: 0;
-  width: 2000px;
-  height: 1400px;
-  overflow: visible;
-  pointer-events: none;
-}
-.swarm-orch-edge { pointer-events: auto; }
-/* A focus ring on an SVG <g> is a box around the whole curve; the thicker stroke is the cue. */
-.swarm-orch-edge:focus { outline: none; }
-.swarm-orch-edge:focus-visible .swarm-orch-edge-line { stroke-width: 2.5; }
-.swarm-graph .swarm-orch-edge-line {
-  fill: none;
-  stroke: var(--line-2);
-  stroke-width: 1.5;
-}
-.swarm-graph .swarm-orch-edge[data-kind='supervise'] .swarm-orch-edge-line { stroke: color-mix(in srgb, var(--persimmon) 60%, var(--line-2)); }
-.swarm-graph .swarm-orch-edge[data-kind='handoff'] .swarm-orch-edge-line { stroke: color-mix(in srgb, var(--moss) 60%, var(--line-2)); }
-.swarm-graph .swarm-orch-edge[data-kind='review'] .swarm-orch-edge-line { stroke: color-mix(in srgb, var(--saffron) 70%, var(--line-2)); stroke-dasharray: 5 4; }
-.swarm-graph .swarm-orch-edge[data-kind='parallel'] .swarm-orch-edge-line { stroke: var(--ink-3); stroke-dasharray: 2 4; }
-.swarm-graph .swarm-orch-edge[data-selected='1'] .swarm-orch-edge-line { stroke-width: 2.5; }
-.swarm-graph .swarm-orch-edge-line[data-draft='1'] { stroke: var(--ink-3); stroke-dasharray: 4 4; }
-.swarm-graph .swarm-orch-edge-hit { fill: none; stroke: transparent; stroke-width: 12; cursor: pointer; }
-
-.swarm-orch-node {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  display: grid;
-  justify-items: center;
-}
-.swarm-orch-node .swarm-node { position: static; transform: none; white-space: nowrap; }
-.swarm-orch-node[data-selected='1'] .swarm-node {
-  background: var(--hover);
-  border-color: color-mix(in srgb, var(--persimmon) 45%, var(--line));
-}
-.swarm-orch-planned {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  border: 1.5px dashed var(--line-2);
-  border-radius: 50%;
-  color: var(--ink-3);
-  font: 600 14px/1 var(--sans);
-}
-.swarm-orch-port {
-  position: absolute;
-  top: 50%;
-  width: 10px;
-  height: 10px;
-  margin-top: -5px;
-  border: 1.5px solid var(--line-2);
-  border-radius: 50%;
-  background: var(--paper);
-}
-.swarm-orch-port[data-side='in'] { left: 50%; margin-left: -61px; }
-.swarm-orch-port[data-side='out'] { left: 50%; margin-left: 51px; cursor: crosshair; }
-.swarm-orch-port[data-side='out']:hover {
-  border-color: var(--persimmon);
-  background: color-mix(in srgb, var(--persimmon) 18%, var(--paper));
-}
-
-.swarm-orch-hint {
-  margin: 0;
-  color: var(--ink-3);
-  font-size: 11.5px;
-  line-height: 1.5;
+.swarm-orch-node:is(:hover,:focus-within,[data-selected]) .swarm-orch-add { opacity: 1; pointer-events: auto; }
+.swarm-orch-add:hover { color: var(--persimmon); border-color: currentColor; }
+@container (max-width: 340px) {
+  .swarm-orch .swarm-seg button { padding-inline: 7px; }
+  .swarm-orch .swarm-graph-head { gap: 3px; }
 }
 .swarm-orch-issues { display: grid; gap: 4px; }
 .swarm-orch-issues p {
@@ -1360,34 +1298,24 @@ button.swarm-card { cursor: pointer; }
   color: var(--saffron-ink, var(--saffron));
 }
 .swarm-orch-inspector {
-  display: grid;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--paper);
+  gap: 11px; padding: 12px 2px 0; border: 0; border-top: 1px solid var(--line); border-radius: 0;
+  background: transparent; font: 12px/1.4 var(--sans);
 }
-.swarm-orch-inspector-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-}
-.swarm-orch-inspector-head b { font: 600 13px/1.3 var(--sans); }
-.swarm-orch-role {
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: var(--paper-2);
-  color: var(--ink-3);
-  font: 500 11px/1.5 var(--sans);
-}
-.swarm-orch-fields { display: grid; gap: 10px; }
-.swarm-orch-note {
-  margin: 0;
-  color: var(--ink-3);
-  font-size: 11.5px;
-  line-height: 1.5;
-}
+.swarm-orch-inspector-head, .swarm-orch-links { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.swarm-orch-inspector-head b { font-size: 13px; overflow-wrap: anywhere; }
+.swarm-orch-inspector-head .btn:first-of-type { margin-left: auto; }
+.swarm-orch-inspector-head .btn { font-size: 11.5px; padding-inline: 5px; }
+.swarm-orch-role, .swarm-orch-inspector summary { font-size: 11.5px; color: var(--ink-3); }
+.swarm-orch-inspector summary { cursor: pointer; margin-bottom: 8px; }
+.swarm-orch-fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px 12px; }
+.swarm-orch-fields > * { min-width: 0; }
+.swarm-orch-inspector .field { gap: 4px; }
+.swarm-orch-inspector .input { min-width: 0; min-height: 30px; height: auto; padding: 6px 8px; font: 12px/1.45 var(--sans); }
+.swarm-orch-inspector textarea.input { resize: vertical; }
+.swarm-orch-links span { display: inline-flex; background: var(--paper-2); border-radius: 7px; }
+.swarm-orch-links button { padding: 5px; background: none; border: none; color: var(--ink-2); font: inherit; cursor: pointer; }
+.swarm-orch-links button:hover { color: var(--persimmon); }
+.swarm-orch-links select { margin: 0; width: 100px; }
 .swarm-orch-preview { display: grid; gap: 10px; }
 .swarm-orch-preview-pills { display: flex; flex-wrap: wrap; gap: 6px; }
 .swarm-hud-chip {

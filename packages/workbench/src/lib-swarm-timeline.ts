@@ -312,7 +312,7 @@ export function visibleRowRange(
 function clockLabel(ms: number): string {
   if (!Number.isFinite(ms)) return '';
   try {
-    return new Date(ms).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' });
+    return new Date(ms).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   } catch {
     return new Date(ms).toISOString().slice(11, 16);
   }
@@ -399,7 +399,7 @@ export function buildSwarmTimelineModel(input: SwarmTimelineInput): SwarmTimelin
       : null;
     const run = input.runs.find((candidate) => candidate.member_name === link.to);
     branches.push({
-      key: 'link-' + link.request_seq + '-' + link.to,
+      key: 'link-' + link.request_seq + '-' + link.to + '-' + link.reply_seq,
       agent: link.to,
       lane,
       laneX,

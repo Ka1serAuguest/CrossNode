@@ -75,6 +75,8 @@ import { subagentCounts } from './lib-native-subagents.ts';
 const MAX_FILE_TABS = 8;
 // One lookup per Owner page: the editor and platform do not change while it is open.
 let capabilityLookup: Promise<FileCapabilities | null> | null = null;
+import { BrowserSiteBar } from './ui-center-stage.tsx';
+import { centerStageDockStyle, webAiAppWindow, webAiHubOpenParams } from './lib-center-stage.ts';
 import './styles-task-browser.css';
 
 type BrowserList = Data<'task_browsers.list'>;
@@ -82,6 +84,7 @@ type BrowserClose = {scope:string;browserId:string;title:string;phase:'pending'|
 type PendingBrowserOpen = {
   id: string;
   url?: string;
+  profile_id?: string;
   service_id?: string;
   terminal_id?: string;
   preview?: BrowserPreviewProvenance;
@@ -1613,7 +1616,7 @@ export function TaskBrowserWorkspace({
     );
   };
   openProjectFileInBrowserRef.current = openProjectFileInBrowser;
-  const create = (source: { service_id: string } | { url: string }, options?: { revealImmediately?: boolean }) => {
+  const create = (source: { service_id: string } | { url: string; profile_mode?: 'named'; profile_id?: string }, options?: { revealImmediately?: boolean }) => {
     if ('url' in source && /^file:\/\//i.test(source.url.trim())) {
       openProjectFileUrlInBrowser(source.url);
       return;
@@ -1630,7 +1633,7 @@ export function TaskBrowserWorkspace({
     const label = ('service_id' in source ? (service?.label || source.service_id) : formatBrowserDestination(url)) || tr('网页', 'Web page');
     const entry: PendingBrowserOpen = {
       id,
-      ...('url' in source ? { url: source.url } : { service_id: source.service_id }),
+      ...source,
       label,
       isLocalOrService,
       status: 'opening',
@@ -1831,6 +1834,16 @@ export function TaskBrowserWorkspace({
     ...(defaultChangesScope ? (['terminal','browser','files','changes'] as Tool[]) : (['terminal','browser','files'] as Tool[])),
   ];
   const currentFile=fileTabs.find(item=>item.path===selectedFile)??fileTabs[fileTabs.length-1];
+  const [stage, setStage] = useState<'focus' | 'split' | null>(null);
+  const [urlTab, setUrlTab] = useState<string | null>(null);
+  const browserVisible = active && open && tool === 'browser';
+  const expanded = !viewer && browserVisible && stage !== null;
+  useEffect(() => {
+    if (!browserVisible) setStage(null);
+  }, [browserVisible, preferenceKey]);
+  const shownTabs = current
+    ? [current, ...(expanded && stage === 'split' ? activeTabs.filter(tab => tab !== current).slice(0, 3) : [])]
+    : [];
   const isOverviewTool = tool === 'overview';
   const activeMinWidth = isOverviewTool ? OVERVIEW_FIXED_WIDTH : 320;
   const activeMaxWidth = isOverviewTool ? OVERVIEW_FIXED_WIDTH : 960;
@@ -1842,7 +1855,7 @@ export function TaskBrowserWorkspace({
   const maxSplitWidth=split?Math.max(activeMinWidth,effectiveBounds.width-effectiveMinChat-effectiveReserve):desiredWidth;
   const panelWidth=split?Math.min(desiredWidth,maxSplitWidth):desiredWidth;
   const wideTarget=Math.min(900,maxSplitWidth);
-  const canToggleWide=!isOverviewTool&&split&&wideTarget>=600;
+  const canToggleWide=!expanded&&!isOverviewTool&&split&&wideTarget>=600;
   const isWide=panelWidth>=660;
   const hostedInSplitDock = Boolean(dockHostElement && split);
   const [dockMounted, setDockMounted] = useState(open);
@@ -2027,7 +2040,7 @@ export function TaskBrowserWorkspace({
   ) : null;
 
   const panel = <>
-      {!viewer && !isOverviewTool ?
+      {!viewer && !isOverviewTool && !expanded ?
         <div className="task-browser-resizer" role="separator" aria-label={tr("调整工具栏宽度", "Resize tools panel")}
           aria-orientation="vertical" aria-valuemin={activeMinWidth} aria-valuemax={activeMaxWidth} aria-valuenow={Math.round(panelWidth)}
           tabIndex={0}
@@ -2082,11 +2095,19 @@ export function TaskBrowserWorkspace({
             <div className="task-browser-subhead">
               {fileTabStrip}
             </div>
-          ) : !viewer && tool === 'browser' ? (
+          ) : !viewer && browserVisible ? (
             <div className="task-browser-subhead">
+              {expanded && <div className="browser-stage-layout">
+                <button type="button" aria-pressed={stage === 'focus'} onClick={() => setStage('focus')}>{tr('大屏专注', 'Focus')}</button>
+                <button type="button" aria-pressed={stage === 'split'} onClick={() => setStage('split')}>{tr('分屏', 'Split')}</button>
+              </div>}
               {browserTabStrip ?? <span className="task-browser-panel-title"><Icon name="globe" size={14} /><span>Browser</span></span>}
-              <Button small variant="quiet" icon="plus" disabled={!!busy || activeCount >= 8}
+              <Button small variant="quiet" iconOnly icon="plus" disabled={!!busy || activeCount >= 8}
                 onClick={() => setAdding((value) => !value)}>{tr("新标签", "New tab")}</Button>
+              <Button small variant="quiet" icon={expanded ? 'panelRight' : 'expand'} aria-pressed={expanded}
+                onClick={() => setStage(expanded ? null : 'focus')}>
+                {expanded ? tr('收回侧栏', 'Dock to sidebar') : tr('放大到主页面', 'Expand to main pane')}
+              </Button>
             </div>
           ) : null}
           {tool === 'overview' && canShowOverview ? (
@@ -2161,6 +2182,12 @@ export function TaskBrowserWorkspace({
           </>:null}
           {tool==='browser'?<>
           {viewer ? browserTabStrip : null}
+          {browserVisible && <BrowserSiteBar key={preferenceKey} base={base} list={list} tabs={activeTabs}
+            current={adding ? undefined : current} readOnly={Boolean(overviewHost?.readOnly)}
+            onSelect={id => { setSelected(id); setAdding(false); }}
+            onOpen={site => create({ url: site.url, ...webAiHubOpenParams(site) }, { revealImmediately: true })}
+            urlOpen={urlTab === selected} onToggleUrl={() => setUrlTab(urlTab === selected ? null : selected)}
+            onReload={() => void reload()} />}
           {closeFeedback.length?<div className="task-browser-list-error" aria-live="polite">{closeFeedback.map(item=><div key={item.browserId} data-browser-close={item.browserId} data-close-phase={item.phase}>
             <span>{item.phase==='pending'?tr('正在关闭：','Closing: '):item.phase==='unknown'?tr('关闭结果未确认：','Close outcome unconfirmed: '):tr('关闭失败：','Close failed: ')}{item.title||list?.tabs.find(tab=>tab.browser_id===item.browserId)?.title||tr('网页','Web page')}</span>
             {item.error?<ErrorNote error={item.error}/>:null}
@@ -2395,7 +2422,7 @@ export function TaskBrowserWorkspace({
                       const pendingTerminalId = currentPending.terminal_id;
                       const pendingUrl = currentPending.url;
                       const pendingPreview = currentPending.preview;
-                      const nextSource = currentPending.service_id ? { service_id: currentPending.service_id } : { url: currentPending.url! };
+                      const nextSource = currentPending.service_id ? { service_id: currentPending.service_id } : { url: currentPending.url!, ...(currentPending.profile_id ? { profile_mode: 'named' as const, profile_id: currentPending.profile_id } : {}) };
                       dismissPendingOpen(currentPending.id);
                       if (pendingTerminalId && pendingUrl) {
                         reopenTerminalPreview(pendingTerminalId, pendingUrl, pendingPreview);
@@ -2411,18 +2438,27 @@ export function TaskBrowserWorkspace({
                 </div>
               );
             })()
-          ) : current ? <BrowserContents key={current.browser_id} base={base} browserId={current.browser_id}
-            active={active && open && tool === 'browser'}
-            initialState={current.state} agentEnabled={current.source === 'local' || current.source === 'service' ||
-              (!current.source && current.service_id !== '') || list?.web_enabled !== false}
-            source={current.source}
-            preview={current.preview}
-            dismissedPopupIds={dismissedPopups[current.browser_id]}
-            onDismissPopupNotice={(noticeId) => dismissPopupNotice(current.browser_id, noticeId)}
-            onPopupNotice={(notice) => handlePopupNotice(current.browser_id, notice)}
-            onOpenTerminal={() => openTerminalForPreview(current.preview)}
+          ) : current ? (
+            <div className="browser-stage-views" data-count={shownTabs.length}>
+              {shownTabs.map(tab => (
+                <BrowserContents key={tab.browser_id} base={base} browserId={tab.browser_id}
+            active={browserVisible}
+            stageAppMode={webAiAppWindow(tab.url) ? list?.app_mode ?? true : undefined}
+            appWindow={Boolean((list?.app_mode ?? true) && webAiAppWindow(tab.url))}
+            appUrlOpen={urlTab === tab.browser_id}
+            initialState={tab.state} agentEnabled={tab.source === 'local' || tab.source === 'service' ||
+              (!tab.source && tab.service_id !== '') || list?.web_enabled !== false}
+            source={tab.source}
+            preview={tab.preview}
+            dismissedPopupIds={dismissedPopups[tab.browser_id]}
+            onDismissPopupNotice={(noticeId) => dismissPopupNotice(tab.browser_id, noticeId)}
+            onPopupNotice={(notice) => handlePopupNotice(tab.browser_id, notice)}
+            onOpenTerminal={() => openTerminalForPreview(tab.preview)}
             onOpenPublicTab={(url) => create({ url }, { revealImmediately: true })}
-            opening={openingCount > 0 && selected === current.browser_id} /> : null}
+            opening={openingCount > 0 && selected === tab.browser_id} />
+              ))}
+            </div>
+          ) : null}
           </>:null}
           {!viewer ? <button type="button" className="task-browser-mobile-back" onClick={closePanel}><Icon name="back" size={15} />{tr("返回对话", "Return to chat")}</button> : null}
         </aside>
@@ -2485,11 +2521,15 @@ export function TaskBrowserWorkspace({
                 className="task-browser-dock"
                 data-hosted={hostedInSplitDock ? 'split' : undefined}
                 data-inactive={!dockVisible ? 'true' : undefined}
-                data-mode={split ? 'embedded' : 'overlay'}
+                data-mode={expanded ? 'stage' : split ? 'embedded' : 'overlay'}
                 data-tool-layout={split ? 'split' : 'overlay'}
                 aria-hidden={!dockVisible || undefined}
                 style={
-                  hostedInSplitDock
+                  expanded ? centerStageDockStyle({
+                    top: effectiveBounds.top, left: effectiveBounds.right - effectiveBounds.width,
+                    width: effectiveBounds.width,
+                    height: window.innerHeight - effectiveBounds.top - effectiveBounds.bottom,
+                  }, true) : hostedInSplitDock
                     ? ({
                         '--task-browser-width': desiredWidth + 'px',
                         '--dock-panel-width': panelWidth + 'px',

@@ -1,4 +1,5 @@
-import { COMPACT_MODE_PREF_KEY, parseStoredCompactMode } from './lib-cc-compact.ts';
+import type { OverviewCompactRun } from './ui-overview-pane.tsx';
+import { readCompactMode } from './lib-cc-compact.ts';
 import { parseScheduleCommand } from './lib-swarm-view.ts';
 import { t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { liveLabels } from './lib-chat-i18n.ts';
@@ -75,11 +76,14 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     label: string,
     toastMessage: string,
   ) => Promise<boolean>;
-  children: (controls: { modeIndicator: ReactNode; busy: boolean; slashCommands: SlashCommand[] }) => ReactNode;
+  children: (controls: { modeIndicator: ReactNode; busy: boolean; compact: OverviewCompactRun; slashCommands: SlashCommand[] }) => ReactNode;
 }) {
   useChatLocale();
   const capabilities = useCapabilities();
-  const compactEnabled = featureFlag(capabilities, 'conversation_native_compaction') === true;
+  // The coordinator's CC engine works independently of provider-native slash commands.
+  const nativeCompact = featureFlag(capabilities, 'conversation_native_compaction') === true;
+  const compactSchema = capabilities.data?.schema?.procedures?.['conversations.compact'];
+  const compactEnabled = nativeCompact || Boolean(compactSchema && JSON.stringify(compactSchema).includes('"crossnode_cc"'));
   const planEnabled = nativeCapabilities?.functions.plan.supported === true && featureFlag(capabilities, 'conversation_plan_mode') === true;
   const goalsEnabled = nativeCapabilities?.functions.goal.supported === true && featureFlag(capabilities, 'conversation_goals') === true;
   const compatibleGoal = nativeCapabilities?.functions.goal.implementation === 'crossnode';
@@ -138,13 +142,13 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     });
     return result ?? null;
   };
-  const compact = async (instructions = '') => {
+  const compact = async (instructions = '', mode = readCompactMode()) => {
     if (!compactEnabled || busy || blocked || active || continuing || !c.last_session_id) return false;
     const trimmed = instructions.trim();
     const completed = await run('compact', async () => {
       const result = await mutate('conversations.compact', {
         conversation_id: c.id, id: newId('session'), expected_revision: c.revision, idempotency_key: newId('compact'),
-        mode: parseStoredCompactMode(typeof localStorage === 'undefined' ? null : localStorage.getItem(COMPACT_MODE_PREF_KEY)),
+        mode: nativeCompact && nativeCapabilities?.functions.compact.supported !== false ? mode : 'crossnode_cc',
         ...(trimmed ? { instructions: trimmed } : {}),
       }, tr("压缩上下文", "Compact context"), { project_id: c.project_id });
       onAccepted(result.conversation);
@@ -564,7 +568,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     }}] : []),
     ...(onNewConversation ? [{name:'new', aliases:['clear'], description:tr("新建一个会话", "Start a new conversation"), disabled:busy, run:onNewConversation}] : []),
     ...(compactEnabled ? [{name:'compact', description: tr("压缩当前上下文（可附压缩重点说明）", "Compact current context (optional focus instructions)"),
-      argumentHint: tr("[可选压缩说明]", "[optional instructions]"), acceptsArgument: true, disabled:busy || blocked || active || continuing || !c.last_session_id, run:compact}] : []),
+      argumentHint: tr("[可选压缩说明]", "[optional instructions]"), acceptsArgument: true, disabled:busy || blocked || active || continuing || !c.last_session_id, run:(instructions: string) => compact(instructions)}] : []),
     ...(goalsEnabled ? [{name:'goal', description:compatibleGoal ? tr("持续执行目标 · Crossnode 兼容", "Continuous goal · Crossnode compatibility") : tr("设置 Agent 的持续执行目标", "Set the agent's continuous goal"), disabled:busy || blocked || active || (unfinished && compatibleGoal) || goal.loading || !!goal.error, nativeAttachments:c.agent_profile?.provider==='dsh' && !compatibleGoal, nativeInput:c.agent_profile?.provider==='dsh' && !compatibleGoal ? (argument:string)=>!argument.trim() || /^edit(?:\s|$)/.test(argument.trim()) || /^(pause|resume|clear)\s+\S/.test(argument.trim()) || !g && /^(pause|resume|clear)(?:\s|$)/.test(argument.trim()) : false, run:async(argument:string)=>{
       if(c.agent_profile?.provider==='dsh' && !compatibleGoal && g && /^(pause|resume|clear)$/.test(argument.trim())) {
         await updateGoal(argument.trim()==='clear'?'stop':argument.trim() as 'pause'|'resume');return true;
@@ -597,7 +601,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     {pending.map(intent => <Notice key={intent.requestId} tone="unknown" title={tr("会话操作尚未确认", "Conversation operation unconfirmed")} action={
       <Button small disabled={!!action.busy} onClick={() => void run('reconcile', async () => { await replayIntent(intent); action.clear(); })}>{tr("按原编号核对", "Check original request ID")}</Button>
     } />)}
-    {children({ modeIndicator, busy, slashCommands })}
+    {children({ modeIndicator, busy, slashCommands, compact: ({ instructions, mode }) => compact(instructions, mode) })}
   </>;
 }
 

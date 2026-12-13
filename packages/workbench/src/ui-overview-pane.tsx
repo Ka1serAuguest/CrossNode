@@ -21,7 +21,8 @@ import type { Plan } from './lib-plan.ts';
 import { PlanCard } from './ui-plan.tsx';
 import { NativeSubagentEmbeddedSection, type OverviewSubagentsState } from './ui-native-subagents.tsx';
 import { OverviewContextSection, type OverviewFocusRequest } from './ui-overview-context.tsx';
-import { CenterStagePanel } from './ui-center-stage.tsx';
+import { COMPACT_MODE_PREF_KEY, readCompactMode, serializeStoredCompactMode } from './lib-cc-compact.ts';
+import { MAX_COMPACT_INSTRUCTIONS, type CompactMode } from './lib-handoff-view.ts';
 import { SmoothHeight } from './ui-smooth-height.tsx';
 import { DiffStats } from './ui-steps.tsx';
 import type { ChangesPaneRequest } from './ui-task-browser.tsx';
@@ -45,8 +46,7 @@ export type OverviewHostConfig = {
   readOnlyReason?: string | null;
   refreshKey?: string | number;
   onOpenWorktreeDialog?: () => void;
-  /** Native context compaction (the same action as /compact), when the provider supports it. */
-  compact?: { disabled: boolean; run: () => unknown } | null;
+  compact?: { disabled: boolean; run: OverviewCompactRun } | null;
   /**
    * False for a brand-new conversation before its first message is sent; the Overview then
    * waits to auto-open until the user actually sends something. Undefined means started.
@@ -388,6 +388,58 @@ function formatInProgressOperation(op: string): string {
     default:
       return tr('操作进行中', 'In progress');
   }
+}
+
+export type OverviewCompactRun = (options: { mode: CompactMode; instructions: string }) => unknown;
+
+function OverviewCompact({ config, active }: { config: NonNullable<OverviewHostConfig['compact']>; active: boolean }) {
+  const [mode, setMode] = useState(readCompactMode);
+  const [focus, setFocus] = useState(false);
+  const [instructions, setInstructions] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const run = async () => {
+    setBusy(true);
+    setFailed(false);
+    try {
+      const accepted = await config.run({ mode, instructions: focus ? instructions.trim() : '' });
+      if (!accepted) setFailed(true);
+      else {
+        setInstructions('');
+        setFocus(false);
+      }
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="overview-compact" role="group" aria-label={tr('压缩上下文', 'Compact context')}>
+      <div className="overview-compact-row">
+        <select className="input" value={mode} disabled={busy} aria-label={tr('压缩引擎', 'Compact engine')}
+          onChange={(event) => {
+            const next = event.currentTarget.value as CompactMode;
+            setMode(next);
+            try { localStorage.setItem(COMPACT_MODE_PREF_KEY, serializeStoredCompactMode(next)); }
+            catch { /* The explicit mode still works with storage disabled. */ }
+          }}>
+          <option value="auto">{tr('自动', 'Auto')}</option>
+          <option value="native">{tr('原生 /compact', 'Native /compact')}</option>
+          <option value="crossnode_cc">{tr('CC 9段结构化', 'CC 9 sections')}</option>
+        </select>
+        <button type="button" className="overview-compact-focus" aria-expanded={focus} disabled={busy}
+          onClick={() => setFocus(!focus)}>{tr('压缩重点', 'Focus')}</button>
+        <button type="button" className="ctx-compact-btn" disabled={config.disabled || active || busy}
+          title={active ? tr('回复结束后可以压缩', 'Available after the reply') : tr('压缩上下文', 'Compact context')}
+          onClick={() => void run()}>{busy ? tr('压缩中…', 'Compacting…') : tr('压缩会话', 'Compact')}</button>
+      </div>
+      {focus && <textarea className="input" rows={2} autoFocus disabled={busy}
+        aria-label={tr('压缩重点', 'Compact focus')} placeholder={tr('需要保留的决策、文件或待办…', 'Decisions, files or tasks to keep…')}
+        maxLength={MAX_COMPACT_INSTRUCTIONS} value={instructions} onChange={event => setInstructions(event.currentTarget.value)} />}
+      {failed && <span className="err" role="alert">{tr('压缩未启动，请查看会话提示。', 'Could not start compaction. Check the conversation.')}</span>}
+    </div>
+  );
 }
 
 /** Bounds mirror `autoCompactOptionSchema` in `packages/agent-host/src/inference-options.ts`. */
@@ -1340,15 +1392,11 @@ export function OverviewPane({
         ) : null}
 
         {/* Section 3: Context window (moved here from the status bar) */}
-        {effectiveProjectId && host?.conversationId ? (
-        <CenterStagePanel
-          projectId={effectiveProjectId}
-          conversationId={host.conversationId}
-          readOnly={Boolean(host.readOnly)}
-        />
-      ) : null}
-      <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
-      {host?.autoCompact ? <OverviewAutoCompact config={host.autoCompact} /> : null}
+        <OverviewContextSection host={host} projectId={effectiveProjectId} focusRequest={focusRequest} />
+        {host?.compact && (
+          <OverviewCompact key={host.conversationId} config={host.compact} active={Boolean(host.active)} />
+        )}
+        {host?.autoCompact ? <OverviewAutoCompact config={host.autoCompact} /> : null}
 
         {/* Section 4: Connectors */}
         <section className="overview-section" aria-label={tr('连接器', 'Connectors')}>
