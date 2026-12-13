@@ -462,6 +462,117 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
     // Exercises /v1/nav reload (wait_with_timeout inside Tokio runtime) end-to-end.
     await browsers.navigate(host, 'native-tab-1', 'reload', {}, actor);
 
+    // Mount a real interactive DOM on about:blank (preserving public_url security policy)
+    // to verify genuine browser-level isTrusted === true input via POST /v1/input.
+    const nativeDriver = browsers.live.get('native-tab-1')!.nativeCom!;
+    await nativeDriver.navigateRaw('about:blank', 10_000);
+    await browsers.evaluate(host, 'native-tab-1', {
+      expression: `(() => {
+        document.title = 'Trusted Input E2E';
+        document.body.innerHTML = [
+          '<main style="padding:20px;font-family:sans-serif">',
+          '  <button id="trusted-btn" type="button" style="width:180px;height:44px;margin-bottom:16px">Trusted Action</button>',
+          '  <div id="rich-editor" contenteditable="true" role="textbox" aria-label="Rich Prompt" style="width:420px;min-height:64px;border:1px solid #888;padding:8px">stale text</div>',
+          '</main>',
+        ].join('');
+        window.__trustedClicks = 0;
+        window.__untrustedClicks = 0;
+        window.__trustedEnters = 0;
+        window.__lastEnterKey = null;
+        window.__lastEnterTrusted = false;
+        const btn = document.getElementById('trusted-btn');
+        btn.addEventListener('click', (ev) => {
+          if (ev.isTrusted === true) window.__trustedClicks += 1;
+          else window.__untrustedClicks += 1;
+        });
+        const ed = document.getElementById('rich-editor');
+        ed.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            window.__lastEnterKey = ev.key;
+            window.__lastEnterTrusted = ev.isTrusted === true;
+            if (ev.isTrusted === true) window.__trustedEnters += 1;
+          }
+        });
+        return true;
+      })()`,
+    }, actor);
+
+    const snapBefore = await browsers.snapshot(host, 'native-tab-1', { detail: 'full' }, actor);
+    const btnEl = snapBefore.elements.find(el => el.id === 'trusted-btn');
+    const editorEl = snapBefore.elements.find(el => el.id === 'rich-editor');
+    assert.ok(btnEl?.ref, 'Expected trusted-btn ref in snapshot');
+    assert.ok(editorEl?.ref, 'Expected rich-editor ref in snapshot');
+
+    // Bidirectional sanity check: synthetic DOM .click() is NOT trusted and does NOT increment __trustedClicks.
+    const syntheticCheck = await browsers.evaluate(host, 'native-tab-1', {
+      expression: `(() => {
+        document.getElementById('trusted-btn').click();
+        return { trusted: window.__trustedClicks, untrusted: window.__untrustedClicks };
+      })()`,
+    }, actor);
+    assert.deepEqual(syntheticCheck.value, { trusted: 0, untrusted: 1 });
+
+    // 1. CrossNode action(click) -> POST /v1/input -> genuine event.isTrusted === true!
+    await browsers.action(host, 'native-tab-1', { action: 'click', ref: btnEl.ref }, {}, actor);
+    const afterClick = await browsers.evaluate(host, 'native-tab-1', {
+      expression: '({ trusted: window.__trustedClicks, untrusted: window.__untrustedClicks })',
+    }, actor);
+    assert.deepEqual(afterClick.value, { trusted: 1, untrusted: 1 });
+
+    // 2. CrossNode fill (Chinese + ASCII) on contenteditable textbox + press("Enter") -> isTrusted === true!
+    await browsers.action(host, 'native-tab-1', {
+      action: 'fill',
+      ref: editorEl.ref,
+      value: '蓝猫测试 Flow 0.4.5-k',
+    }, {}, actor);
+    await browsers.action(host, 'native-tab-1', { action: 'press', value: 'Enter' }, {}, actor);
+    const afterFillAndEnter = await browsers.evaluate(host, 'native-tab-1', {
+      expression: `({
+        editorText: (document.getElementById('rich-editor').textContent || '').trim(),
+        trustedEnters: window.__trustedEnters,
+        lastEnterKey: window.__lastEnterKey,
+        lastEnterTrusted: window.__lastEnterTrusted,
+        cursorPresent: Boolean(document.querySelector('[data-crossnode-agent-cursor="1"]')),
+      })`,
+    }, actor);
+    assert.deepEqual(afterFillAndEnter.value, {
+      editorText: '蓝猫测试 Flow 0.4.5-k',
+      trustedEnters: 1,
+      lastEnterKey: 'Enter',
+      lastEnterTrusted: true,
+      cursorPresent: true,
+    });
+
+    // 3. Confirm navigator.webdriver === false and __TAURI_INTERNALS__ === false STILL hold after /v1/input!
+    const stealthAfterInput = await browsers.evaluate(host, 'native-tab-1', {
+      expression: '({ webdriver: navigator.webdriver, tauri: "__TAURI_INTERNALS__" in window })',
+    }, actor);
+    assert.deepEqual(stealthAfterInput.value, { webdriver: false, tauri: false });
+
+    // 4. Confirm the visual cursor element NEVER leaks into accessibility snapshot elements/tree/text!
+    const snapAfter = await browsers.snapshot(host, 'native-tab-1', { detail: 'full', include_hidden: true }, actor);
+    assert.equal(snapAfter.elements.some(el => /点击|双击|悬停|输入|拖拽|滚动/.test(el.text || el.name || '')), false);
+    assert.equal(/点击|双击|悬停|输入|拖拽|滚动/.test(snapAfter.tree), false);
+    assert.equal(/点击|双击|悬停|输入|拖拽|滚动/.test(snapAfter.text), false);
+
+    // 5. Screenshot hides the visual cursor before CapturePreview, and releaseAgent dismisses it cleanly!
+    const shotAfterInput = await browsers.screenshot(host, 'native-tab-1', actor, { format: 'auto' });
+    assert.ok(shotAfterInput.bytes > 0);
+    const cursorHiddenForShot = await browsers.evaluate(host, 'native-tab-1', {
+      expression: `(() => {
+        const el = document.querySelector('[data-crossnode-agent-cursor="1"]');
+        return el ? el.style.display : null;
+      })()`,
+    }, actor);
+    assert.equal(cursorHiddenForShot.value, 'none');
+
+    await browsers.releaseAgent(host, 'native-tab-1', actor.session_id);
+    const cursorAfterRelease = await browsers.evaluate(host, 'native-tab-1', {
+      expression: 'Boolean(document.querySelector(\'[data-crossnode-agent-cursor="1"]\'))',
+    }, actor);
+    assert.equal(cursorAfterRelease.value, false);
+
     runCookies.resolve();
     const cookies = await cookieResult.promise;
     assert.equal(cookies.imp.imported, 1);

@@ -38,6 +38,196 @@ export type NativeComActionStepInput = Omit<BrowserActionStepInput, 'action'> & 
   action: BrowserActionStepInput['action'] | 'focus' | 'clear' | 'wait';
 };
 
+export type NativeComInputAction =
+  | {
+      kind: 'click' | 'dblclick' | 'rightclick';
+      x: number;
+      y: number;
+      button?: 'left' | 'right' | 'middle';
+      click_count?: number;
+      modifiers?: number;
+    }
+  | {
+      kind: 'hover';
+      x: number;
+      y: number;
+      modifiers?: number;
+    }
+  | {
+      kind: 'drag';
+      from_x: number;
+      from_y: number;
+      to_x: number;
+      to_y: number;
+      steps?: number;
+      modifiers?: number;
+    }
+  | {
+      kind: 'wheel';
+      x: number;
+      y: number;
+      delta_x: number;
+      delta_y: number;
+      modifiers?: number;
+    }
+  | {
+      kind: 'insert_text';
+      text: string;
+    }
+  | {
+      kind: 'key';
+      key: string;
+      code?: string;
+      text?: string;
+      windows_virtual_key_code?: number;
+      modifiers?: number;
+    };
+
+export type NativeComKeyInputAction = Extract<NativeComInputAction, { kind: 'key' }>;
+
+export function modifiersToBitmask(modifiers?: readonly string[]): number {
+  if (!modifiers?.length) return 0;
+  let mask = 0;
+  for (const mod of modifiers) {
+    const low = mod.trim().toLowerCase();
+    if (low === 'alt') mask |= 1;
+    else if (low === 'control' || low === 'ctrl') mask |= 2;
+    else if (low === 'meta' || low === 'cmd' || low === 'command') mask |= 4;
+    else if (low === 'shift') mask |= 8;
+  }
+  return mask;
+}
+
+const PUNCTUATION_KEY_MAP: Record<string, { code: string; vk: number }> = {
+  ',': { code: 'Comma', vk: 188 },
+  '.': { code: 'Period', vk: 190 },
+  '/': { code: 'Slash', vk: 191 },
+  ';': { code: 'Semicolon', vk: 186 },
+  "'": { code: 'Quote', vk: 222 },
+  '[': { code: 'BracketLeft', vk: 219 },
+  ']': { code: 'BracketRight', vk: 221 },
+  '\\': { code: 'Backslash', vk: 220 },
+  '-': { code: 'Minus', vk: 189 },
+  '=': { code: 'Equal', vk: 187 },
+  '`': { code: 'Backquote', vk: 192 },
+};
+
+const SPECIAL_KEY_MAP: Record<string, { key: string; code: string; vk: number; text?: string }> = {
+  Enter: { key: 'Enter', code: 'Enter', vk: 13, text: '\r' },
+  Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+  Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+  Esc: { key: 'Escape', code: 'Escape', vk: 27 },
+  Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+  Delete: { key: 'Delete', code: 'Delete', vk: 46 },
+  Insert: { key: 'Insert', code: 'Insert', vk: 45 },
+  Space: { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  ' ': { key: ' ', code: 'Space', vk: 32, text: ' ' },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+  Home: { key: 'Home', code: 'Home', vk: 36 },
+  End: { key: 'End', code: 'End', vk: 35 },
+  PageUp: { key: 'PageUp', code: 'PageUp', vk: 33 },
+  PageDown: { key: 'PageDown', code: 'PageDown', vk: 34 },
+};
+
+export function parsePressChordToKeyAction(
+  raw: string,
+  extraModifiers?: readonly string[],
+): NativeComKeyInputAction {
+  let modMask = modifiersToBitmask(extraModifiers);
+  let remaining = raw || 'Enter';
+  while (true) {
+    const plusIdx = remaining.indexOf('+');
+    if (plusIdx <= 0 || plusIdx === remaining.length - 1) break;
+    const prefix = remaining.slice(0, plusIdx).trim().toLowerCase();
+    let bit = 0;
+    if (prefix === 'alt') bit = 1;
+    else if (prefix === 'control' || prefix === 'ctrl') bit = 2;
+    else if (prefix === 'meta' || prefix === 'cmd' || prefix === 'command') bit = 4;
+    else if (prefix === 'shift') bit = 8;
+    else break;
+    modMask |= bit;
+    remaining = remaining.slice(plusIdx + 1);
+  }
+
+  const printableTextAllowed = (modMask & (1 | 2 | 4)) === 0;
+  const special = SPECIAL_KEY_MAP[remaining];
+  if (special) {
+    return {
+      kind: 'key',
+      key: special.key,
+      code: special.code,
+      windows_virtual_key_code: special.vk,
+      ...(special.text && printableTextAllowed ? { text: special.text } : {}),
+      ...(modMask > 0 ? { modifiers: modMask } : {}),
+    };
+  }
+
+  const fKeyMatch = /^F([1-9]|1[0-2])$/.exec(remaining);
+  if (fKeyMatch) {
+    const fnNum = Number(fKeyMatch[1]);
+    return {
+      kind: 'key',
+      key: remaining,
+      code: remaining,
+      windows_virtual_key_code: 111 + fnNum,
+      ...(modMask > 0 ? { modifiers: modMask } : {}),
+    };
+  }
+
+  if (remaining.length === 1) {
+    const ch = remaining;
+    if (/^[a-zA-Z]$/.test(ch)) {
+      const upper = ch.toUpperCase();
+      const keyVal = (modMask & 8) !== 0 ? upper : ch;
+      return {
+        kind: 'key',
+        key: keyVal,
+        code: `Key${upper}`,
+        windows_virtual_key_code: upper.charCodeAt(0),
+        ...(printableTextAllowed ? { text: keyVal } : {}),
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      };
+    }
+    if (/^[0-9]$/.test(ch)) {
+      return {
+        kind: 'key',
+        key: ch,
+        code: `Digit${ch}`,
+        windows_virtual_key_code: ch.charCodeAt(0),
+        ...(printableTextAllowed ? { text: ch } : {}),
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      };
+    }
+    const punct = PUNCTUATION_KEY_MAP[ch];
+    if (punct) {
+      return {
+        kind: 'key',
+        key: ch,
+        code: punct.code,
+        windows_virtual_key_code: punct.vk,
+        ...(printableTextAllowed ? { text: ch } : {}),
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      };
+    }
+    return {
+      kind: 'key',
+      key: ch,
+      ...(printableTextAllowed ? { text: ch } : {}),
+      ...(modMask > 0 ? { modifiers: modMask } : {}),
+    };
+  }
+
+  return {
+    kind: 'key',
+    key: remaining,
+    code: remaining,
+    ...(modMask > 0 ? { modifiers: modMask } : {}),
+  };
+}
+
 export interface NativeComBridgeState {
   url: string;
   title: string;
@@ -151,10 +341,17 @@ function buildSnapshotScript(options: {
       return collapsed.slice(0, maxLen - 1) + '…';
     }
 
+    function isInternalOverlay(el) {
+      return el instanceof Element && (
+        el.getAttribute('data-crossnode-agent-cursor') === '1' ||
+        el.getAttribute('data-crossnode-som') === '1'
+      );
+    }
+
     function queryDeep(sel, root) {
       try {
         const direct = root.querySelector(sel);
-        if (direct) return direct;
+        if (direct && !isInternalOverlay(direct)) return direct;
       } catch { /* ignore invalid selector */ }
       const stack = [root];
       while (stack.length) {
@@ -162,10 +359,11 @@ function buildSnapshotScript(options: {
         const children = cur.children || [];
         for (let i = children.length - 1; i >= 0; i--) {
           const child = children[i];
+          if (isInternalOverlay(child)) continue;
           if (child.shadowRoot) {
             try {
               const hit = child.shadowRoot.querySelector(sel);
-              if (hit) return hit;
+              if (hit && !isInternalOverlay(hit)) return hit;
             } catch { /* ignore */ }
             stack.push(child.shadowRoot);
           }
@@ -176,6 +374,7 @@ function buildSnapshotScript(options: {
     }
 
     function isVisible(el) {
+      if (isInternalOverlay(el)) return false;
       if (cfg.includeHidden) return true;
       if (!(el instanceof Element)) return false;
       if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return false;
@@ -313,6 +512,7 @@ function buildSnapshotScript(options: {
       if (node.nodeType === 1) {
         const el = node;
         if (SKIP_TAGS.has(el.tagName)) return;
+        if (isInternalOverlay(el)) return;
         if (!isVisible(el)) return;
         const role = implicitRole(el);
         const interactive = isInteractive(el, role);
@@ -429,6 +629,7 @@ function buildSnapshotScript(options: {
       }
       if (node.nodeType !== 1) return;
       if (SKIP_TAGS.has(node.tagName)) return;
+      if (isInternalOverlay(node)) return;
       if (!isVisible(node)) return;
       if (node.shadowRoot) {
         for (let i = 0; i < node.shadowRoot.childNodes.length; i++) {
@@ -489,6 +690,256 @@ function buildSomOverlayScript(enable: boolean): string {
   })()`;
 }
 
+/** Builds a lightweight Shadow-DOM-isolated AGY/CC visual agent cursor & ripple overlay script. */
+function buildAgentCursorScript(params: {
+  x: number;
+  y: number;
+  label: string;
+  ripple: boolean;
+}): string {
+  const cfg = JSON.stringify({
+    x: Math.round(params.x * 100) / 100,
+    y: Math.round(params.y * 100) / 100,
+    label: params.label,
+    ripple: params.ripple,
+  });
+  return `(() => {
+    const cfg = ${cfg};
+    const rootTarget = document.documentElement || document.body;
+    if (!rootTarget) return false;
+
+    let ctrl = window.__crossnodeAgentCursor;
+    if (!ctrl || !ctrl.host || !ctrl.host.isConnected) {
+      document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => el.remove());
+      const host = document.createElement('div');
+      host.setAttribute('data-crossnode-agent-cursor', '1');
+      host.setAttribute('aria-hidden', 'true');
+      host.style.cssText = 'all:initial;position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;overflow:hidden;contain:layout style;';
+      const shadow = host.attachShadow({ mode: 'closed' });
+      const style = document.createElement('style');
+      style.textContent = [
+        ':host{all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;}',
+        '.cn-cursor-wrap{position:fixed;left:0;top:0;pointer-events:none;will-change:transform,opacity;opacity:0;transition:transform 180ms cubic-bezier(0.22,1,0.36,1),opacity 220ms ease;}',
+        '.cn-cursor-wrap.visible{opacity:1;}',
+        '.cn-cursor-svg{display:block;width:24px;height:24px;filter:drop-shadow(0 2px 6px rgba(15,23,42,0.45));}',
+        '.cn-pill{position:absolute;left:16px;top:16px;display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(15,23,42,0.82);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);color:#f8fafc;border:1px solid rgba(255,255,255,0.18);box-shadow:0 4px 14px rgba(0,0,0,0.28);font:500 11px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;letter-spacing:0.01em;}',
+        '.cn-dot{width:6px;height:6px;border-radius:50%;background:#60a5fa;box-shadow:0 0 8px rgba(96,165,250,0.9);flex:none;}',
+        '.cn-ripple-layer{position:fixed;inset:0;pointer-events:none;overflow:hidden;}',
+        '.cn-ripple{position:fixed;left:0;top:0;width:28px;height:28px;margin-left:-14px;margin-top:-14px;border-radius:50%;border:2px solid rgba(96,165,250,0.92);background:rgba(59,130,246,0.16);box-shadow:0 0 0 1px rgba(255,255,255,0.45);pointer-events:none;animation:cn-ripple-expand 460ms cubic-bezier(0.16,1,0.3,1) forwards;}',
+        '@keyframes cn-ripple-expand{0%{transform:translate3d(var(--rx),var(--ry),0) scale(0.32);opacity:0.95;}100%{transform:translate3d(var(--rx),var(--ry),0) scale(1.95);opacity:0;}}'
+      ].join('');
+      const rippleLayer = document.createElement('div');
+      rippleLayer.className = 'cn-ripple-layer';
+
+      const wrap = document.createElement('div');
+      wrap.className = 'cn-cursor-wrap';
+      wrap.style.transform = 'translate3d(' + cfg.x + 'px,' + cfg.y + 'px,0)';
+
+      const ns = 'http://www.w3.org/2000/svg';
+      const svg = document.createElementNS(ns, 'svg');
+      svg.setAttribute('class', 'cn-cursor-svg');
+      svg.setAttribute('viewBox', '0 0 24 24');
+      svg.setAttribute('fill', 'none');
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M3.5 2.5L19.5 11.2L12.6 13.1L9.6 19.8L3.5 2.5Z');
+      path.setAttribute('fill', 'rgba(59,130,246,0.82)');
+      path.setAttribute('stroke', 'rgba(255,255,255,0.96)');
+      path.setAttribute('stroke-width', '1.75');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.appendChild(path);
+
+      const pill = document.createElement('div');
+      pill.className = 'cn-pill';
+      const dot = document.createElement('span');
+      dot.className = 'cn-dot';
+      const labelEl = document.createElement('span');
+      pill.append(dot, labelEl);
+
+      wrap.append(svg, pill);
+      shadow.append(style, rippleLayer, wrap);
+      rootTarget.append(host);
+
+      ctrl = {
+        host,
+        wrap,
+        labelEl,
+        rippleLayer,
+        fadeTimer: null,
+      };
+      try {
+        Object.defineProperty(window, '__crossnodeAgentCursor', {
+          value: ctrl,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        });
+      } catch {
+        window.__crossnodeAgentCursor = ctrl;
+      }
+    }
+
+    if (ctrl.fadeTimer) {
+      clearTimeout(ctrl.fadeTimer);
+      ctrl.fadeTimer = null;
+    }
+    ctrl.host.style.display = '';
+    ctrl.host.style.visibility = '';
+    ctrl.labelEl.textContent = String(cfg.label || '');
+    ctrl.wrap.style.transform = 'translate3d(' + cfg.x + 'px,' + cfg.y + 'px,0)';
+    ctrl.wrap.classList.add('visible');
+
+    if (cfg.ripple) {
+      const ring = document.createElement('span');
+      ring.className = 'cn-ripple';
+      ring.style.setProperty('--rx', cfg.x + 'px');
+      ring.style.setProperty('--ry', cfg.y + 'px');
+      ctrl.rippleLayer.append(ring);
+      setTimeout(() => { ring.remove(); }, 500);
+    }
+
+    ctrl.fadeTimer = setTimeout(() => {
+      if (ctrl && ctrl.wrap) ctrl.wrap.classList.remove('visible');
+    }, 2500);
+    return true;
+  })()`;
+}
+
+function buildAgentCursorHideScript(): string {
+  return `(() => {
+    const ctrl = window.__crossnodeAgentCursor;
+    if (ctrl) {
+      if (ctrl.fadeTimer) {
+        clearTimeout(ctrl.fadeTimer);
+        ctrl.fadeTimer = null;
+      }
+      if (ctrl.wrap) ctrl.wrap.classList.remove('visible');
+      if (ctrl.rippleLayer) ctrl.rippleLayer.textContent = '';
+      if (ctrl.host) {
+        ctrl.host.style.display = 'none';
+        ctrl.host.style.visibility = 'hidden';
+      }
+    }
+    document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => {
+      el.style.display = 'none';
+      el.style.visibility = 'hidden';
+    });
+    return true;
+  })()`;
+}
+
+function buildAgentCursorDismissScript(): string {
+  return `(() => {
+    const ctrl = window.__crossnodeAgentCursor;
+    if (ctrl && ctrl.fadeTimer) {
+      clearTimeout(ctrl.fadeTimer);
+      ctrl.fadeTimer = null;
+    }
+    document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => el.remove());
+    try { delete window.__crossnodeAgentCursor; } catch { window.__crossnodeAgentCursor = undefined; }
+    return true;
+  })()`;
+}
+
+/** Fast in-page locator script resolving ref/selector/activeElement to CSS viewport center coordinates. */
+function buildLocateTargetScript(spec: {
+  ref?: string;
+  selector?: string;
+  allowActiveElement?: boolean;
+}): string {
+  const payload = JSON.stringify({
+    ref: spec.ref ?? null,
+    selector: spec.selector ?? null,
+    allowActiveElement: Boolean(spec.allowActiveElement),
+  });
+  return `(() => {
+    const spec = ${payload};
+    function isInternalOverlay(el) {
+      return el instanceof Element && (
+        el.getAttribute('data-crossnode-agent-cursor') === '1' ||
+        el.getAttribute('data-crossnode-som') === '1'
+      );
+    }
+    function queryAllDeep(selector) {
+      const out = [];
+      const seen = new Set();
+      function visit(root) {
+        try {
+          const list = root.querySelectorAll(selector);
+          for (const el of list) {
+            if (!seen.has(el) && !isInternalOverlay(el)) { seen.add(el); out.push(el); }
+          }
+        } catch { /* ignore */ }
+        const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+        for (const n of nodes) {
+          if (isInternalOverlay(n)) continue;
+          if (n.shadowRoot) visit(n.shadowRoot);
+        }
+      }
+      visit(document);
+      return out;
+    }
+    function isElVisible(el) {
+      if (!(el instanceof Element) || !el.isConnected || isInternalOverlay(el)) return false;
+      const st = getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+    function viewportCenter(el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+      const vh = window.innerHeight || document.documentElement.clientHeight || 1;
+      const left = Math.max(0, rect.left);
+      const right = Math.min(vw, rect.right);
+      const top = Math.max(0, rect.top);
+      const bottom = Math.min(vh, rect.bottom);
+      const x = right > left ? (left + right) / 2 : rect.left + rect.width / 2;
+      const y = bottom > top ? (top + bottom) / 2 : rect.top + rect.height / 2;
+      return {
+        x: Math.round(x * 100) / 100,
+        y: Math.round(y * 100) / 100,
+      };
+    }
+
+    let el = null;
+    let alreadyFocused = false;
+    if (spec.ref) {
+      el = window.__crossnodeRefs && window.__crossnodeRefs.map ? window.__crossnodeRefs.map[spec.ref] : null;
+      if (!el || !el.isConnected) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', message: 'Element ref "' + spec.ref + '" is missing or detached. Call browser_snapshot to refresh refs.' };
+      }
+    } else if (spec.selector) {
+      const matches = queryAllDeep(spec.selector);
+      if (!matches.length) {
+        return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', message: 'No element matched selector: ' + spec.selector };
+      }
+      el = matches.find(isElVisible) || matches[0];
+    } else if (spec.allowActiveElement) {
+      el = document.activeElement;
+      if (!el || el === document.body || el === document.documentElement) {
+        return { ok: false, code: 'INVALID_REQUEST', message: 'Provide ref or selector, or focus an input before typing.' };
+      }
+      alreadyFocused = true;
+    } else {
+      return { ok: false, code: 'INVALID_REQUEST', message: 'Provide ref, selector, or point {x, y}.' };
+    }
+
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
+      return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', message: 'Target element is hidden and not actionable.' };
+    }
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }
+    const center = viewportCenter(el);
+    if (!center) {
+      return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', message: 'Target element has no visible bounding box.' };
+    }
+    return { ok: true, x: center.x, y: center.y, alreadyFocused };
+  })()`;
+}
+
 /** Builds a self-contained in-page action runner piercing open Shadow DOM and supporting React/Vue & contenteditable editors. */
 function buildActionScript(step: NativeComActionStepInput): string {
   const payload = JSON.stringify(step);
@@ -502,6 +953,13 @@ function buildActionScript(step: NativeComActionStepInput): string {
       metaKey: mods.has('Meta'),
     };
 
+    function isInternalOverlay(el) {
+      return el instanceof Element && (
+        el.getAttribute('data-crossnode-agent-cursor') === '1' ||
+        el.getAttribute('data-crossnode-som') === '1'
+      );
+    }
+
     function queryAllDeep(selector) {
       const out = [];
       const seen = new Set();
@@ -509,11 +967,12 @@ function buildActionScript(step: NativeComActionStepInput): string {
         try {
           const list = root.querySelectorAll(selector);
           for (const el of list) {
-            if (!seen.has(el)) { seen.add(el); out.push(el); }
+            if (!seen.has(el) && !isInternalOverlay(el)) { seen.add(el); out.push(el); }
           }
         } catch { /* ignore */ }
         const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
         for (const n of nodes) {
+          if (isInternalOverlay(n)) continue;
           if (n.shadowRoot) visit(n.shadowRoot);
         }
       }
@@ -970,6 +1429,7 @@ export class NativeComDriver {
   private stateListeners = new Set<(state: BrowserLiveState) => void>();
   private snapshotId = 0;
   private lastTreeRecord?: { snapshot_id: number; lines: string[] };
+  private cursorActive = false;
 
   constructor(options: NativeComDriverOptions) {
     this.browserId = options.browserId;
@@ -1053,9 +1513,13 @@ export class NativeComDriver {
     if (changed) this.emitState();
   }
 
-  private postBridge<T>(endpoint: string, payload: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
+  private requestBridgeRaw(
+    endpoint: string,
+    payload: Record<string, unknown>,
+    timeoutMs = 20_000,
+  ): Promise<{ status: number; parsed: Record<string, unknown> }> {
     const body = JSON.stringify({ browser_id: this.browserId, ...payload });
-    return new Promise<T>((resolve, reject) => {
+    return new Promise((resolve, reject) => {
       const req = http.request(
         {
           hostname: this.host,
@@ -1089,17 +1553,7 @@ export class NativeComDriver {
             } catch {
               parsed = { error: raw.slice(0, 300) };
             }
-            const status = res.statusCode ?? 500;
-            if (status >= 200 && status < 300) {
-              resolve(parsed as T);
-              return;
-            }
-            const msg = typeof parsed.error === 'string' && parsed.error ? parsed.error : `Native COM bridge HTTP ${status}`;
-            if (status === 403) reject(new CrossnodeError('SCOPE_DENIED', msg));
-            else if (status === 404) reject(new CrossnodeError('BROWSER_CLOSED', msg));
-            else if (status === 400) reject(new CrossnodeError('INVALID_REQUEST', msg));
-            else if (status === 504) reject(new CrossnodeError('TIMEOUT', msg));
-            else reject(new CrossnodeError('IO_ERROR', msg));
+            resolve({ status: res.statusCode ?? 500, parsed });
           });
         },
       );
@@ -1112,6 +1566,93 @@ export class NativeComDriver {
       });
       req.end(body);
     });
+  }
+
+  private mapBridgeError(status: number, parsed: Record<string, unknown>): CrossnodeError {
+    const msg = typeof parsed.error === 'string' && parsed.error ? parsed.error : `Native COM bridge HTTP ${status}`;
+    if (status === 403) return new CrossnodeError('SCOPE_DENIED', msg);
+    if (status === 404) return new CrossnodeError('BROWSER_CLOSED', msg);
+    if (status === 400) return new CrossnodeError('INVALID_REQUEST', msg);
+    if (status === 504) return new CrossnodeError('TIMEOUT', msg);
+    return new CrossnodeError('IO_ERROR', msg);
+  }
+
+  private async postBridge<T>(endpoint: string, payload: Record<string, unknown>, timeoutMs = 20_000): Promise<T> {
+    const { status, parsed } = await this.requestBridgeRaw(endpoint, payload, timeoutMs);
+    if (status >= 200 && status < 300) {
+      return parsed as T;
+    }
+    throw this.mapBridgeError(status, parsed);
+  }
+
+  /** Dispatches structured input via POST /v1/input; returns false ONLY when endpoint itself returns 404. */
+  private async postInput(
+    payload: NativeComInputAction | { actions: NativeComInputAction[] },
+    timeoutMs = 20_000,
+  ): Promise<boolean> {
+    const { status, parsed } = await this.requestBridgeRaw('/v1/input', payload as Record<string, unknown>, timeoutMs);
+    if (status >= 200 && status < 300) {
+      if (parsed.state && typeof parsed.state === 'object') {
+        this.applyBridgeState(parsed.state as Partial<NativeComBridgeState>);
+      } else {
+        await this.refreshState().catch(() => {});
+      }
+      return true;
+    }
+    if (status === 404) {
+      const msg = typeof parsed.error === 'string' ? parsed.error : '';
+      if (/tab not found/i.test(msg)) {
+        throw this.mapBridgeError(status, parsed);
+      }
+      return false;
+    }
+    throw this.mapBridgeError(status, parsed);
+  }
+
+  private async showAgentCursor(x: number, y: number, label: string, ripple: boolean): Promise<void> {
+    if (this.closed) return;
+    this.cursorActive = true;
+    await this.evalRaw(buildAgentCursorScript({ x, y, label, ripple }), false, 2_000).catch(() => {});
+  }
+
+  private async hideAgentCursor(): Promise<void> {
+    if (this.closed) return;
+    await this.evalRaw(buildAgentCursorHideScript(), false, 2_000).catch(() => {});
+  }
+
+  private async dismissAgentCursor(): Promise<void> {
+    if (this.closed || !this.cursorActive) return;
+    this.cursorActive = false;
+    await this.evalRaw(buildAgentCursorDismissScript(), false, 2_000).catch(() => {});
+  }
+
+  private async locateTargetPoint(spec: {
+    ref?: string;
+    selector?: string;
+    point?: { x: number; y: number };
+    allowActiveElement?: boolean;
+  }): Promise<{ x: number; y: number; alreadyFocused: boolean }> {
+    if (spec.point && typeof spec.point.x === 'number' && typeof spec.point.y === 'number') {
+      if (!Number.isFinite(spec.point.x) || !Number.isFinite(spec.point.y)) {
+        fail('INVALID_REQUEST', 'Point coordinates must be finite numbers.');
+      }
+      return { x: spec.point.x, y: spec.point.y, alreadyFocused: false };
+    }
+    const res = await this.evalRaw<{
+      ok?: boolean;
+      code?: string;
+      message?: string;
+      x?: number;
+      y?: number;
+      alreadyFocused?: boolean;
+    } | null>(buildLocateTargetScript(spec));
+    if (!res || res.ok !== true || typeof res.x !== 'number' || typeof res.y !== 'number') {
+      fail(
+        typeof res?.code === 'string' && res.code ? res.code : 'ELEMENT_NOT_ACTIONABLE',
+        typeof res?.message === 'string' && res.message ? res.message : 'Unable to locate target element.',
+      );
+    }
+    return { x: res.x, y: res.y, alreadyFocused: Boolean(res.alreadyFocused) };
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -1269,6 +1810,7 @@ export class NativeComDriver {
     if (this.mode === 'owner' && this.ownerId === ownerId && this.ownerExpires > Date.now()) {
       this.automaticOwner = automatic;
       this.ownerExpires = Date.now() + ttl;
+      await this.dismissAgentCursor();
       this.emitState();
       return this.state();
     }
@@ -1279,6 +1821,7 @@ export class NativeComDriver {
     this.ownerExpires = Date.now() + ttl;
     this.agentId = null;
     this.agentExpires = 0;
+    await this.dismissAgentCursor();
     this.record?.('control.owner', { control_epoch: epoch, automatic });
     this.emitState();
     return this.state();
@@ -1307,6 +1850,7 @@ export class NativeComDriver {
     if (this.mode === 'agent' && this.agentId === sessionId) {
       this.agentId = null;
       this.agentExpires = 0;
+      await this.dismissAgentCursor();
       this.record?.('control.agent_released', { session_id: sessionId });
       this.emitState();
     }
@@ -1563,15 +2107,7 @@ export class NativeComDriver {
     await new Promise((resolve) => setTimeout(resolve, sleepMs));
   }
 
-  async executeStep(
-    step: NativeComActionStepInput,
-    assertControl: () => void,
-  ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
-    this.requireOpen();
-    assertControl();
-    if (step.action === 'wait_for' || step.action === 'wait') {
-      return this.runWaitFor(step as BrowserActionStepInput, assertControl);
-    }
+  private async runLegacyDomAction(step: NativeComActionStepInput): Promise<void> {
     const script = buildActionScript(step);
     const res = await this.evalRaw<{ ok?: boolean; code?: string; message?: string } | null>(script);
     if (!res || res.ok !== true) {
@@ -1581,6 +2117,174 @@ export class NativeComDriver {
       );
     }
     await this.refreshState().catch(() => {});
+  }
+
+  async executeStep(
+    step: NativeComActionStepInput,
+    assertControl: () => void,
+  ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
+    this.requireOpen();
+    assertControl();
+    if (step.action === 'wait_for' || step.action === 'wait') {
+      return this.runWaitFor(step as BrowserActionStepInput, assertControl);
+    }
+
+    const modMask = modifiersToBitmask(step.modifiers);
+
+    if (step.action === 'click' || step.action === 'dblclick') {
+      const target = await this.locateTargetPoint(step);
+      assertControl();
+      const label = step.action === 'dblclick' ? '双击' : '点击';
+      await this.showAgentCursor(target.x, target.y, label, true);
+      const clickCount = step.action === 'dblclick' ? 2 : (step.click_count ?? 1);
+      const handled = await this.postInput({
+        kind: 'click',
+        x: target.x,
+        y: target.y,
+        button: step.button ?? 'left',
+        click_count: clickCount,
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      });
+      if (!handled) await this.runLegacyDomAction(step);
+      return;
+    }
+
+    if (step.action === 'hover') {
+      const target = await this.locateTargetPoint(step);
+      assertControl();
+      await this.showAgentCursor(target.x, target.y, '悬停', false);
+      const handled = await this.postInput({
+        kind: 'hover',
+        x: target.x,
+        y: target.y,
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      });
+      if (!handled) await this.runLegacyDomAction(step);
+      return;
+    }
+
+    if (step.action === 'drag') {
+      const from = await this.locateTargetPoint(step);
+      const to = await this.locateTargetPoint({
+        ref: step.target_ref,
+        selector: step.target_selector,
+        point: step.target_point,
+      });
+      assertControl();
+      await this.showAgentCursor(from.x, from.y, '拖拽', true);
+      const handled = await this.postInput({
+        kind: 'drag',
+        from_x: from.x,
+        from_y: from.y,
+        to_x: to.x,
+        to_y: to.y,
+        steps: 8,
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      });
+      if (handled) {
+        await this.showAgentCursor(to.x, to.y, '拖拽', false);
+      } else {
+        await this.runLegacyDomAction(step);
+      }
+      return;
+    }
+
+    if (step.action === 'scroll') {
+      const hasTarget = Boolean(step.ref || step.selector || step.point);
+      const pos = hasTarget
+        ? await this.locateTargetPoint(step)
+        : {
+            x: Math.round((this.width > 0 ? this.width : 800) / 2),
+            y: Math.round((this.height > 0 ? this.height : 600) / 2),
+            alreadyFocused: false,
+          };
+      assertControl();
+      const deltaX = typeof step.delta_x === 'number' && Number.isFinite(step.delta_x) ? step.delta_x : 0;
+      const deltaY = typeof step.delta_y === 'number' && Number.isFinite(step.delta_y) ? step.delta_y : 480;
+      await this.showAgentCursor(pos.x, pos.y, '滚动', false);
+      const handled = await this.postInput({
+        kind: 'wheel',
+        x: pos.x,
+        y: pos.y,
+        delta_x: deltaX,
+        delta_y: deltaY,
+        ...(modMask > 0 ? { modifiers: modMask } : {}),
+      });
+      if (!handled) await this.runLegacyDomAction(step);
+      return;
+    }
+
+    if (step.action === 'fill' || step.action === 'type' || step.action === 'clear') {
+      const hasExplicitTarget = Boolean(step.ref || step.selector || step.point);
+      const target = await this.locateTargetPoint({
+        ref: step.ref,
+        selector: step.selector,
+        point: step.point,
+        allowActiveElement: !hasExplicitTarget,
+      });
+      assertControl();
+      await this.showAgentCursor(target.x, target.y, '输入', true);
+
+      const actions: NativeComInputAction[] = [];
+      if (hasExplicitTarget || !target.alreadyFocused) {
+        actions.push({
+          kind: 'click',
+          x: target.x,
+          y: target.y,
+          button: 'left',
+          click_count: 1,
+        });
+      }
+      const shouldClear = step.action === 'fill' || step.action === 'clear' || Boolean(step.clear);
+      if (shouldClear) {
+        actions.push(
+          {
+            kind: 'key',
+            key: 'a',
+            code: 'KeyA',
+            windows_virtual_key_code: 65,
+            modifiers: 2,
+          },
+          {
+            kind: 'key',
+            key: 'Backspace',
+            code: 'Backspace',
+            windows_virtual_key_code: 8,
+          },
+        );
+      }
+      const text = step.action === 'clear' ? '' : String(step.value ?? '').replace(/\r\n?/g, '\n');
+      if (text.length > 0 || actions.length === 0) {
+        actions.push({ kind: 'insert_text', text });
+      }
+      const handled = await this.postInput({ actions });
+      if (!handled) await this.runLegacyDomAction(step);
+      return;
+    }
+
+    if (step.action === 'press') {
+      const keyAction = parsePressChordToKeyAction(String(step.value || 'Enter'), step.modifiers);
+      const hasTarget = Boolean(step.ref || step.selector || step.point);
+      if (hasTarget) {
+        const target = await this.locateTargetPoint(step);
+        assertControl();
+        await this.showAgentCursor(target.x, target.y, '点击', true);
+        const handled = await this.postInput({
+          actions: [
+            { kind: 'click', x: target.x, y: target.y, button: 'left', click_count: 1 },
+            keyAction,
+          ],
+        });
+        if (!handled) await this.runLegacyDomAction(step);
+        return;
+      }
+      assertControl();
+      const handled = await this.postInput(keyAction);
+      if (!handled) await this.runLegacyDomAction(step);
+      return;
+    }
+
+    await this.runLegacyDomAction(step);
   }
 
   async executeBatch(
@@ -1791,6 +2495,7 @@ export class NativeComDriver {
     const format = options.format ?? 'auto';
     let overlayInjected = false;
     try {
+      await this.hideAgentCursor();
       if (options.annotate_refs) {
         await this.captureSnapshot({ detail: 'compact', max_elements: 160, som_annotate: true });
         overlayInjected = true;

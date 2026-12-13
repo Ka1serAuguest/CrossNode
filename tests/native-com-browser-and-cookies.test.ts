@@ -12,7 +12,12 @@ import { Host } from '../packages/p0-host/src/host.ts';
 import { Artifacts } from '../packages/coordinator/src/artifacts.ts';
 import { Browsers } from '../packages/coordinator/src/browsers.ts';
 import { EmbeddedBrowsers, nativeBridgePort } from '../packages/coordinator/src/browser-embedded.ts';
-import { NativeComDriver, verifyBridgeToken } from '../packages/coordinator/src/browser-native-com.ts';
+import {
+  NativeComDriver,
+  modifiersToBitmask,
+  parsePressChordToKeyAction,
+  verifyBridgeToken,
+} from '../packages/coordinator/src/browser-native-com.ts';
 import { TaskBrowsers } from '../packages/coordinator/src/task-browsers.ts';
 import { Services } from '../packages/coordinator/src/services.ts';
 import { WorkbenchServer } from '../packages/workbench/server.ts';
@@ -36,17 +41,21 @@ interface MockTabState {
   closed: boolean;
   somInjected: boolean;
   evalHistory: string[];
+  inputHistory: Array<Record<string, unknown>>;
+  cursorState: 'none' | 'shown' | 'hidden' | 'dismissed';
+  cursorEvents: Array<{ kind: 'show' | 'hide' | 'dismiss'; label?: string }>;
   navOps: string[];
   closeCount: number;
-  screenshotCalls: Array<{ format: string }>;
+  screenshotCalls: Array<{ format: string; cursorStateAtShot: string }>;
   largePng: boolean;
+  disableInputEndpoint: boolean;
   asyncPollCount: number;
 }
 
 async function startMockNativeComBridge(
   t: TestContext,
   embeddedRoot: string,
-  options: { token?: string; largePng?: boolean } = {},
+  options: { token?: string; largePng?: boolean; disableInputEndpoint?: boolean } = {},
 ) {
   const token = options.token ?? randomBytes(32).toString('hex');
   const tabs = new Map<string, MockTabState>();
@@ -66,10 +75,14 @@ async function startMockNativeComBridge(
         closed: false,
         somInjected: false,
         evalHistory: [],
+        inputHistory: [],
+        cursorState: 'none',
+        cursorEvents: [],
         navOps: [],
         closeCount: 0,
         screenshotCalls: [],
         largePng: Boolean(options.largePng),
+        disableInputEndpoint: Boolean(options.disableInputEndpoint),
         asyncPollCount: 0,
       };
       tabs.set(browserId, tab);
@@ -178,10 +191,46 @@ async function startMockNativeComBridge(
       const script = String(body.script ?? '');
       tab.evalHistory.push(script);
 
-      // SoM overlay toggle
-      if (script.includes('data-crossnode-som')) {
-        tab.somInjected = script.includes('attachShadow');
-        sendJson(200, { result_json: JSON.stringify(tab.somInjected ? 2 : true) });
+      // Visual agent cursor overlay (show / hide / dismiss)
+      if (script.includes('__crossnodeAgentCursor')) {
+        if (script.includes('delete window.__crossnodeAgentCursor')) {
+          tab.cursorState = 'dismissed';
+          tab.cursorEvents.push({ kind: 'dismiss' });
+        } else if (script.includes("visibility = 'hidden'")) {
+          tab.cursorState = 'hidden';
+          tab.cursorEvents.push({ kind: 'hide' });
+        } else {
+          const match = /"label":"([^"]*)"/.exec(script);
+          tab.cursorState = 'shown';
+          tab.cursorEvents.push({ kind: 'show', label: match?.[1] ?? '' });
+        }
+        sendJson(200, { result_json: 'true' });
+        return;
+      }
+
+      // Fast target locator script
+      if (script.includes('function viewportCenter(el)')) {
+        if (script.includes('"ref":"e1"')) {
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 120, y: 80, alreadyFocused: false }) });
+          return;
+        }
+        if (script.includes('"ref":"e2"')) {
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 240, y: 160, alreadyFocused: false }) });
+          return;
+        }
+        if (script.includes('"selector":"#drag-src"')) {
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 50, y: 60, alreadyFocused: false }) });
+          return;
+        }
+        if (script.includes('"selector":"#drag-dst"')) {
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 350, y: 260, alreadyFocused: false }) });
+          return;
+        }
+        if (script.includes('"allowActiveElement":true')) {
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 240, y: 160, alreadyFocused: true }) });
+          return;
+        }
+        sendJson(200, { result_json: JSON.stringify({ ok: true, x: 100, y: 100, alreadyFocused: false }) });
         return;
       }
 
@@ -202,6 +251,18 @@ async function startMockNativeComBridge(
           viewport: { width: 1024, height: 768 },
         };
         sendJson(200, { result_json: JSON.stringify(snap) });
+        return;
+      }
+
+      // SoM overlay toggle
+      if (script.includes("setAttribute('data-crossnode-som', '1')")) {
+        tab.somInjected = true;
+        sendJson(200, { result_json: JSON.stringify(2) });
+        return;
+      }
+      if (script.includes("querySelectorAll('[data-crossnode-som=\"1\"]')") && !script.includes('attachShadow')) {
+        tab.somInjected = false;
+        sendJson(200, { result_json: JSON.stringify(true) });
         return;
       }
 
@@ -267,9 +328,27 @@ async function startMockNativeComBridge(
       return;
     }
 
+    if (req.url === '/v1/input' && !tab.disableInputEndpoint) {
+      const { browser_id: _bid, ...payload } = body;
+      tab.inputHistory.push(payload);
+      const actions = Array.isArray(payload.actions)
+        ? (payload.actions as Array<Record<string, unknown>>)
+        : [payload];
+      for (const act of actions) {
+        if (act.kind === 'click' && act.x === 120 && act.y === 80) {
+          tab.title = 'Clicked Submit';
+        }
+        if (act.kind === 'insert_text') {
+          tab.title = 'Filled Prompt';
+        }
+      }
+      sendJson(200, { ok: true, state: statePayload(tab) });
+      return;
+    }
+
     if (req.url === '/v1/screenshot') {
       const format = String(body.format ?? 'auto');
-      tab.screenshotCalls.push({ format });
+      tab.screenshotCalls.push({ format, cursorStateAtShot: tab.cursorState });
       if (format === 'jpeg' || (format === 'auto' && tab.largePng)) {
         // Simulates Rust side >384KB PNG -> JPEG fallback returning compact JPEG.
         sendJson(200, {
@@ -638,7 +717,7 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   assert.match(navReload.title, /\(reloaded\)/);
   assert.deepEqual(bridge.tabs.get('tab-native-1')!.navOps, ['back', 'forward', 'reload']);
 
-  // Action (click by ref) & Batch (fill + click)
+  // Action (click by ref) & Batch (fill + click) -> structured POST /v1/input!
   const actRes = await callAgent('browser_action', {
     browser_id: 'tab-native-1',
     action: 'click',
@@ -659,6 +738,34 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   assert.equal(batchRes.status, 'succeeded');
   assert.equal(batchRes.result.batch.succeeded_steps, 2);
   assert.equal(batchRes.result.batch.failed_steps, 0);
+
+  const mockTab = bridge.tabs.get('tab-native-1')!;
+  assert.equal(mockTab.inputHistory.length, 3);
+  assert.deepEqual(mockTab.inputHistory[0], {
+    kind: 'click',
+    x: 120,
+    y: 80,
+    button: 'left',
+    click_count: 1,
+  });
+  assert.deepEqual(mockTab.inputHistory[1], {
+    actions: [
+      { kind: 'click', x: 240, y: 160, button: 'left', click_count: 1 },
+      { kind: 'key', key: 'a', code: 'KeyA', windows_virtual_key_code: 65, modifiers: 2 },
+      { kind: 'key', key: 'Backspace', code: 'Backspace', windows_virtual_key_code: 8 },
+      { kind: 'insert_text', text: 'Hello Native COM' },
+    ],
+  });
+  assert.deepEqual(mockTab.inputHistory[2], {
+    kind: 'click',
+    x: 120,
+    y: 80,
+    button: 'left',
+    click_count: 1,
+  });
+  assert.equal(mockTab.cursorState, 'shown');
+  assert.ok(mockTab.cursorEvents.some((e) => e.kind === 'show' && e.label === '点击'));
+  assert.ok(mockTab.cursorEvents.some((e) => e.kind === 'show' && e.label === '输入'));
 
   // Evaluate (sync + async Promise polling!)
   const evalSync = await callAgent('browser_eval', {
@@ -688,6 +795,11 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   assert.equal(shot.compressed, true);
   assert.equal(shot.annotate_refs, true);
   assert.equal(bridge.tabs.get('tab-native-1')!.somInjected, false, 'SoM overlay must be cleaned up after screenshot');
+  assert.equal(
+    bridge.tabs.get('tab-native-1')!.screenshotCalls[0]?.cursorStateAtShot,
+    'hidden',
+    'Visual agent cursor must be hidden right before CapturePreview screenshot',
+  );
   assert.ok(shot.id, 'screenshot must create an artifact');
 
   // Verify the screenshot artifact was auto-granted to the calling Agent session!
@@ -716,6 +828,11 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
     action: 'take',
   });
   assert.equal(ownerTake.mode, 'owner');
+  assert.equal(
+    bridge.tabs.get('tab-native-1')!.cursorState,
+    'dismissed',
+    'Visual agent cursor must be dismissed on owner takeover',
+  );
   const blockedEval = await callAgent('browser_eval', {
     browser_id: 'tab-native-1',
     expression: '1 + 1',
@@ -733,8 +850,21 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   });
   assert.equal(returned.mode, 'agent');
 
+  // Re-trigger cursor before browser_release to assert releaseAgent dismisses it cleanly.
+  await callAgent('browser_action', {
+    browser_id: 'tab-native-1',
+    action: 'hover',
+    ref: 'e1',
+    idempotency_key: 'act-hover-before-release',
+  });
+  assert.equal(bridge.tabs.get('tab-native-1')!.cursorState, 'shown');
   const released = await callAgent('browser_release', { browser_id: 'tab-native-1' });
   assert.equal(released.controller_session_id, null);
+  assert.equal(
+    bridge.tabs.get('tab-native-1')!.cursorState,
+    'dismissed',
+    'Visual agent cursor must be dismissed on browser_release',
+  );
 
   // Clean close calls /v1/close once and NEVER respawns
   const closed = await rpc('task_browsers.close', { ...scope, browser_id: 'tab-native-1' });
@@ -804,4 +934,148 @@ test('NativeComDriver handles empty initial Source URL without Invalid base URL'
   assert.equal(driver.currentUrl(), 'about:blank');
   const next = await driver.navigateRaw('https://example.com/login', 5000);
   assert.equal(next.url, 'https://example.com/login');
+});
+
+test('NativeComDriver maps press chords and sends structured /v1/input actions for click, dblclick, hover, drag, wheel, fill, type, press with clean 404 fallback', async (t) => {
+  // 1. Key chord parsing & modifier bitmask checks
+  assert.equal(modifiersToBitmask(['Alt', 'Control', 'Meta', 'Shift']), 15);
+  assert.deepEqual(parsePressChordToKeyAction('Enter'), {
+    kind: 'key',
+    key: 'Enter',
+    code: 'Enter',
+    windows_virtual_key_code: 13,
+    text: '\r',
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Control+a'), {
+    kind: 'key',
+    key: 'a',
+    code: 'KeyA',
+    windows_virtual_key_code: 65,
+    modifiers: 2,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Ctrl+Shift+Enter'), {
+    kind: 'key',
+    key: 'Enter',
+    code: 'Enter',
+    windows_virtual_key_code: 13,
+    modifiers: 10,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Space'), {
+    kind: 'key',
+    key: ' ',
+    code: 'Space',
+    windows_virtual_key_code: 32,
+    text: ' ',
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Alt+ArrowLeft'), {
+    kind: 'key',
+    key: 'ArrowLeft',
+    code: 'ArrowLeft',
+    windows_virtual_key_code: 37,
+    modifiers: 1,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Tab'), {
+    kind: 'key',
+    key: 'Tab',
+    code: 'Tab',
+    windows_virtual_key_code: 9,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Escape'), {
+    kind: 'key',
+    key: 'Escape',
+    code: 'Escape',
+    windows_virtual_key_code: 27,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('Delete'), {
+    kind: 'key',
+    key: 'Delete',
+    code: 'Delete',
+    windows_virtual_key_code: 46,
+  });
+  assert.deepEqual(parsePressChordToKeyAction('7'), {
+    kind: 'key',
+    key: '7',
+    code: 'Digit7',
+    windows_virtual_key_code: 55,
+    text: '7',
+  });
+
+  // 2. Structured /v1/input calls across all interactive actions
+  const embeddedRoot = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'crossnode-native-com-input-'));
+  t.after(async () => {
+    await fs.rm(embeddedRoot, { recursive: true, force: true });
+  });
+  const bridge = await startMockNativeComBridge(t, embeddedRoot);
+  const driver = new NativeComDriver({
+    browserId: 'tab-input',
+    projectId: 'proj-input',
+    origin: 'https://example.org',
+    nativeUrl: bridge.nativeUrl,
+    token: bridge.token,
+    width: 1000,
+    height: 800,
+  });
+  const noop = () => {};
+
+  await driver.executeStep({ action: 'click', ref: 'e1', button: 'right' }, noop);
+  await driver.executeStep({ action: 'dblclick', point: { x: 75, y: 95 } }, noop);
+  await driver.executeStep({ action: 'hover', ref: 'e1' }, noop);
+  await driver.executeStep({ action: 'drag', selector: '#drag-src', target_selector: '#drag-dst' }, noop);
+  await driver.executeStep({ action: 'scroll', delta_x: 10, delta_y: 360 }, noop);
+  await driver.executeStep({ action: 'fill', ref: 'e2', value: '蓝猫测试 Flow 0.4.5-k' }, noop);
+  await driver.executeStep({ action: 'type', ref: 'e2', value: ' tail' }, noop);
+  await driver.executeStep({ action: 'press', value: 'Enter' }, noop);
+  await driver.executeStep({ action: 'press', value: 'Control+a' }, noop);
+
+  const tab = bridge.tabs.get('tab-input')!;
+  assert.deepEqual(tab.inputHistory, [
+    { kind: 'click', x: 120, y: 80, button: 'right', click_count: 1 },
+    { kind: 'click', x: 75, y: 95, button: 'left', click_count: 2 },
+    { kind: 'hover', x: 120, y: 80 },
+    { kind: 'drag', from_x: 50, from_y: 60, to_x: 350, to_y: 260, steps: 8 },
+    { kind: 'wheel', x: 500, y: 400, delta_x: 10, delta_y: 360 },
+    {
+      actions: [
+        { kind: 'click', x: 240, y: 160, button: 'left', click_count: 1 },
+        { kind: 'key', key: 'a', code: 'KeyA', windows_virtual_key_code: 65, modifiers: 2 },
+        { kind: 'key', key: 'Backspace', code: 'Backspace', windows_virtual_key_code: 8 },
+        { kind: 'insert_text', text: '蓝猫测试 Flow 0.4.5-k' },
+      ],
+    },
+    {
+      actions: [
+        { kind: 'click', x: 240, y: 160, button: 'left', click_count: 1 },
+        { kind: 'insert_text', text: ' tail' },
+      ],
+    },
+    { kind: 'key', key: 'Enter', code: 'Enter', windows_virtual_key_code: 13, text: '\r' },
+    { kind: 'key', key: 'a', code: 'KeyA', windows_virtual_key_code: 65, modifiers: 2 },
+  ]);
+
+  const labels = tab.cursorEvents.filter((e) => e.kind === 'show').map((e) => e.label);
+  for (const expectedLabel of ['点击', '双击', '悬停', '拖拽', '滚动', '输入']) {
+    assert.ok(labels.includes(expectedLabel), `Expected visual cursor label "${expectedLabel}"`);
+  }
+
+  // 3. Clean 404 fallback ONLY when /v1/input endpoint itself returns 404 (older mock bridge)
+  const legacyBridge = await startMockNativeComBridge(t, embeddedRoot, { disableInputEndpoint: true });
+  const legacyDriver = new NativeComDriver({
+    browserId: 'tab-legacy',
+    projectId: 'proj-legacy',
+    origin: 'https://example.org',
+    nativeUrl: legacyBridge.nativeUrl,
+    token: legacyBridge.token,
+    width: 800,
+    height: 600,
+  });
+  await legacyDriver.executeStep({ action: 'click', ref: 'e1' }, noop);
+  const legacyTab = legacyBridge.tabs.get('tab-legacy')!;
+  assert.equal(legacyTab.inputHistory.length, 0);
+  assert.equal(legacyTab.title, 'Clicked Submit', '404 on /v1/input must fall back to legacy DOM action');
+
+  // 4. Closed tab returning 404 "Tab not found" must still reject with BROWSER_CLOSED (not fall back)
+  tab.closed = true;
+  await assert.rejects(() => driver.executeStep({ action: 'press', value: 'Enter' }, noop), {
+    code: 'BROWSER_CLOSED',
+  });
 });

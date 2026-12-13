@@ -49,6 +49,11 @@ mod win {
     const MAX_BRIDGE_BODY_BYTES: usize = 8 * 1024 * 1024;
     const MAX_BRIDGE_CONCURRENCY: usize = 32;
     const MAX_IMPORT_COOKIES: usize = 5000;
+    const MAX_INPUT_ACTIONS: usize = 32;
+    const MAX_INPUT_COORD: f64 = 100_000.0;
+    const MAX_WHEEL_DELTA: f64 = 100_000.0;
+    const MAX_INSERT_TEXT_CHARS: usize = 65_536;
+    const MAX_KEY_STR_CHARS: usize = 64;
     const NATIVE_BRIDGE_FILE: &str = ".native-com-bridge.json";
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -937,6 +942,456 @@ mod win {
         })
     }
 
+    // Strict compile-time whitelist of in-process WebView2 CDP Input methods.
+    // NEVER add Runtime.enable, Page.*, or arbitrary CDP methods here.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AllowedInputMethod {
+        DispatchMouseEvent,
+        DispatchKeyEvent,
+        InsertText,
+    }
+
+    impl AllowedInputMethod {
+        fn as_str(self) -> &'static str {
+            match self {
+                Self::DispatchMouseEvent => "Input.dispatchMouseEvent",
+                Self::DispatchKeyEvent => "Input.dispatchKeyEvent",
+                Self::InsertText => "Input.insertText",
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct InputProtocolStep {
+        method: AllowedInputMethod,
+        params: Value,
+    }
+
+    fn parse_clamped_coord(v: &Value, key: &str) -> Result<f64, (u16, String)> {
+        v.get(key)
+            .and_then(Value::as_f64)
+            .filter(|n| n.is_finite())
+            .map(|n| n.clamp(0.0, MAX_INPUT_COORD))
+            .ok_or_else(|| (400, err(format!("Invalid or missing coordinate: {key}"))))
+    }
+
+    fn parse_clamped_delta(v: &Value, key: &str) -> Result<f64, (u16, String)> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(0.0),
+            Some(raw) => raw
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(-MAX_WHEEL_DELTA, MAX_WHEEL_DELTA))
+                .ok_or_else(|| (400, err(format!("Invalid wheel delta: {key}")))),
+        }
+    }
+
+    fn parse_modifiers(v: &Value) -> Result<u32, (u16, String)> {
+        match v.get("modifiers") {
+            None | Some(Value::Null) => Ok(0),
+            Some(raw) => raw
+                .as_u64()
+                .map(|n| (n as u32) & 0x0f)
+                .ok_or_else(|| (400, err("Invalid modifiers bitmask"))),
+        }
+    }
+
+    fn parse_mouse_button(
+        v: &Value,
+        default_btn: &'static str,
+    ) -> Result<(&'static str, u32), (u16, String)> {
+        let name = match v.get("button") {
+            None | Some(Value::Null) => default_btn,
+            Some(raw) => raw
+                .as_str()
+                .ok_or_else(|| (400, err("Invalid mouse button")))?,
+        };
+        match name {
+            "left" => Ok(("left", 1)),
+            "right" => Ok(("right", 2)),
+            "middle" => Ok(("middle", 4)),
+            _ => Err((400, err("Unsupported mouse button"))),
+        }
+    }
+
+    fn parse_click_count(v: &Value, default_count: u8) -> Result<u8, (u16, String)> {
+        match v.get("click_count") {
+            None | Some(Value::Null) => Ok(default_count),
+            Some(raw) => raw
+                .as_u64()
+                .map(|n| n.clamp(1, 3) as u8)
+                .ok_or_else(|| (400, err("Invalid click_count"))),
+        }
+    }
+
+    fn parse_drag_steps(v: &Value) -> Result<u32, (u16, String)> {
+        match v.get("steps") {
+            None | Some(Value::Null) => Ok(8),
+            Some(raw) => raw
+                .as_u64()
+                .map(|n| n.clamp(2, 24) as u32)
+                .ok_or_else(|| (400, err("Invalid drag steps"))),
+        }
+    }
+
+    fn parse_optional_bounded_str(
+        v: &Value,
+        key: &str,
+        max_chars: usize,
+    ) -> Result<Option<String>, (u16, String)> {
+        match v.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(raw) => {
+                let s = raw
+                    .as_str()
+                    .ok_or_else(|| (400, err(format!("Invalid string field: {key}"))))?;
+                if s.chars().count() > max_chars {
+                    return Err((400, err(format!("Field {key} exceeds maximum length"))));
+                }
+                Ok(Some(s.to_owned()))
+            }
+        }
+    }
+
+    fn parse_windows_vk(v: &Value) -> Result<Option<i32>, (u16, String)> {
+        match v.get("windows_virtual_key_code") {
+            None | Some(Value::Null) => Ok(None),
+            Some(raw) => {
+                let n = raw
+                    .as_i64()
+                    .ok_or_else(|| (400, err("Invalid windows_virtual_key_code")))?;
+                if !(0..=0xFFFF).contains(&n) {
+                    return Err((400, err("windows_virtual_key_code out of range")));
+                }
+                Ok(Some(n as i32))
+            }
+        }
+    }
+
+    fn parse_single_input_action(
+        item: &Value,
+        out: &mut Vec<InputProtocolStep>,
+    ) -> Result<(), (u16, String)> {
+        if !item.is_object() {
+            return Err((400, err("Input action must be a JSON object")));
+        }
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (400, err("Missing input action kind")))?;
+
+        match kind {
+            "click" | "dblclick" | "rightclick" => {
+                let x = parse_clamped_coord(item, "x")?;
+                let y = parse_clamped_coord(item, "y")?;
+                let default_btn = if kind == "rightclick" { "right" } else { "left" };
+                let default_count = if kind == "dblclick" { 2 } else { 1 };
+                let (button, buttons_mask) = parse_mouse_button(item, default_btn)?;
+                let click_count = parse_click_count(item, default_count)?;
+                let modifiers = parse_modifiers(item)?;
+
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mouseMoved",
+                        "x": x,
+                        "y": y,
+                        "button": "none",
+                        "buttons": 0,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                for click_index in 1..=click_count {
+                    out.push(InputProtocolStep {
+                        method: AllowedInputMethod::DispatchMouseEvent,
+                        params: json!({
+                            "type": "mousePressed",
+                            "x": x,
+                            "y": y,
+                            "button": button,
+                            "buttons": buttons_mask,
+                            "clickCount": click_index,
+                            "modifiers": modifiers,
+                            "pointerType": "mouse",
+                        }),
+                    });
+                    out.push(InputProtocolStep {
+                        method: AllowedInputMethod::DispatchMouseEvent,
+                        params: json!({
+                            "type": "mouseReleased",
+                            "x": x,
+                            "y": y,
+                            "button": button,
+                            "buttons": 0,
+                            "clickCount": click_index,
+                            "modifiers": modifiers,
+                            "pointerType": "mouse",
+                        }),
+                    });
+                }
+                Ok(())
+            }
+            "hover" => {
+                let x = parse_clamped_coord(item, "x")?;
+                let y = parse_clamped_coord(item, "y")?;
+                let modifiers = parse_modifiers(item)?;
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mouseMoved",
+                        "x": x,
+                        "y": y,
+                        "button": "none",
+                        "buttons": 0,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                Ok(())
+            }
+            "drag" => {
+                let from_x = parse_clamped_coord(item, "from_x")?;
+                let from_y = parse_clamped_coord(item, "from_y")?;
+                let to_x = parse_clamped_coord(item, "to_x")?;
+                let to_y = parse_clamped_coord(item, "to_y")?;
+                let steps = parse_drag_steps(item)?;
+                let modifiers = parse_modifiers(item)?;
+
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mouseMoved",
+                        "x": from_x,
+                        "y": from_y,
+                        "button": "none",
+                        "buttons": 0,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mousePressed",
+                        "x": from_x,
+                        "y": from_y,
+                        "button": "left",
+                        "buttons": 1,
+                        "clickCount": 1,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                for step_idx in 1..=steps {
+                    let (mx, my) = if step_idx == steps {
+                        (to_x, to_y)
+                    } else {
+                        let t = f64::from(step_idx) / f64::from(steps);
+                        (from_x + (to_x - from_x) * t, from_y + (to_y - from_y) * t)
+                    };
+                    out.push(InputProtocolStep {
+                        method: AllowedInputMethod::DispatchMouseEvent,
+                        params: json!({
+                            "type": "mouseMoved",
+                            "x": mx,
+                            "y": my,
+                            "button": "left",
+                            "buttons": 1,
+                            "modifiers": modifiers,
+                            "pointerType": "mouse",
+                        }),
+                    });
+                }
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mouseReleased",
+                        "x": to_x,
+                        "y": to_y,
+                        "button": "left",
+                        "buttons": 0,
+                        "clickCount": 1,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                Ok(())
+            }
+            "wheel" => {
+                let x = parse_clamped_coord(item, "x")?;
+                let y = parse_clamped_coord(item, "y")?;
+                let delta_x = parse_clamped_delta(item, "delta_x")?;
+                let delta_y = parse_clamped_delta(item, "delta_y")?;
+                let modifiers = parse_modifiers(item)?;
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchMouseEvent,
+                    params: json!({
+                        "type": "mouseWheel",
+                        "x": x,
+                        "y": y,
+                        "deltaX": delta_x,
+                        "deltaY": delta_y,
+                        "modifiers": modifiers,
+                        "pointerType": "mouse",
+                    }),
+                });
+                Ok(())
+            }
+            "insert_text" => {
+                let text = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (400, err("Missing insert_text text")))?;
+                if text.chars().count() > MAX_INSERT_TEXT_CHARS {
+                    return Err((400, err("insert_text exceeds maximum character limit")));
+                }
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::InsertText,
+                    params: json!({ "text": text }),
+                });
+                Ok(())
+            }
+            "key" => {
+                let key = item
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| (400, err("Missing key")))?;
+                if key.chars().count() > MAX_KEY_STR_CHARS {
+                    return Err((400, err("key exceeds maximum length")));
+                }
+                let code = parse_optional_bounded_str(item, "code", MAX_KEY_STR_CHARS)?;
+                let text = parse_optional_bounded_str(item, "text", MAX_KEY_STR_CHARS)?
+                    .filter(|s| !s.is_empty());
+                let vk = parse_windows_vk(item)?;
+                let modifiers = parse_modifiers(item)?;
+
+                let mut down = serde_json::Map::new();
+                down.insert(
+                    "type".into(),
+                    json!(if text.is_some() {
+                        "keyDown"
+                    } else {
+                        "rawKeyDown"
+                    }),
+                );
+                down.insert("key".into(), json!(key));
+                down.insert("modifiers".into(), json!(modifiers));
+                if let Some(ref c) = code {
+                    down.insert("code".into(), json!(c));
+                }
+                if let Some(ref t) = text {
+                    down.insert("text".into(), json!(t));
+                    down.insert("unmodifiedText".into(), json!(t));
+                }
+                if let Some(vk_code) = vk {
+                    down.insert("windowsVirtualKeyCode".into(), json!(vk_code));
+                    down.insert("nativeVirtualKeyCode".into(), json!(vk_code));
+                }
+
+                let mut up = serde_json::Map::new();
+                up.insert("type".into(), json!("keyUp"));
+                up.insert("key".into(), json!(key));
+                up.insert("modifiers".into(), json!(modifiers));
+                if let Some(ref c) = code {
+                    up.insert("code".into(), json!(c));
+                }
+                if let Some(vk_code) = vk {
+                    up.insert("windowsVirtualKeyCode".into(), json!(vk_code));
+                    up.insert("nativeVirtualKeyCode".into(), json!(vk_code));
+                }
+
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchKeyEvent,
+                    params: Value::Object(down),
+                });
+                out.push(InputProtocolStep {
+                    method: AllowedInputMethod::DispatchKeyEvent,
+                    params: Value::Object(up),
+                });
+                Ok(())
+            }
+            _ => Err((400, err(format!("Unsupported input action kind: {kind}")))),
+        }
+    }
+
+    fn parse_input_payload(body: &Value) -> Result<Vec<InputProtocolStep>, (u16, String)> {
+        let mut steps = Vec::new();
+        if let Some(actions) = body.get("actions") {
+            let list = actions
+                .as_array()
+                .ok_or_else(|| (400, err("Input actions must be a JSON array")))?;
+            if list.is_empty() {
+                return Err((400, err("Input actions array must not be empty")));
+            }
+            if list.len() > MAX_INPUT_ACTIONS {
+                return Err((400, err("Input actions array exceeds 32 steps")));
+            }
+            for item in list {
+                parse_single_input_action(item, &mut steps)?;
+            }
+        } else {
+            parse_single_input_action(body, &mut steps)?;
+        }
+        Ok(steps)
+    }
+
+    fn invoke_whitelisted_input_step(
+        window: &WebviewWindow,
+        browser_id: &str,
+        use_popup: bool,
+        step: InputProtocolStep,
+        timeout: Duration,
+    ) -> Result<(), (u16, String)> {
+        let (tx, rx) = oneshot::channel::<Result<(), (u16, String)>>();
+        let bid = browser_id.to_owned();
+        let method_name = step.method.as_str();
+        let params_json = step.params.to_string();
+        window
+            .run_on_main_thread(move || {
+                let Some(t) = tab(&bid) else {
+                    let _ = tx.send(Err((404, err("Tab not found"))));
+                    return;
+                };
+                let core = match t.target_core(use_popup) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err((500, err(e))));
+                        return;
+                    }
+                };
+                let tx_slot = Rc::new(RefCell::new(Some(tx)));
+                let cb_slot = tx_slot.clone();
+                let call_res = unsafe {
+                    core.CallDevToolsProtocolMethod(
+                        &HSTRING::from(method_name),
+                        &HSTRING::from(params_json),
+                        &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                            move |status, _data| {
+                                if let Some(sender) = cb_slot.borrow_mut().take() {
+                                    let out = status.map(|_| ()).map_err(|e| (500, err(e)));
+                                    let _ = sender.send(out);
+                                }
+                                Ok(())
+                            },
+                        )),
+                    )
+                };
+                if let Err(e) = call_res
+                    && let Some(sender) = tx_slot.borrow_mut().take()
+                {
+                    let _ = sender.send(Err((500, err(e))));
+                }
+            })
+            .map_err(|e| (500, err(e)))?;
+
+        match wait_with_timeout(timeout, rx) {
+            Some(res) => res,
+            None => Err((504, err("WebView2 input operation timed out"))),
+        }
+    }
+
     fn capture_tab_preview(
         window: &WebviewWindow,
         browser_id: String,
@@ -1246,6 +1701,26 @@ mod win {
                     "mime_type": mime_type,
                     "bytes": len,
                 }))
+            }
+            "/v1/input" => {
+                let use_popup = body["use_popup"].as_bool().unwrap_or(false);
+                let steps = parse_input_payload(body)?;
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                for step in steps {
+                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remain.is_zero() {
+                        return Err((504, err("WebView2 input sequence timed out")));
+                    }
+                    invoke_whitelisted_input_step(
+                        window,
+                        &browser_id,
+                        use_popup,
+                        step,
+                        remain.min(Duration::from_secs(5)),
+                    )?;
+                }
+                let state = bridge_tab_state(window, browser_id)?;
+                Ok(json!({ "ok": true, "state": state }))
             }
             "/v1/close" => {
                 run_main_async(window, Duration::from_secs(5), move |tx| {
@@ -2279,6 +2754,180 @@ mod win {
             assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
             assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
             assert_eq!(encode_base64(&[0x89, 0x50, 0x4e, 0x47]), "iVBORw==");
+        }
+        #[test]
+        fn input_payload_click_dblclick_rightclick_serialization_and_clamping() {
+            // Single click with negative and oversized coordinate clamping + click_count clamping
+            let steps = parse_input_payload(&json!({
+                "kind": "click",
+                "x": -12.5,
+                "y": 250_000.0,
+                "click_count": 9,
+                "modifiers": 0xff
+            }))
+            .unwrap();
+            // mouseMoved + 3 * (mousePressed + mouseReleased) = 7 steps
+            assert_eq!(steps.len(), 7);
+            assert!(steps.iter().all(|s| s.method == AllowedInputMethod::DispatchMouseEvent));
+            assert_eq!(steps[0].method.as_str(), "Input.dispatchMouseEvent");
+            assert_eq!(steps[0].params["type"], "mouseMoved");
+            assert_eq!(steps[0].params["x"], 0.0);
+            assert_eq!(steps[0].params["y"], MAX_INPUT_COORD);
+            assert_eq!(steps[0].params["modifiers"], 0x0f);
+            assert_eq!(steps[1].params["type"], "mousePressed");
+            assert_eq!(steps[1].params["button"], "left");
+            assert_eq!(steps[1].params["buttons"], 1);
+            assert_eq!(steps[1].params["clickCount"], 1);
+            assert_eq!(steps[5].params["clickCount"], 3);
+            assert_eq!(steps[6].params["type"], "mouseReleased");
+            assert_eq!(steps[6].params["buttons"], 0);
+            assert_eq!(steps[6].params["clickCount"], 3);
+
+            // dblclick defaults click_count to 2
+            let dbl = parse_input_payload(&json!({ "kind": "dblclick", "x": 40, "y": 50 })).unwrap();
+            assert_eq!(dbl.len(), 5);
+            assert_eq!(dbl[3].params["clickCount"], 2);
+            assert_eq!(dbl[4].params["clickCount"], 2);
+
+            // rightclick defaults button to right (buttons=2)
+            let right = parse_input_payload(&json!({ "kind": "rightclick", "x": 15, "y": 25 })).unwrap();
+            assert_eq!(right.len(), 3);
+            assert_eq!(right[1].params["button"], "right");
+            assert_eq!(right[1].params["buttons"], 2);
+            assert_eq!(right[2].params["button"], "right");
+            assert_eq!(right[2].params["buttons"], 0);
+        }
+        #[test]
+        fn input_payload_hover_drag_wheel_serialization_and_step_clamping() {
+            let hover = parse_input_payload(&json!({ "kind": "hover", "x": 120.5, "y": 88.25, "modifiers": 8 })).unwrap();
+            assert_eq!(hover.len(), 1);
+            assert_eq!(hover[0].method, AllowedInputMethod::DispatchMouseEvent);
+            assert_eq!(hover[0].params["type"], "mouseMoved");
+            assert_eq!(hover[0].params["x"], 120.5);
+            assert_eq!(hover[0].params["y"], 88.25);
+            assert_eq!(hover[0].params["modifiers"], 8);
+
+            // drag steps clamped 2..=24 (1 -> 2, 100 -> 24)
+            let drag_min = parse_input_payload(&json!({
+                "kind": "drag",
+                "from_x": 10,
+                "from_y": 20,
+                "to_x": 110,
+                "to_y": 220,
+                "steps": 1
+            }))
+            .unwrap();
+            // mouseMoved + mousePressed + 2*mouseMoved + mouseReleased = 5
+            assert_eq!(drag_min.len(), 5);
+            assert_eq!(drag_min[1].params["type"], "mousePressed");
+            assert_eq!(drag_min[1].params["buttons"], 1);
+            assert_eq!(drag_min[2].params["type"], "mouseMoved");
+            assert_eq!(drag_min[2].params["buttons"], 1);
+            assert_eq!(drag_min[2].params["x"], 60.0);
+            assert_eq!(drag_min[2].params["y"], 120.0);
+            assert_eq!(drag_min[3].params["x"], 110.0);
+            assert_eq!(drag_min[3].params["y"], 220.0);
+            assert_eq!(drag_min[4].params["type"], "mouseReleased");
+            assert_eq!(drag_min[4].params["buttons"], 0);
+
+            let drag_max = parse_input_payload(&json!({
+                "kind": "drag",
+                "from_x": 0,
+                "from_y": 0,
+                "to_x": 240,
+                "to_y": 0,
+                "steps": 99
+            }))
+            .unwrap();
+            // mouseMoved + mousePressed + 24*mouseMoved + mouseReleased = 27
+            assert_eq!(drag_max.len(), 27);
+
+            // wheel allows negative deltas and clamps extreme deltas
+            let wheel = parse_input_payload(&json!({
+                "kind": "wheel",
+                "x": 300,
+                "y": 400,
+                "delta_x": -250_000.0,
+                "delta_y": 320.0
+            }))
+            .unwrap();
+            assert_eq!(wheel.len(), 1);
+            assert_eq!(wheel[0].params["type"], "mouseWheel");
+            assert_eq!(wheel[0].params["deltaX"], -MAX_WHEEL_DELTA);
+            assert_eq!(wheel[0].params["deltaY"], 320.0);
+        }
+        #[test]
+        fn input_payload_key_insert_text_and_compound_actions() {
+            // Compound fill sequence: click + Ctrl+a + Backspace + insert_text
+            let steps = parse_input_payload(&json!({
+                "actions": [
+                    { "kind": "click", "x": 100, "y": 200 },
+                    { "kind": "key", "key": "a", "code": "KeyA", "windows_virtual_key_code": 65, "modifiers": 2 },
+                    { "kind": "key", "key": "Backspace", "code": "Backspace", "windows_virtual_key_code": 8 },
+                    { "kind": "insert_text", "text": "蓝猫测试 Flow 0.4.5-k" },
+                    { "kind": "key", "key": "Enter", "code": "Enter", "text": "\r", "windows_virtual_key_code": 13 }
+                ]
+            }))
+            .unwrap();
+            // click(3) + key(2) + key(2) + insert_text(1) + key(2) = 10
+            assert_eq!(steps.len(), 10);
+            // Ctrl+a uses rawKeyDown (no text)
+            assert_eq!(steps[3].method, AllowedInputMethod::DispatchKeyEvent);
+            assert_eq!(steps[3].params["type"], "rawKeyDown");
+            assert_eq!(steps[3].params["modifiers"], 2);
+            assert_eq!(steps[3].params["windowsVirtualKeyCode"], 65);
+            assert!(steps[3].params.get("text").is_none());
+            assert_eq!(steps[4].params["type"], "keyUp");
+            // insert_text
+            assert_eq!(steps[7].method, AllowedInputMethod::InsertText);
+            assert_eq!(steps[7].method.as_str(), "Input.insertText");
+            assert_eq!(steps[7].params["text"], "蓝猫测试 Flow 0.4.5-k");
+            // Enter with text uses keyDown + text/unmodifiedText
+            assert_eq!(steps[8].method, AllowedInputMethod::DispatchKeyEvent);
+            assert_eq!(steps[8].params["type"], "keyDown");
+            assert_eq!(steps[8].params["text"], "\r");
+            assert_eq!(steps[8].params["unmodifiedText"], "\r");
+            assert_eq!(steps[8].params["windowsVirtualKeyCode"], 13);
+            assert_eq!(steps[9].params["type"], "keyUp");
+        }
+        #[test]
+        fn input_payload_validation_rejects_bad_requests() {
+            assert_eq!(parse_input_payload(&json!({})).unwrap_err().0, 400);
+            assert_eq!(parse_input_payload(&json!({ "actions": [] })).unwrap_err().0, 400);
+            let too_many: Vec<Value> = (0..33)
+                .map(|_| json!({ "kind": "hover", "x": 1, "y": 1 }))
+                .collect();
+            assert_eq!(parse_input_payload(&json!({ "actions": too_many })).unwrap_err().0, 400);
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "Runtime.enable" })).unwrap_err().0,
+                400
+            );
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "click", "x": "bad", "y": 10 })).unwrap_err().0,
+                400
+            );
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "click", "x": 10, "y": 10, "button": "side" }))
+                    .unwrap_err()
+                    .0,
+                400
+            );
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "insert_text", "text": "x".repeat(MAX_INSERT_TEXT_CHARS + 1) }))
+                    .unwrap_err()
+                    .0,
+                400
+            );
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "key", "key": "" })).unwrap_err().0,
+                400
+            );
+            assert_eq!(
+                parse_input_payload(&json!({ "kind": "key", "key": "a", "windows_virtual_key_code": -1 }))
+                    .unwrap_err()
+                    .0,
+                400
+            );
         }
     }
 }

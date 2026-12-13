@@ -1338,6 +1338,12 @@ export class BrowserAxTracker {
           const children = node.children;
           for (let i = 0; i < children.length; i++) {
             const el = children[i]!;
+            if (
+              el.getAttribute('data-crossnode-agent-cursor') === '1' ||
+              el.getAttribute('data-crossnode-som') === '1'
+            ) {
+              continue;
+            }
             if (!isVisible(el)) continue;
             const role = inferRole(el);
             if (isInteractive(el, role)) {
