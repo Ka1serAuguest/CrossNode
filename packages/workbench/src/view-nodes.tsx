@@ -1,7 +1,7 @@
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { mutate, read, toApiError, type ApiError, type Data, type Params } from './lib-api.ts';
-import { useFeature } from './lib-caps.ts';
+import { reloadCapabilities, useFeature } from './lib-caps.ts';
 import { useResource } from './lib-hooks.ts';
 import { capacity, clock, clockSeconds, duration, ago, percent } from './lib-format.ts';
 import { credentialReason, errorHint, FIXTURE_DENIED, telemetryReason, telemetryWarning } from './lib-labels.ts';
@@ -102,6 +102,7 @@ export function NodesView() {
             tone="wait"
             title={guided.error ? agentT("无法读取后端能力", "Cannot read backend capabilities") : guided.flag === false ? agentT("当前后端不支持引导式接入", "This backend does not support guided setup") : agentT("运行中的后端没有声明引导式接入", "This backend does not advertise guided setup")}
             detail={guided.error ? <span className="mono">{guided.error.code}</span> : undefined}
+            action={guided.error ? <Button small icon="refresh" onClick={() => void reloadCapabilities()}>{agentT("重新读取后端能力", "Retry capability check")}</Button> : undefined}
           >
             {guided.error
               ? agentT("读不到 system.capabilities，所以不确定「接入服务器」是否可用。「高级登记」不受影响。", "Cannot read backend capabilities. Guided setup availability is unknown; advanced registration remains available.")
@@ -517,7 +518,9 @@ function NodeServerRow({
 
             {!telemetrySupported && !feature.loading ? (
               <p className="tele-note">
-                {feature.flag === false
+                {feature.error
+                  ? <Button small icon="refresh" onClick={() => void reloadCapabilities()}>{agentT("重新读取后端能力", "Retry capability check")}</Button>
+                  : feature.flag === false
                   ? agentT('后端声明不支持节点硬件监控。', 'The backend does not support node hardware monitoring.')
                   : agentT('运行中的后端尚未载入硬件监控模块，重启后端后生效。', 'Restart the backend to enable hardware telemetry.')}
               </p>
@@ -722,7 +725,7 @@ function NodeCredentials({ node }: { node: NodeRecord }) {
       <span className="cred">
         {method}
         <span className="cred-sub">
-          {feature.loading ? '' : feature.flag === false ? agentT("后端不支持保存认证；每次连接时提供", "Backend cannot save credentials; enter them for each connection") : agentT("运行中的后端未声明 saved_ssh_credentials（需重启载入新版）；每次连接时提供", "Restart the backend to enable saved credentials; enter credentials for each connection")}
+          {feature.loading ? '' : feature.error ? agentT("暂时无法读取后端能力，本次连接需要提供认证", "Cannot read backend capabilities. Enter credentials for this connection.") : feature.flag === false ? agentT("后端不支持保存认证；每次连接时提供", "Backend cannot save credentials; enter them for each connection") : agentT("运行中的后端未声明 saved_ssh_credentials（需重启载入新版）；每次连接时提供", "Restart the backend to enable saved credentials; enter credentials for each connection")}
         </span>
       </span>
     );
@@ -1244,7 +1247,7 @@ export function ConnectDialog({
                 ? agentT("正在读取本机认证状态…", "Reading saved credential status…")
                 : feature.flag === true && status.data && !status.data.available
                   ? agentT("这台电脑不能加密保存认证（", "This computer cannot encrypt credentials (") + describeCredentials(status.data) + agentT("）。凭据只用于这一次连接。", "). Credentials apply only to this connection.")
-                  : feature.flag === true
+                  : feature.flag === true || feature.error
                     ? agentT("暂时无法读取本机认证状态，这次不会保存。凭据只用于这一次连接。", "Credential status unavailable; credentials will only be used for this connection.")
                     : agentT("运行中的后端不支持保存认证（需重启载入新版）。凭据只用于这一次连接。", "Restart to enable saved credentials. Credentials apply only to this connection.")}{' '}{agentT("密码不写入浏览器，也不进入「未确认的操作」列表。", "Passwords are not stored in the browser or the unconfirmed operations list.")}</Notice>
           )}

@@ -1,12 +1,15 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use serde_json::{Value, json};
+#[cfg(any(unix, test))]
+use std::time::Instant;
 
 const MARKER_FILE: &str = "desktop-closing.json";
 const MAX_AGE_MS: u64 = 25_000;
+#[cfg(any(not(windows), test))]
 const MAX_WAIT_MS: u64 = 20_000;
 
 #[cfg(windows)]
@@ -72,20 +75,29 @@ pub fn clear_closing(control_root: &Path) {
 }
 
 #[cfg(windows)]
-fn wait_for_pid(pid: u32, budget: Duration) {
+fn wait_for_pid(pid: u32, budget: Duration) -> bool {
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_OBJECT_0: u32 = 0;
     let millis = u32::try_from(budget.as_millis()).unwrap_or(u32::MAX);
-    if millis == 0 {
-        return;
-    }
     let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
     if handle.is_null() {
-        return;
+        return std::io::Error::last_os_error().raw_os_error() == Some(87); // ERROR_INVALID_PARAMETER
     }
-    let _ = unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 };
-    unsafe {
-        CloseHandle(handle);
+    let exited = unsafe { WaitForSingleObject(handle, millis) == WAIT_OBJECT_0 };
+    unsafe { CloseHandle(handle); }
+    exited
+}
+
+/// Windows has an independent per-scope instance guard. A recycled PID in a
+/// marker must never delay opening the workbench or disturb another process.
+#[cfg(windows)]
+pub fn discard_stale_marker(control_root: &Path) {
+    let path = marker_path(control_root);
+    let Some(marker @ (pid, since)) = read_marker(&path) else { return; };
+    if (now_ms().abs_diff(since) > MAX_AGE_MS || wait_for_pid(pid, Duration::ZERO))
+        && read_marker(&path) == Some(marker)
+    {
+        let _ = fs::remove_file(path);
     }
 }
 
@@ -109,6 +121,7 @@ fn wait_for_pid(_pid: u32, _budget: Duration) {}
 
 /// If a prior desktop instance is actively tearing down, wait briefly for it to
 /// finish releasing exclusive locks before spawning the new Host.
+#[cfg(any(not(windows), test))]
 pub fn wait_if_closing(control_root: &Path) {
     let path = marker_path(control_root);
     let Some((pid, started_at_ms)) = read_marker(&path) else {
@@ -154,6 +167,23 @@ mod tests {
         clear_closing(&dir);
         assert!(path.exists(), "must not clear a marker owned by another PID");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advisory_cleanup_keeps_an_unrelated_live_pid_and_discards_a_dead_one() {
+        let dir = temp_dir("dead-owner");
+        let path = marker_path(&dir);
+        let mut child = Command::new(env!("CROSSNODE_NODE"))
+            .args(["-e", "process.stdin.resume()"]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        fs::write(&path, json!({"pid":child.id(),"started_at_ms":now_ms()}).to_string()).unwrap();
+        discard_stale_marker(&dir);
+        assert!(path.exists());
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        discard_stale_marker(&dir);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

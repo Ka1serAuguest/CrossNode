@@ -88,6 +88,9 @@ export class ManagedExtensions {
     this.mcp = mcp;
     db.exec(`CREATE TABLE IF NOT EXISTS extension_probes(
       definition_hash TEXT PRIMARY KEY, report_json TEXT NOT NULL, checked_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS extension_catalogs(
+      catalog_hash TEXT PRIMARY KEY, catalog_json TEXT NOT NULL
     );`);
   }
   private previewCore(input: ExtensionResolveInput) {
@@ -100,14 +103,11 @@ export class ManagedExtensions {
       };
     }
     const issues = [...resolved.blocking_issues];
-    if (
-      resolved.snapshot.extensions.length > 32 ||
-      Buffer.byteLength(JSON.stringify(resolved.snapshot)) > 4 * 1024 * 1024
-    )
+    const snapshotBytes = Buffer.byteLength(JSON.stringify(resolved.snapshot));
+    if (snapshotBytes > 4 * 1024 * 1024)
       issues.push({
         code: 'EXTENSION_SNAPSHOT_LIMIT',
-        message:
-          'A session supports at most 32 extensions and 4 MiB of versioned package data. Select a smaller set.',
+        message: `The full snapshot of ${resolved.snapshot.extensions.length} extensions is ${snapshotBytes} bytes (limit 4 MiB).`,
       });
     for (const record of resolved.snapshot.extensions) {
       if (record.definition.kind !== 'mcp') continue;
@@ -127,14 +127,18 @@ export class ManagedExtensions {
         });
     }
     const catalog = issues.length ? null : this.freezeCatalog(resolved.snapshot);
-    if (catalog && Buffer.byteLength(JSON.stringify(catalog)) > 2 * 1024 * 1024)
+    const catalogBytes = catalog ? Buffer.byteLength(JSON.stringify(catalog)) : null;
+    if (catalogBytes !== null && catalogBytes > 2 * 1024 * 1024)
       issues.push({
         code: 'MCP_CATALOG_LIMIT',
-        message: 'The selected MCP tool catalogs exceed 2 MiB. Select fewer tools or extensions.',
+        message: `The selected MCP tool catalogs are ${catalogBytes} bytes (limit 2 MiB).`,
       });
     return {
       snapshot: issues.length ? null : resolved.snapshot,
       resolvedSnapshot: resolved.snapshot,
+      extension_count: resolved.snapshot.extensions.length,
+      snapshot_bytes: snapshotBytes,
+      catalog_bytes: catalogBytes,
       blocking_issues: issues,
       effective_hash:
         !issues.length && catalog ? this.effectiveHash(resolved.snapshot, catalog) : null,
@@ -179,10 +183,16 @@ export class ManagedExtensions {
       preview_extensions: previewExtensions,
     };
   }
+  private notReady(issues: { code: string; message: string }[]): never {
+    const reasons = issues.map(({ code, message }) =>
+      code === 'EXTENSION_SNAPSHOT_LIMIT' || code === 'MCP_CATALOG_LIMIT' ? code + ' – ' + message : code,
+    );
+    fail('EXTENSIONS_NOT_READY', reasons.join(', '));
+  }
   prepare(input: ExtensionResolveInput, expectedHash?: string): ExtensionSnapshot {
     const preview = this.preview(input);
     if (!preview.snapshot)
-      fail('EXTENSIONS_NOT_READY', preview.blocking_issues.map((issue) => issue.code).join(', '));
+      this.notReady(preview.blocking_issues);
     if (expectedHash && preview.effective_hash !== expectedHash)
       fail(
         'VERSION_CONFLICT',
@@ -490,6 +500,8 @@ export class ManagedExtensions {
             .slice(0, 256);
         }
 
+        const warnings = [...(probeReport?.warnings ?? [])];
+        if (!allowedTools.length && warnings.length) fail('MCP_TOOLS_REQUIRED', warnings[0]!);
         if (!allowedTools.length) {
           fail(
             'MCP_TOOLS_REQUIRED',
@@ -534,8 +546,9 @@ export class ManagedExtensions {
             const p = await this.probe(record.definition.id);
             probed = p.ready;
             toolCount = p.tools.length;
-          } catch {
-            // Keep imported record; user can probe later from the MCP toolbar.
+          } catch (error) {
+            // Keep the imported definition, but surface the failed probe.
+            warnings.push(publicError(error).message);
           }
         }
 
@@ -546,7 +559,7 @@ export class ManagedExtensions {
           id: record.definition.id,
           name: definition.name,
           record,
-          warnings: [],
+          warnings,
           probed,
           tool_count: toolCount,
         });
@@ -566,7 +579,7 @@ export class ManagedExtensions {
       snapshot_hash: snapshot.snapshot_hash,
       effective_hash: catalog ? this.effectiveHash(snapshot, catalog) : null,
       skill_loading: 'crossnode_versioned_resources' as const,
-      extensions: snapshot.extensions.map((record) => this.describe(record, false)),
+      extensions: snapshot.extensions.map((record) => this.describe(record)),
       bindings: snapshot.bindings.map((record) => ({
         id: record.definition.id,
         revision: record.revision,
@@ -575,11 +588,7 @@ export class ManagedExtensions {
       changes: changes && hasExtensionChanges(changes) ? changes : null,
     };
   }
-  private describe(
-    record: ExtensionRecord,
-    includeTools: boolean,
-    catalog?: SessionExtensionCatalog,
-  ) {
+  private describe(record: ExtensionRecord) {
     const definition = record.definition;
     const common = {
       id: definition.id,
@@ -621,7 +630,6 @@ export class ManagedExtensions {
       service_origin:
         definition.transport.type === 'http' ? new URL(definition.transport.url).origin : null,
       allowed_tools: definition.allowed_tools,
-      ...(includeTools ? { tools: catalog?.catalogs[definition.id]?.tools ?? [] } : {}),
       approval: definition.approval,
       required_mode: 'execute',
       os_sandbox: false,
@@ -707,7 +715,7 @@ export class ManagedExtensions {
         (issue) => issue.dependent_extension_id ?? issue.extension_id,
       );
       if (!blocked.length || blocked.some((id) => !id || skipped.has(id)))
-        fail('EXTENSIONS_NOT_READY', preview.blocking_issues.map((issue) => issue.code).join(', '));
+        this.notReady(preview.blocking_issues);
       for (const id of blocked) skipped.add(id!);
     }
     return fail('EXTENSIONS_NOT_READY', 'The assigned extensions could not be resolved.');
@@ -789,36 +797,61 @@ export class ManagedExtensions {
       canonical({ snapshot_hash: snapshot.snapshot_hash, catalog_hash: catalog.catalog_hash }),
     );
   }
+  /** Keep catalog and per-turn references atomic even outside an outer transaction. */
+  storeSession(sessionId: string, snapshot: ExtensionSnapshot, catalog?: SessionExtensionCatalog) {
+    this.db.exec('SAVEPOINT store_session_extensions');
+    try {
+      let directory: string | null = null;
+      if (catalog) {
+        this.db.prepare('INSERT OR IGNORE INTO extension_catalogs(catalog_hash,catalog_json) VALUES(?,?)')
+          .run(catalog.catalog_hash, JSON.stringify(catalog));
+        directory = JSON.stringify({ storage: 'catalog_ref_v1', catalog_hash: catalog.catalog_hash });
+      }
+      const result = this.db.prepare(
+        'UPDATE agent_sessions SET extension_snapshot_json=?, extension_catalog_json=? WHERE id=?',
+      ).run(this.registry.encodeSnapshot(snapshot), directory, sessionId);
+      if (!result.changes) fail('NOT_FOUND', 'The extension session is missing.');
+      this.db.exec('RELEASE store_session_extensions');
+    } catch (error) {
+      this.db.exec('ROLLBACK TO store_session_extensions; RELEASE store_session_extensions');
+      throw error;
+    }
+  }
   sessionCatalog(sessionId: string): SessionExtensionCatalog | null {
     const row = this.db
       .prepare('SELECT extension_catalog_json FROM agent_sessions WHERE id=?')
       .get(sessionId);
-    if (!row?.extension_catalog_json) {
-      this.sessionCatalogCache.delete(sessionId);
-      return null;
+    if (!row?.extension_catalog_json) return null;
+    let raw = String(row.extension_catalog_json);
+    const stored = JSON.parse(raw);
+    if (stored?.storage === 'catalog_ref_v1') {
+      const shared = this.db.prepare('SELECT catalog_json FROM extension_catalogs WHERE catalog_hash=?')
+        .get(stored.catalog_hash);
+      if (!shared) fail('INVALID_EXTENSION_SNAPSHOT', 'The pinned MCP catalog is missing.');
+      raw = String(shared.catalog_json);
     }
-    const raw = String(row.extension_catalog_json);
-    const cached = this.sessionCatalogCache.get(sessionId);
+    const key = stored.catalog_hash;
+    const cached = this.sessionCatalogCache.get(key);
     if (cached && cached.raw === raw) {
-      this.sessionCatalogCache.delete(sessionId);
-      this.sessionCatalogCache.set(sessionId, cached);
+      this.sessionCatalogCache.delete(key);
+      this.sessionCatalogCache.set(key, cached);
       return cached.catalog;
     }
-    const catalog = JSON.parse(raw) as SessionExtensionCatalog;
-    if (catalog.catalog_hash !== hash(canonical(catalog.catalogs)))
+    const catalog = (stored.storage ? JSON.parse(raw) : stored) as SessionExtensionCatalog;
+    if (catalog.catalog_hash !== key || catalog.catalog_hash !== hash(canonical(catalog.catalogs)))
       fail('INVALID_EXTENSION_SNAPSHOT', 'Frozen MCP catalog integrity validation failed.');
     if (this.sessionCatalogCache.size >= ManagedExtensions.MAX_SESSION_CATALOG_CACHE) {
       const oldest = this.sessionCatalogCache.keys().next().value;
       if (oldest !== undefined) this.sessionCatalogCache.delete(oldest);
     }
-    this.sessionCatalogCache.set(sessionId, { raw, catalog });
+    this.sessionCatalogCache.set(key, { raw, catalog });
     return catalog;
   }
   sessionSnapshot(sessionId: string): ExtensionSnapshot | null {
     const row = this.db
       .prepare('SELECT extension_snapshot_json FROM agent_sessions WHERE id=?')
       .get(sessionId);
-    return row?.extension_snapshot_json ? JSON.parse(String(row.extension_snapshot_json)) : null;
+    return row?.extension_snapshot_json ? this.registry.readSnapshot(String(row.extension_snapshot_json)) : null;
   }
   private authorized(grant: Grant, ownerApproved = false): ExtensionSnapshot {
     const row = this.db
@@ -835,13 +868,13 @@ export class ManagedExtensions {
       fail('SCOPE_DENIED', 'Extensions require their own active Agent session and project grant.');
     if (!row.extension_snapshot_json)
       fail('SCOPE_DENIED', 'This session has no owner-assigned extensions.');
-    const snapshot = JSON.parse(String(row.extension_snapshot_json)) as ExtensionSnapshot;
+    const snapshot = this.registry.readSnapshot(String(row.extension_snapshot_json), true);
     if (
       snapshot.context.session_id !== grant.session_id ||
       snapshot.context.project_id !== grant.workspace_id
     )
       fail('SCOPE_DENIED', 'Extension snapshot ownership does not match.');
-    return this.registry.validateSnapshot(snapshot);
+    return snapshot;
   }
   policy(grant: Grant, args: Record<string, unknown>, ownerApproved = false) {
     const snapshot = this.authorized(grant, ownerApproved);
@@ -936,6 +969,75 @@ export class ManagedExtensions {
       }
     }
   }
+  // Offset counts entries. Only an oversized MCP has multiple entries, each with complete
+  // tools. Old bridges already iterate next_offset and flatten each entry's tools.
+  private catalogPage(
+    snapshot: ExtensionSnapshot,
+    catalog: SessionExtensionCatalog | null,
+    offset: number,
+    limit: number,
+    filter: Record<string, unknown>,
+  ) {
+    const summary = filter.summary === true;
+    const records = this.sessionRecords(snapshot).filter(({ definition }) =>
+      (filter.kind === undefined || definition.kind === filter.kind) &&
+      (filter.extension_id === undefined || definition.id === filter.extension_id));
+    const parts = records.flatMap(record => {
+      const definition = record.definition;
+      const tools = !summary && definition.kind === 'mcp' ? catalog?.catalogs[definition.id]?.tools : undefined;
+      const chunks = tools ? this.toolChunks(tools) : [{ tools: [], offset: 0 }];
+      return chunks.map(chunk => ({ record, chunk, toolCount: chunks.length > 1 ? tools?.length : undefined }));
+    });
+    const total = parts.length;
+    const entries = [];
+    let bytes = 0;
+    for (const { record, chunk, toolCount } of parts.slice(offset, offset + limit)) {
+      const entry = summary ? this.describeSummary(record, catalog ?? undefined) : record.definition.kind === 'mcp' ? {
+        ...this.describe(record),
+        tools: chunk.tools,
+        ...(toolCount === undefined ? {} : { tool_offset: chunk.offset, tool_total: toolCount }),
+      } : this.describe(record);
+      const size = Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (bytes + size > 1024 * 1024 - 1024) { // Leave room for pagination metadata.
+        if (!entries.length) fail('OUTPUT_LIMIT', 'An extension catalog entry exceeds 1 MiB.');
+        break;
+      }
+      bytes += size;
+      entries.push(entry);
+    }
+    const next = Math.min(total, offset + entries.length);
+    // Only alias discovery skips skill-only ranges. Normal catalog readers still get every entry.
+    let nextMcp = next;
+    while (nextMcp < total && parts[nextMcp]!.record.definition.kind === 'skill') nextMcp++;
+    return {
+      ...(nextMcp > next ? { next_mcp_offset: nextMcp } : {}),
+      snapshot_hash: snapshot.snapshot_hash, extensions: entries, total,
+      ...(total !== records.length ? { extension_total: records.length } : {}),
+      next_offset: next, complete: next >= total,
+    };
+  }
+
+  // Frozen tool arrays can be shared across pages. Reserve space for up to 256 allowed names.
+  private chunks = new WeakMap<Tool[], Array<{ tools: Tool[]; offset: number }>>();
+  private toolChunks(tools: Tool[]) {
+    const cached = this.chunks.get(tools);
+    if (cached) return cached;
+    let part: Tool[] = [], bytes = 0;
+    const chunks = [{ tools: part, offset: 0 }];
+    for (const [offset, tool] of tools.entries()) {
+      const size = Buffer.byteLength(JSON.stringify(tool)) + 1;
+      if (part.length && bytes + size > 928 * 1024) {
+        part = [];
+        chunks.push({ tools: part, offset });
+        bytes = 0;
+      }
+      part.push(tool);
+      bytes += size;
+    }
+    this.chunks.set(tools, chunks);
+    return chunks;
+  }
+
   private async invokeBound(
     grant: Grant,
     tool: string,
@@ -946,33 +1048,7 @@ export class ManagedExtensions {
     const snapshot = this.authorized(grant, ownerApproved);
     const catalog = this.sessionCatalog(grant.session_id);
     if (tool === 'extensions_list') {
-      let records = this.sessionRecords(snapshot);
-      if (args.kind === 'skill' || args.kind === 'mcp') {
-        records = records.filter((record) => record.definition.kind === args.kind);
-      }
-      if (typeof args.extension_id === 'string' && args.extension_id.length > 0) {
-        records = records.filter((record) => record.definition.id === args.extension_id);
-      }
-      const offset = Number(args.offset),
-        limit = Number(args.limit);
-      const summaryMode = args.summary === true;
-      const entries = records
-        .slice(offset, offset + limit)
-        .map((record) =>
-          summaryMode
-            ? this.describeSummary(record, catalog ?? undefined)
-            : this.describe(record, true, catalog ?? undefined),
-        );
-      const result = {
-        snapshot_hash: snapshot.snapshot_hash,
-        extensions: entries,
-        total: records.length,
-        next_offset: Math.min(records.length, offset + limit),
-        complete: offset + limit >= records.length,
-      };
-      if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
-        fail('OUTPUT_LIMIT', 'This tool catalog page exceeds 1 MiB. Request a smaller page.');
-      return result;
+      return this.catalogPage(snapshot, catalog, Number(args.offset), Number(args.limit), args);
     }
     if (tool === 'skills_read') {
       const record = this.sessionRecords(snapshot).find(
@@ -1150,7 +1226,19 @@ export class ManagedExtensions {
           changes.skipped.length ? 'not ready and left out of this turn: ' + names(changes.skipped) : '',
         ].filter(Boolean).join('; ') + '.'
       : '';
-    return '\n\n[Workstation-assigned extensions]\n' + JSON.stringify(entries) + '\n' + guidance + changed;
+    const directory = JSON.stringify(entries);
+    const header = '\n\n[Workstation-assigned extensions]\n';
+    // Keep inline discovery convenient for small sets without repeating a whole library each turn.
+    if (Buffer.byteLength(directory + changed) <= 8 * 1024)
+      return header + directory + '\n' + guidance + changed;
+
+    const summary = changes && hasExtensionChanges(changes)
+      ? '\nChanges since the previous turn: ' + changes.added.length + ' added, ' +
+        changes.removed.length + ' removed, ' + changes.updated.length + ' updated, ' +
+        changes.skipped.length + ' skipped. Recheck availability and re-read changed skills before use.'
+      : '';
+    return header + entries.length + ' assigned. For the current directory, follow extensions_list next_offset until complete.\n' +
+      guidance + summary;
   }
   event(kind: string, payload: unknown) {
     this.db

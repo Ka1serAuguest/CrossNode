@@ -9,7 +9,7 @@ import {
   type Data,
   type Params,
 } from "./lib-api.ts";
-import { useFeature } from "./lib-caps.ts";
+import { reloadCapabilities, useFeature } from "./lib-caps.ts";
 import { createDiscoveryController, type DiscoveryJob } from "./lib-agent-discovery.ts";
 import { ago } from "./lib-format.ts";
 import { useNow } from "./lib-hooks.ts";
@@ -279,7 +279,9 @@ export function LocalDiscovery({
           <Pill tone="muted">{agentT("暂不可用", "Unavailable")}</Pill>
         </div>
         <span className="disc-note">
-          {remote ? agentT("更新后端后可自动查找服务器上的 Agent。", "Update the backend to discover Agents on the server.") : agentT("可先选择 Agent 程序或安装文件夹。", "Choose an Agent program or installation folder.")}
+          {jobsFeature.error
+            ? <Button small icon="refresh" onClick={() => void reloadCapabilities()}>{agentT("重新读取后端能力", "Retry capability check")}</Button>
+            : remote ? agentT("更新后端后可自动查找服务器上的 Agent。", "Update the backend to discover Agents on the server.") : agentT("可先选择 Agent 程序或安装文件夹。", "Choose an Agent program or installation folder.")}
         </span>
       </div>
     );
@@ -573,6 +575,7 @@ function verdict(run: Run, formChanged: boolean): [string, Tone, string] {
 export function DraftTestPanel({
   profile,
   problem,
+  inferenceProblem,
   provider,
   node,
   onResult,
@@ -580,7 +583,8 @@ export function DraftTestPanel({
   friendly = false,
 }: {
   profile: DraftProfile;
-  problem: string | null;
+  problem?: string | null;
+  inferenceProblem?: string | null;
   provider: Provider;
   node: NodeRecord | null | undefined;
   onResult?: (record: TestRecord) => void;
@@ -753,12 +757,10 @@ export function DraftTestPanel({
   };
 
   if (feature.loading) return null;
-  const unavailable =
-    feature.flag !== true
-      ? feature.flag === false
-        ? agentT("后端不支持保存前测试。", "The backend does not support testing before saving.")
-        : agentT("运行中的后端未声明 agent_draft_connection_tests：源码已同步但旧进程未载入，需要重启 Owner 后端。", "Restart the backend to enable pre-save Agent tests.")
-      : null;
+  const unavailable = feature.flag === true ? null
+    : feature.error ? agentT("暂时无法读取后端能力。", "Could not read backend capabilities.")
+    : feature.flag === false ? agentT("后端不支持保存前测试。", "The backend does not support testing before saving.")
+    : agentT("后端未声明保存前测试能力。", "The backend does not advertise pre-save tests.");
   const blocker =
     unavailable ??
     problem ??
@@ -847,12 +849,15 @@ export function DraftTestPanel({
           <Button
             small
             icon="send"
-            disabled={!!blocker || running}
+            disabled={!!blocker || !!inferenceProblem || running}
             onClick={() => start("inference")}
           >{agentT("模型调用测试", "Test model call")}</Button>
         </div>
       </div>
-      {blocker ? <span className="dtest-block">{blocker}</span> : null}
+      {blocker || inferenceProblem ? <span className="dtest-block">{blocker ?? inferenceProblem}</span> : null}
+      {feature.error && feature.flag !== true ? (
+        <Button small icon="refresh" onClick={() => void reloadCapabilities()}>{agentT("重新读取后端能力", "Retry capability check")}</Button>
+      ) : null}
       {run ? (
         <div
           className="dtest-result"

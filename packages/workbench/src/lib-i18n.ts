@@ -1,5 +1,4 @@
 import { useSyncExternalStore } from 'react';
-import { toTraditionalZh } from './lib-zh-tw.ts';
 
 export type Locale = 'zh-CN' | 'zh-TW' | 'en';
 const STORAGE_KEY = 'crossnode.locale';
@@ -18,15 +17,36 @@ function initialLocale(): Locale {
   try { return normalizeLocale(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '"zh-CN"')); }
   catch { return 'zh-CN'; }
 }
-let locale: Locale = initialLocale();
+const preferred = initialLocale();
+// Live label tables must only see zh-TW once their converter is available.
+let locale: Locale = preferred === 'zh-TW' ? 'zh-CN' : preferred;
+let convert: ((text: string) => string) | undefined;
+let loading: Promise<void> | undefined;
+let selection = 0;
+
+export function prepareLocale(value: Locale): Promise<void> | undefined {
+  if (value !== 'zh-TW' || convert) return;
+  return loading ??= import('./lib-zh-tw.ts')
+    .then(module => { convert = module.toTraditionalZh; })
+    .finally(() => { loading = undefined; });
+}
+
+export function toTraditionalZh(text: string): string {
+  return convert ? convert(text) : text;
+}
 const listeners = new Set<() => void>();
 export function getLocale(): Locale { return locale; }
 export function subscribeLocale(listener: () => void) {
   listeners.add(listener);
   return () => { listeners.delete(listener); };
 }
-export function setLocale(value: Locale) {
-  locale = normalizeLocale(value);
+export async function setLocale(value: Locale) {
+  const ticket = ++selection;
+  const next = normalizeLocale(value);
+  const ready = prepareLocale(next);
+  if (ready) await ready;
+  if (ticket !== selection) return;
+  locale = next;
   if (typeof document !== 'undefined') {
     document.documentElement.lang = locale;
     document.documentElement.dataset.locale = locale;
@@ -95,10 +115,23 @@ export function liveMessages<T extends object>(factory: () => T): T {
   });
 }
 
+// The common languages mount synchronously. On a failed dictionary request keep
+// the window usable without replacing the saved language on disk.
+export const initialLanguageReady = typeof window !== 'undefined' && preferred === 'zh-TW'
+  ? setLocale(preferred).catch(() => {
+      if (selection !== 1) return;
+      document.documentElement.lang = locale;
+      document.documentElement.dataset.locale = locale;
+    })
+  : undefined;
+
 if (typeof window !== 'undefined') {
-  setLocale(locale);
+  if (!initialLanguageReady) void setLocale(preferred);
   window.addEventListener('storage', event => {
     if (event.key !== STORAGE_KEY) return;
-    try { setLocale(normalizeLocale(JSON.parse(event.newValue ?? '"zh-CN"'))); } catch { /* Ignore malformed preferences. */ }
+    try {
+      const next = normalizeLocale(JSON.parse(event.newValue ?? '"zh-CN"'));
+      void setLocale(next).catch(() => { /* Retain the previous working locale. */ });
+    } catch { /* Ignore malformed preferences. */ }
   });
 }

@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
+import { acpSelectChoices } from './acp-config-options.ts';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { modelIdentifier } from '../../contracts/src/model-identifier.ts';
 import {
   prepareGrokChildEnvironment,
   type GrokNativeConfig,
@@ -10,6 +12,7 @@ import {
 import { classifyGrokRpcError, classifyGrokText } from './grok-diagnostics.ts';
 import {
   emptyModelCatalog,
+  effortId,
   modelCatalogSchema,
   sortReasoningEfforts,
   type CatalogModel,
@@ -83,6 +86,11 @@ function buildFallbackCatalog(reason: string | null, signedIn: boolean): ModelCa
   });
 }
 
+function modelId(value: unknown): string | undefined {
+  const id = cleanText(value);
+  return id && modelIdentifier.test(id) ? id : undefined;
+}
+
 function parseEffortOptions(configOptions: unknown): {
   efforts: Array<{ id: string; name: string }>;
   current: string | null;
@@ -100,17 +108,18 @@ function parseEffortOptions(configOptions: unknown): {
     ) {
       continue;
     }
-    const rawOptions = Array.isArray(option.options) ? option.options : [];
+    const rawOptions = acpSelectChoices(option.options);
     const seenEfforts = new Set<string>();
     const efforts: Array<{ id: string; name: string }> = [];
     for (const item of rawOptions) {
       if (!record(item)) continue;
       const val = cleanText(item.value, 39);
-      if (!val || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(val) || seenEfforts.has(val)) continue;
+      if (!val || !effortId.test(val) || seenEfforts.has(val)) continue;
       seenEfforts.add(val);
       efforts.push({ id: val, name: cleanText(item.name, 200) ?? val });
     }
-    const current = cleanText(option.currentValue, 39) ?? null;
+    const selected = cleanText(option.currentValue, 39);
+    const current = selected && effortId.test(selected) ? selected : null;
     return { efforts: sortReasoningEfforts(efforts), current };
   }
   return { efforts: [], current: null };
@@ -126,6 +135,26 @@ export function grokModels(
   let currentModel: string | null = null;
   const models: CatalogModel[] = [];
   const seen = new Set<string>();
+  let invalidId = false;
+  const addModel = (value: unknown, item: ObjectValue) => {
+    const id = modelId(value);
+    if (!id) {
+      invalidId = true;
+      return;
+    }
+    if (seen.has(id)) return;
+    seen.add(id);
+    const description = cleanText(item.description, 2000);
+    models.push({
+      id,
+      name: cleanText(item.name) ?? id,
+      reasoning_efforts: efforts,
+      default_reasoning_effort: currentEffort,
+      is_default: false,
+      provider: 'grok',
+      ...(description ? { description } : {}),
+    });
+  };
 
   const modelSource = record(availableModelsInput)
     ? record(availableModelsInput.result)
@@ -134,24 +163,10 @@ export function grokModels(
     : undefined;
 
   if (modelSource) {
-    currentModel = cleanText(modelSource.currentModelId, 200) ?? null;
+    currentModel = modelId(modelSource.currentModelId) ?? null;
     const list = Array.isArray(modelSource.availableModels) ? modelSource.availableModels : [];
     for (const item of list) {
-      if (!record(item)) continue;
-      const id = cleanText(item.modelId ?? item.id, 200);
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
-      const name = cleanText(item.name, 200) ?? id;
-      const description = cleanText(item.description, 2000);
-      models.push({
-        id,
-        name,
-        reasoning_efforts: efforts,
-        default_reasoning_effort: currentEffort,
-        is_default: currentModel ? id === currentModel : models.length === 0,
-        provider: 'grok',
-        ...(description ? { description } : {}),
-      });
+      if (record(item)) addModel(item.modelId ?? item.id, item);
     }
   }
 
@@ -159,34 +174,18 @@ export function grokModels(
     for (const opt of configOptions) {
       if (!record(opt)) continue;
       if (opt.id !== 'model' && opt.category !== 'model') continue;
-      const cur = cleanText(opt.currentValue, 200);
-      if (cur) currentModel = cur;
-      const opts = Array.isArray(opt.options) ? opt.options : [];
-      for (const item of opts) {
-        if (!record(item)) continue;
-        const id = cleanText(item.value, 200);
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        models.push({
-          id,
-          name: cleanText(item.name, 200) ?? id,
-          reasoning_efforts: efforts,
-          default_reasoning_effort: currentEffort,
-          is_default: currentModel ? id === currentModel : models.length === 0,
-          provider: 'grok',
-        });
+      currentModel = modelId(opt.currentValue) ?? currentModel;
+      for (const item of acpSelectChoices(opt.options)) {
+        if (record(item)) addModel(item.value, item);
       }
     }
   }
 
   if (models.length === 0) {
-    return emptyModelCatalog('grok', 'MODEL_CATALOG_EMPTY');
+    return emptyModelCatalog('grok', invalidId ? 'MODEL_CATALOG_INVALID' : 'MODEL_CATALOG_EMPTY');
   }
 
-  if (currentModel && !models.some((m) => m.id === currentModel)) {
-    currentModel = models[0].id;
-  }
-  if (!currentModel) currentModel = models[0].id;
+  if (!currentModel || !seen.has(currentModel)) currentModel = models[0].id;
   for (const m of models) m.is_default = m.id === currentModel;
 
   const parsed = modelCatalogSchema.safeParse({

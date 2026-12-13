@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { dshResumeSnapshotHash } from '../packages/agent-host/src/dsh-resume-compatibility.ts';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { CrossnodeError } from '../packages/contracts/src/index.ts';
@@ -214,6 +217,75 @@ test('Sessions.create and retainedDurableRuntime allow resuming across a confirm
     { code: 'AGENT_PROFILE_CHANGED' },
   );
 });
+
+for (const scenario of ['same', 'changed-route', 'unconfirmed'] as const)
+  test('DSH rechecks rotation and native binding after reading resume evidence: ' + scenario, async t => {
+    const f = setupFixture(t);
+    const profile = f.profiles.create({ id: 'dsh', name: 'DSH', provider: 'dsh', node_id: f.baseNode.id, executable: '/usr/bin/dsh',
+      model: 'model', model_provider: 'route', environment_keys: ['ROUTE_KEY'],
+      native_config: { kind: 'dsh', home: '/native', profile: 'web', provider: 'route', provider_sha256: 'sha256:' + 'a'.repeat(64) },
+      dsh: { home: '/controlled', profile: 'crossnode', provider: 'route' } });
+    const previous = previewAgentProfile(profile, f.nodes);
+    f.seedCompletedSession('prior-session', 'prior-chat', f.baseNode.remote_root + '/runtime-dev/prior');
+    f.db.prepare("UPDATE agent_sessions SET provider='dsh',agent_profile_json=? WHERE id='prior-session'")
+      .run(JSON.stringify(previous));
+    f.updateNode({ host_key_sha256: 'SHA256:' + 'B'.repeat(43) });
+    const current = previewAgentProfile(profile, f.nodes);
+    const evidence = (snapshot: typeof previous) => ({ version: 1 as const, route: 'route', model: 'model',
+      connection_hash: 'sha256:' + 'c'.repeat(64), model_hash: 'sha256:' + 'd'.repeat(64),
+      effective_environment_keys: ['ROUTE_KEY'], reasoning_effort: null,
+      snapshot_hash: dshResumeSnapshotHash(snapshot), source: 'current_pin' as const });
+    t.mock.method(f.nodes, 'ensureConnected', async () => {});
+    t.mock.method(f.nodes, 'exec', async () => {
+      const channel = new EventEmitter();
+      return Object.assign(channel, {
+        stderr: new PassThrough(), close() {},
+        end() {
+          if (scenario === 'unconfirmed') t.mock.method(f.nodes, 'isConfirmedHostKeyRotation', () => false);
+          const next = evidence(current);
+          if (scenario === 'changed-route') next.connection_hash = 'sha256:' + 'f'.repeat(64);
+          channel.emit('data', Buffer.from(JSON.stringify({
+            execution_user: 'dev', previous: evidence(previous), current: next,
+          })));
+          channel.emit('close', 0);
+        },
+      });
+    });
+    let checked: Promise<void> | undefined;
+    t.mock.method(f.sessions as any, 'launch', async (args: any, _host: unknown, state: any, snapshot: any) => {
+      checked = (f.sessions as any).prepareResumeCompatibility(args, state, snapshot);
+      await checked!.catch(() => {});
+    });
+    const host = {
+      config: {
+        workspace: { id: 'project' },
+        state_dir: 'C:/synthetic',
+        grants: [{ id: 'grant-resumed', session_id: 'resumed', expires_at: '2099-01-01T00:00:00Z', modes: ['read'] }],
+      },
+      closed: false,
+      maintenance: false,
+      store: { revoked: () => false, subscribeActivity: () => () => {} },
+      shutdownHooks: new Set(),
+      grantLifetime: () => ({ expires_at: '2099-01-01T00:00:00Z' }),
+    };
+    f.sessions.create(
+      {
+        id: 'resumed',
+        project_id: 'project',
+        grant_id: 'grant-resumed',
+        agent_profile_id: profile.id,
+        expected_profile_revision: 1,
+        prompt: 'Continue after host key rotation',
+        resume_from: 'prior-session',
+        idempotency_key: 'resumed-key',
+      },
+      host as any,
+    );
+    await tick();
+    assert.ok(checked);
+    if (scenario === 'same') await checked;
+    else await assert.rejects(checked, { code: 'AGENT_PROFILE_CHANGED' });
+  });
 
 test('ConversationRuntimes.closeConversation detaches an idle entry wedged after node config change without faking stop', async (t) => {
   const f = setupFixture(t);

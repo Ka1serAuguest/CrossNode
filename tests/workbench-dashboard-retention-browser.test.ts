@@ -85,6 +85,7 @@ test('dashboard retains readings through turns, visibility, failed refresh and r
   const retains = async () => {
     assert.equal(await page.locator('.dashboard-usage-speed').innerText(), '81.8 tok/s');
     assert.match(await contextPanel.locator('.overview-context-pct').innerText(), /1\.8/);
+    assert.equal(await contextPanel.locator('.overview-context-note').count(), 0);
     assert.match(await compactQuota(), /40%/);
     assert.match(await compactQuota(), /20%/);
   };
@@ -121,36 +122,38 @@ test('dashboard retains readings through turns, visibility, failed refresh and r
   await pending(); await reply(rateLimited);
   await page.waitForFunction(() => document.querySelector('section[aria-label="账号额度"]')?.textContent?.includes('额度查询暂时受限'));
   assert.doesNotMatch(await compactQuota(), /已用尽|已限流/);
-  assert.equal(await page.getByRole('button', { name: '刷新额度', exact: true }).isEnabled(), true,
+  assert.equal(await page.getByRole('button', { name: '刷新账号额度', exact: true }).isEnabled(), true,
     'an upstream retry deadline does not disable an explicit manual refresh');
-  await page.getByRole('button', { name: '刷新额度', exact: true }).click();
+  await page.getByRole('button', { name: '刷新账号额度', exact: true }).click();
   await pending('dashboard.quota.refresh');
-  assert.equal(await page.getByRole('button', { name: '正在刷新额度', exact: true }).isEnabled(), false,
+  const refreshing = page.getByRole('button', { name: '刷新账号额度', exact: true });
+  assert.equal(await refreshing.getAttribute('aria-busy'), 'true');
+  assert.equal(await refreshing.isEnabled(), false,
     'the pending request disables repeated refresh interaction');
   await retains();
   await reply(rateLimited, 'dashboard.quota.refresh');
-  await page.waitForFunction(() => document.querySelector('[aria-label="刷新额度"]')?.hasAttribute('disabled') === false);
-  assert.equal(await page.getByRole('button', { name: '刷新额度', exact: true }).isEnabled(), true,
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新账号额度"]')?.hasAttribute('disabled') === false);
+  assert.equal(await page.getByRole('button', { name: '刷新账号额度', exact: true }).isEnabled(), true,
     'even a rate-limited response restores the refresh button immediately');
-  await page.getByRole('button', { name: '刷新额度', exact: true }).click();
+  await page.getByRole('button', { name: '刷新账号额度', exact: true }).click();
   await pending('dashboard.quota.refresh');
   await page.evaluate(() => (window as any).fail('dashboard.quota.refresh'));
-  await page.waitForFunction(() => document.querySelector('[aria-label="刷新额度"]')?.hasAttribute('disabled') === false);
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新账号额度"]')?.hasAttribute('disabled') === false);
   await retains();
-  await page.getByRole('button', { name: '刷新额度', exact: true }).click();
+  await page.getByRole('button', { name: '刷新账号额度', exact: true }).click();
   await pending('dashboard.quota.refresh');
   await reply({ ...snapshot, quota: { ...snapshot.quota, windows: [{ id: 'day', unit: 'percent', used_percent: 30, calendar_period: 'day' }] } }, 'dashboard.quota.refresh');
   await page.waitForFunction(() => document.body.innerText.includes('30%'));
   assert.ok((await page.locator('.dashboard-usage-panel').innerText()).includes('40%'));
   assert.match(await quotaPanel.innerText(), /显示.*读数/);
 
-  await page.getByRole('button', { name: '刷新额度', exact: true }).click();
+  await page.getByRole('button', { name: '刷新账号额度', exact: true }).click();
   await pending('dashboard.quota.refresh');
   await reply({ ...snapshot, quota: { ...snapshot.quota, windows: snapshot.quota.windows.map(window => ({ ...window, used_percent: 100 })) } }, 'dashboard.quota.refresh');
   await page.waitForFunction(() => document.querySelector('.dashboard-usage-quota')?.getAttribute('data-level') === 'full');
   assert.equal(await quotaPanel.locator('.dashboard-usage-row-value').filter({ hasText: '100%' }).count(), 2);
   // A provider switch observed by polling must survive an older manual reply.
-  await page.getByRole('button', { name: '刷新额度', exact: true }).click();
+  await page.getByRole('button', { name: '刷新账号额度', exact: true }).click();
   await pending('dashboard.quota.refresh');
   await pending();
   const otherProvider = { ...snapshot, provider: 'claude', agent_profile_id: 'claude-profile',
@@ -160,7 +163,7 @@ test('dashboard retains readings through turns, visibility, failed refresh and r
   await reply(otherProvider);
   await page.waitForFunction(() => document.querySelector('.dashboard-usage-speed')?.textContent === '90 tok/s');
   await reply(snapshot, 'dashboard.quota.refresh');
-  await page.waitForFunction(() => document.querySelector('[aria-label="刷新额度"]')?.getAttribute('aria-busy') !== 'true');
+  await page.waitForFunction(() => document.querySelector('[aria-label="刷新账号额度"]')?.hasAttribute('disabled') === false);
   assert.match(await compactQuota(), /50%/);
   await page.evaluate(() => (window as any).show(false));
   await page.waitForFunction(() => !document.querySelector('.session-dashboard'));
@@ -172,7 +175,8 @@ test('dashboard retains readings through turns, visibility, failed refresh and r
 
   await page.evaluate(() => (window as any).scope('another-chat'));
   await page.waitForFunction(() => (window as any).pending.some((item: any) => !item.done && item.params.conversation_id === 'another-chat'));
-  assert.equal(await page.locator('.dashboard-usage-speed').innerText(), '—');
+  assert.equal(await page.locator('.dashboard-usage-speed').getAttribute('data-empty'), 'true');
+  assert.equal(await page.locator('.dashboard-usage-speed').innerText(), '');
   assert.equal(await page.locator('.dashboard-usage-quota').count(), 0);
 
   // A successful reading in another scope used to evict the first conversation's

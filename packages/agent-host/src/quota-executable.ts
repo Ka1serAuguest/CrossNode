@@ -13,6 +13,31 @@ export interface ExecutableResolutionOptions {
   searchPath?: string;
 }
 
+const managedSegment = /^(?:[a-f0-9]{8,64}|v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?)$/i;
+
+/** Compare a user's explicitly saved choice, never discover or select a replacement. */
+export function savedCodexInstallationChange(previous: string, current: string): boolean {
+  const data = process.env.LOCALAPPDATA;
+  if (process.platform !== 'win32' || !data || !path.isAbsolute(data) || previous === current)
+    return false;
+  const managed = (file: string) => {
+    if (!path.isAbsolute(file) || path.normalize(file) !== file || path.basename(file) !== 'codex.exe')
+      return false;
+    const dir = path.dirname(file);
+    const root = path.dirname(dir);
+    return (root === path.join(data, 'OpenAI', 'Codex', 'bin') && managedSegment.test(path.basename(dir))) ||
+      (root === path.join(data, 'Crossnode', 'tools') && /^codex-cli-\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?$/i.test(path.basename(dir)));
+  };
+  if (!managed(previous) || !managed(current)) return false;
+  try {
+    // The historical install may have been removed. Only the current one will run.
+    return fs.realpathSync.native(current).toLowerCase() === current.toLowerCase() &&
+      fs.lstatSync(current).isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Recover a removed version only inside the current user's managed Codex installation. */
 export function resolveAgentExecutable(
   profile: ExecutableProfile,
@@ -37,7 +62,6 @@ export function resolveAgentExecutable(
   const data = options.localAppData ?? process.env.LOCALAPPDATA;
   if (!data || !path.isAbsolute(data) || !path.isAbsolute(executable)) return executable;
   const root = path.resolve(data, 'OpenAI', 'Codex', 'bin');
-  const managedSegment = /^(?:[a-f0-9]{8,64}|v?\d+\.\d+\.\d+(?:[-+][a-z0-9.-]+)?)$/i;
   const relative = path.relative(root, path.resolve(executable)).replaceAll('\\', '/');
   const relativeParts = relative.split('/');
   if (relativeParts.length !== 2 || !managedSegment.test(relativeParts[0]) || relativeParts[1].toLowerCase() !== 'codex.exe')

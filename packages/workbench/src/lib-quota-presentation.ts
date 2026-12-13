@@ -292,8 +292,14 @@ function compareQuotaDisplay(left: QuotaView, right: QuotaView): number {
     text(left.window.unit, right.window.unit) || text(left.id, right.id);
 }
 
-export function quotaDisplayViews(windows: readonly QuotaWindow[]): QuotaView[] {
-  return quotaViews(windows).sort(compareQuotaDisplay);
+export function minimaxWeeklyFirst(provider?: string | null, model?: string | null) {
+  return provider === 'minimax' && /^(?:minimax[-/])?m4(?:$|[.\-_])/i.test(model?.trim() ?? '');
+}
+
+export function quotaDisplayViews(windows: readonly QuotaWindow[], weeklyFirst = false): QuotaView[] {
+  const views = quotaViews(windows).sort(compareQuotaDisplay);
+  if (weeklyFirst) views.sort((a, b) => Number(b.window.window_minutes === 10080) - Number(a.window.window_minutes === 10080));
+  return views;
 }
 
 /** Reset deadlines are expectations, never evidence that an allowance was renewed. */
@@ -481,7 +487,18 @@ export function quotaCompactSegments(
   windows: readonly QuotaWindow[],
   now = Date.now(),
   provider?: string | null,
+  weeklyFirst = false,
 ) {
+  if (provider === 'minimax') {
+    return quotaDisplayViews(windows, weeklyFirst).flatMap(view => {
+      if (view.kind !== 'ratio') return [];
+      const pending = quotaResetPending(view, now);
+      const text = view.shortLabel + ' ' + (pending ? tr('待刷新', 'Pending') :
+        tr('余 {0}', '{0} left', { 0: view.value }));
+      return [{ id: view.id, text, spoken: text, narrowState: '', level: view.level, pending,
+        reset: quotaResetText(view, now, provider), resetShort: quotaResetCompactText(view, now, provider) }];
+    });
+  }
   const primary = quotaSummary(windows, now).view;
   if (!primary) return [];
   const secondary =

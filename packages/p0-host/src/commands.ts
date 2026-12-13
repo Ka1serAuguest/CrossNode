@@ -114,6 +114,7 @@ interface Running {
   stop: () => Promise<void>;
   cancelled: boolean;
   timedOut: boolean;
+  readonly lastOutputMs?: number;
   output: () => { stdout: string; stderr: string; truncated: boolean };
 }
 export class Commands {
@@ -157,7 +158,10 @@ export class Commands {
       chunks[0] = merged;
       return merged;
     };
+    let lastOutputMs = 0;
     const collect = (stream: 'stdout' | 'stderr', chunk: Buffer) => {
+      // The capture limit only affects stored bytes. Later output is still evidence of progress.
+      if (chunk.length) lastOutputMs = Date.now();
       const room = Math.max(0, profile.max_output_bytes - stdoutBytes - stderrBytes);
       if (chunk.length > room) truncated = true;
       if (room <= 0) return;
@@ -238,6 +242,7 @@ export class Commands {
       done,
       cancelled: false,
       timedOut: false,
+      get lastOutputMs() { return lastOutputMs; },
       output: () => ({
         stdout: decodeCommandOutput(materialize(stdoutChunks, stdoutBytes), true),
         stderr: decodeCommandOutput(materialize(stderrChunks, stderrBytes), true),

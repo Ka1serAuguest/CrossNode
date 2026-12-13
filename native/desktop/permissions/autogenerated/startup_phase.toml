@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-startup-phase"
+description = "Enables the startup_phase command without any pre-configured scope."
+commands.allow = ["startup_phase"]
+
+[[permission]]
+identifier = "deny-startup-phase"
+description = "Denies the startup_phase command without any pre-configured scope."
+commands.deny = ["startup_phase"]

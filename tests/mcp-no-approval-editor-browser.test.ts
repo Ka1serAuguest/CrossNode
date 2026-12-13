@@ -26,7 +26,10 @@ test('editing a legacy MCP definition removes per-call approval without changing
     }
     if(req.url==='/api/v1/rpc'){
       let body='';for await(const chunk of req)body+=chunk;const request=JSON.parse(body);requests.push(request);
-      const data=request.method==='extensions.update'?{definition:request.params.definition,revision:5}:[];
+      const data=request.method==='extensions.probe_draft'
+        ? { resolved_transport: definition.transport, tools: [{name:'lookup'}, {name:'render'}],
+            warnings:['MCP tool skipped (outputSchema) uses an unsupported JSON Schema dialect.'] }
+        : request.method==='extensions.update'?{definition:request.params.definition,revision:5}:[];
       res.setHeader('Content-Type','application/json');res.end(JSON.stringify({api_version:'1',request_id:request.request_id,ok:true,data}));return;
     }
     res.setHeader('Content-Type','text/html');res.end('<html data-theme="light"><link rel="stylesheet" href="/app.css"><div id="root"></div><script type="module" src="/app.js"></script></html>');
@@ -39,6 +42,8 @@ test('editing a legacy MCP definition removes per-call approval without changing
   await page.getByRole('button',{name:'保存为新修订',exact:true}).waitFor();
   assert.equal(await page.getByRole('group',{name:'审批',exact:true}).count(),0);
   assert.equal(await page.getByText('每次调用都等我审批',{exact:true}).count(),0);
+  await page.getByRole('button',{name:'自动探测工具',exact:true}).click();
+  await page.getByText(/MCP tool skipped .*outputSchema/).waitFor();
   await page.getByRole('button',{name:'保存为新修订',exact:true}).click();
   await page.waitForFunction(()=>(window as any).saved===true);
   const updates=requests.filter(request=>request.method==='extensions.update');assert.equal(updates.length,1);

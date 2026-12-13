@@ -85,3 +85,49 @@ test('unending discovery remains bounded even when every tool is unselected', as
   assert.equal(f.discoveries(), 11);
   assert.equal(f.calls(), 0);
 });
+
+test('mixed schema dialects per field, default 2020-12 and validation on call', async t => {
+  const legacy = { type: 'object' as const, $schema: 'http://json-schema.org/draft-07/schema#' };
+  const modern = { type: 'object' as const, $schema: 'https://json-schema.org/draft/2020-12/schema' };
+  const tools = [
+    { name: 'legacy', inputSchema: legacy },
+    { name: 'input', inputSchema: modern },
+    { name: 'output', inputSchema: legacy, outputSchema: modern },
+    { name: 'implicit', inputSchema: { type: 'object' as const, unevaluatedProperties: false } },
+  ];
+  const names = tools.map(entry => entry.name);
+  const f = fixture(t, () => ({ tools }), names);
+  assert.deepEqual((await f.runtime.discoverTools(f.definition)).tools.map(entry => entry.name), names);
+  assert.equal((await f.runtime.probe(f.definition)).ready, true);
+  await assert.rejects(f.runtime.call(f.definition, 'scope', 'implicit', { extra: true }), {
+    code: 'INVALID_REQUEST',
+  });
+  assert.equal(f.calls(), 0);
+  await f.runtime.call(f.definition, 'scope', 'implicit', {});
+  assert.equal(f.calls(), 1);
+  // The fixture returned text without the declared structured object, after submission.
+  await assert.rejects(f.runtime.call(f.definition, 'scope', 'output', {}), {
+    code: 'MCP_EFFECT_UNKNOWN',
+  });
+});
+
+test('draft discovery reports schema errors without losing healthy tools', async t => {
+  const tools = [
+    tool('ok'),
+    { name: 'unknown', inputSchema: { type: 'object' as const, $schema: 'https://invalid.example/private' } },
+    { ...tool('bad'), outputSchema: { type: 'object' as const, $ref: 'https://invalid.example/private' } },
+  ];
+  const f = fixture(t, () => ({ tools }), ['ok']);
+  const draft = await f.runtime.discoverTools(f.definition);
+  assert.deepEqual(draft.tools.map(entry => entry.name), ['ok']);
+  assert.match(draft.warnings![0]!, /unknown.*inputSchema/);
+  assert.match(draft.warnings![1]!, /bad.*outputSchema/);
+  assert.doesNotMatch(JSON.stringify(draft.warnings), /private/);
+  assert.equal((await f.runtime.probe(f.definition)).ready, true);
+  await assert.rejects(f.runtime.probe({ ...f.definition, allowed_tools: ['ok', 'unknown'] }), {
+    code: 'MCP_SCHEMA_UNSUPPORTED', message: /unknown.*inputSchema/,
+  });
+  await assert.rejects(f.runtime.probe({ ...f.definition, allowed_tools: ['bad'] }), {
+    code: 'MCP_SCHEMA_INVALID', message: /bad.*outputSchema/,
+  });
+});

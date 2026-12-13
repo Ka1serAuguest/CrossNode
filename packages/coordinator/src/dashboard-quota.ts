@@ -5,6 +5,7 @@ import os from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { catalogProfileSchema, type CatalogProfile } from '../../agent-host/src/model-catalog.ts';
 import { readQuotaProfile } from '../../agent-host/src/quota-reader.ts';
+import { minimaxPlan, minimaxPlanIdentity } from '../../agent-host/src/quota-minimax.ts';
 import { minimaxDataDirectory } from '../../agent-host/src/minimax-account.ts';
 import { zcodeV2Dir } from '../../agent-host/src/zcode-credentials.ts';
 import { grokHomeDirectory } from '../../agent-host/src/grok-account.ts';
@@ -274,7 +275,8 @@ export class DashboardQuotas {
     }
     const stamps = await Promise.all(files.map(async filename => {try{const stat=await fs.stat(filename);return [filename,stat.mtimeMs,stat.size];}catch{return [filename,null];}}));
     // Projection changes must re-read old numeric caches without rewriting their history.
-    return hash(canonical({reader_projection_version:2,binding,node:node?nodeRuntimeHash(node):null,stamps,...(grokApiKeyHash?{grok_api_key:grokApiKeyHash}:{})}));
+    return hash(canonical({reader_projection_version:2,binding,
+      ...(profile.provider === 'minimax' ? { m_plan: node ? 'remote' : minimaxPlanIdentity(minimaxPlan()) } : {}),node:node?nodeRuntimeHash(node):null,stamps,...(grokApiKeyHash?{grok_api_key:grokApiKeyHash}:{})}));
   }
   private nativeQuotaMatches(profile: CatalogProfile, base: DashboardSnapshot): boolean {
     if (!base.quota.windows.length) return true;
@@ -630,15 +632,15 @@ export class DashboardQuotas {
               : previous?.update.quota;
         const sameAccount = !quota.account_key || !priorQuota?.account_key ||
           quota.account_key === priorQuota.account_key;
-        // Antigravity `/usage --output-format json` always returns the complete
+        // MiniMax M Plan and Antigravity /usage both return the complete
         // bucket list; replace windows authoritatively so legacy IDs or switched
         // accounts cannot leave duplicate ghost rows behind.
         const replaceWindows =
-          isAntigravity && quota.status === 'available' && quota.windows.length > 0;
+          (isAntigravity || profile.provider === 'minimax') && quota.status === 'available' && quota.windows.length > 0;
         if(!confirmedUnsupportedCodex(result)) {
           const merged = mergeQuota(
             quota,
-            sameAccount ? priorQuota : undefined,
+            sameAccount && !(profile.provider === 'minimax' && quota.reason === 'unsupported_provider') ? priorQuota : undefined,
             this.now(),
             replaceWindows,
           );

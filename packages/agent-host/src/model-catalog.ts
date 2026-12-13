@@ -26,7 +26,7 @@ export const catalogProfileSchema = z
   .strict();
 export type CatalogProfile = z.infer<typeof catalogProfileSchema>;
 const identifier = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/;
-const effortId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
+export const effortId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 const text = (v: unknown, max = 200): v is string =>
   typeof v === 'string' && v.length > 0 && v.length <= max && !/[\x00-\x1f\x7f]/.test(v);
 export interface CatalogModel {
@@ -260,16 +260,24 @@ export function dshModels(input: unknown, selectedProvider?: string): ModelCatal
       limitExceeded = true;
       return;
     }
-    const v = value as any;
-    if (typeof v.provider === 'string' && typeof v.model === 'string' && identifier.test(v.model)) {
+    // Both model extraction and recursion must see the same scoped provider map.
+    // Keep the container in the walk so depth and node budgets still apply to the selected branch.
+    let v = value as any;
+    if (selectedProvider && v.providers && typeof v.providers === 'object') {
+      const providers = Object.hasOwn(v.providers, selectedProvider)
+        ? { [selectedProvider]: v.providers[selectedProvider] }
+        : {};
+      v = { ...v, providers };
+    }
+    const inScope = !selectedProvider || typeof v.provider !== 'string' || v.provider === selectedProvider;
+    if (inScope && typeof v.provider === 'string' && typeof v.model === 'string' && identifier.test(v.model)) {
       out.current_model = v.model;
       out.current_model_provider = v.provider;
     }
-    if (typeof v.reasoningEffort === 'string' && effortId.test(v.reasoningEffort))
+    if (inScope && typeof v.reasoningEffort === 'string' && effortId.test(v.reasoningEffort))
       out.current_reasoning_effort = v.reasoningEffort;
     if (v.providers && typeof v.providers === 'object')
       for (const [provider, p] of Object.entries(v.providers) as any) {
-        if (selectedProvider && provider !== selectedProvider) continue;
         if (!identifier.test(provider) || !Array.isArray(p?.models)) continue;
         if (p.models.length > 256) limitExceeded = true;
         for (const m of p.models.slice(0, 256))

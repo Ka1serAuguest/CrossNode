@@ -6,8 +6,9 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createAntigravityRuntime, formatAntigravityAnswers, prepareAntigravityCrossnodePolicy, prepareAntigravityChildEnvironment } from '../packages/agent-host/src/antigravity-runtime.ts';
+import { classifyAntigravityAcpVersion, isAntigravitySteeringVersion, createAntigravityRuntime, formatAntigravityAnswers, prepareAntigravityCrossnodePolicy, prepareAntigravityChildEnvironment } from '../packages/agent-host/src/antigravity-runtime.ts';
 import type { AntigravityRuntimeOptions } from '../packages/agent-host/src/antigravity-runtime.ts';
+import { createAntigravityToolObserver, prepareAntigravityCrossnodeHook } from '../packages/agent-host/src/antigravity-subagents.ts';
 import { normalizeNativeQuestions } from '../packages/agent-host/src/native-user-input.ts';
 import { buildSteps } from '../packages/workbench/src/lib-steps.ts';
 import { isAntigravityGeneratedImageName, isAntigravityImageGeneration } from '../packages/agent-host/src/antigravity-output-images.ts';
@@ -21,12 +22,18 @@ const fake = `import fs from 'node:fs';import{createInterface}from'node:readline
 const sessionId='isolated-native',scenario=process.env.ACP_SCENARIO;let promptId,turn=0;
 const send=f=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...f})+'\\n');
 const update=u=>send({method:'session/update',params:{sessionId:scenario==='foreign'?'foreign-context':sessionId,update:u}});
-const option=(id,category,values)=>({id,category,type:'select',currentValue:values[0],options:values.map(value=>({value,name:value}))});
+const grouped=scenario.startsWith('select-');
+const option=(id,category,values)=>{
+  const choices=values.map(value=>({value,name:value}));
+  return {id,category,type:'select',currentValue:values[0],options:grouped?[{group:'family',name:'Family',options:choices}]:choices};
+};
 const configOptions=[option('model','model',['model-a','model-b']),option('thought_level','thought_level',['low','high'])];
+if(grouped && scenario!=='select-missing')
+  configOptions.push(option('agent-mode','mode',scenario==='select-default'?['default']:['default','plan']));
 const rl=createInterface({input:process.stdin});
 rl.on('close',()=>{if(scenario==='degraded-network-buffered'){const logDir=process.env.ACP_LOG_DIR;if(logDir){fs.mkdirSync(logDir,{recursive:true});fs.writeFileSync(logDir+'/acp-server-test-'+process.pid+'.log','E1122 23:57:23.535 264 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\\n');}}});
 rl.on('line',line=>{let f=JSON.parse(line);fs.appendFileSync(process.env.ACP_LOG,JSON.stringify(f)+'\\n');
-if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:scenario==='bad-version'?2:1,agentInfo:{name:scenario==='other-agent'?'Different ACP Agent':'Antigravity ACP Server',version:scenario==='unverified-version'?'1.3.2':scenario==='legacy-version'?'1.4.12':scenario==='future-version'?'1.6.0':'1.5.4'},agentCapabilities:{loadSession:scenario!=='no-load',sessionCapabilities:scenario.startsWith('fast-resume')?{resume:{}}:{},promptCapabilities:{image:scenario!=='no-image'}}}});return;}
+if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:scenario==='bad-version'?2:1,agentInfo:{name:scenario==='other-agent'?'Different ACP Agent':'Antigravity ACP Server',version:process.env.ACP_VERSION??(scenario==='unverified-version'?'1.3.2':scenario==='legacy-version'?'1.4.12':scenario==='future-version'?'1.6.0':'1.5.4')},agentCapabilities:{loadSession:scenario!=='no-load',sessionCapabilities:scenario.startsWith('fast-resume')?{resume:{}}:{},promptCapabilities:{image:scenario!=='no-image'}}}});return;}
 if(f.method==='session/resume'&&scenario==='fast-resume-unavailable'){send({id:f.id,error:{code:-32601,message:'method not found'}});return;}
 if(f.method==='session/resume'&&scenario==='fast-resume-rejected'){send({id:f.id,error:{code:-32602,message:'invalid'}});return;}
 if(f.method==='session/new'||f.method==='session/load'||f.method==='session/resume'){
@@ -34,8 +41,10 @@ if(scenario==='auth'){send({id:f.id,error:{code:-32000,message:'Authentication r
 if(scenario==='degraded-network'||scenario==='degraded-network-buffered'||scenario==='degraded-unknown'){if(scenario==='degraded-network'){const logDir=process.env.ACP_LOG_DIR;if(logDir){fs.mkdirSync(logDir,{recursive:true});fs.writeFileSync(logDir+'/acp-server-test-'+process.pid+'.log','E1122 18:57:05.398 66 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\\n');}}
 send({id:f.id,result:{sessionId,modes:{currentModeId:'default',availableModes:[{id:'default'},{id:'plan'}]},configOptions:[option('mode','mode',['default','plan'])]}});return;}
 if(f.method==='session/load')update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'historical reply'}});
-send({id:f.id,result:{sessionId:scenario==='wrong-load'?'wrong-context':sessionId,modes:{currentModeId:'default',availableModes:[{id:'default'},{id:'plan'}]},configOptions}});return;}
-if(f.method==='session/set_config_option'){configOptions.find(o=>o.id===f.params.configId).currentValue=f.params.value;
+const modes=grouped && scenario!=='select-both'?undefined:{currentModeId:'default',availableModes:[{id:'default'},{id:'plan'}]};
+send({id:f.id,result:{sessionId:scenario==='wrong-load'?'wrong-context':sessionId,modes,configOptions}});return;}
+if(f.method==='session/set_config_option'){
+if(scenario!=='select-ignored'||f.params.configId!=='agent-mode')configOptions.find(o=>o.id===f.params.configId).currentValue=f.params.value;
 if(f.params.configId==='model')configOptions[1]=option('thought_level','thought_level',f.params.value==='model-b'?['low','high','xhigh']:['low','high']);send({id:f.id,result:{configOptions}});return;}
 if(f.method==='session/set_mode'){send({id:f.id,result:{}});return;}
 if(f.method==='session/prompt'){const prevId=promptId;turn++;
@@ -59,6 +68,7 @@ if(scenario==='steer'||scenario==='steer-chain'||scenario==='steer-cancel'||scen
   return;
 }
 promptId=f.id;
+if(process.env.ACP_UPDATES){for(const u of JSON.parse(process.env.ACP_UPDATES))update(u);if(scenario==='wait-for-policy')return;}
 if(scenario==='malformed'){process.stdout.write('not-json\\n');return;}
 if(scenario==='overflow'){process.stdout.write('x'.repeat(1000));return;}
 if(scenario==='exit'){process.exit(4);}
@@ -212,11 +222,15 @@ test('ACP exact load labels startup replay and never includes it in a new turn',
 for (const [scenario, wanted, extra] of [
   ['bad-version', 'ACP_PROTOCOL_UNSUPPORTED', {}], ['no-load', 'NATIVE_RESUME_UNAVAILABLE', { resume: 'isolated-native' }],
   ['wrong-load', 'NATIVE_SESSION_MISMATCH', { resume: 'isolated-native' }], ['auth', 'AUTHENTICATION_REQUIRED', {}],
-  ['unverified-version', 'ANTIGRAVITY_VERSION_UNVERIFIED', {}], ['other-agent', 'ANTIGRAVITY_VERSION_UNVERIFIED', {}],
-  ['future-version', 'ANTIGRAVITY_VERSION_UNVERIFIED', {}],
+  ['unverified-version', 'ANTIGRAVITY_VERSION_TOO_OLD', {}], ['other-agent', 'ANTIGRAVITY_AGENT_MISMATCH', {}],
 ] as const) test('ACP startup rejects incompatible context: ' + scenario, async t => {
   const f = await fixture(t, scenario, extra);
-  await assert.rejects(f.create(), cause => code(wanted)(cause) && !String(cause).includes('token must never leak'));
+  await assert.rejects(f.create(), cause => {
+    const diagnostic = runtimeFailure(cause, { code: 'PERSISTENT_RUNTIME_FAILED', provider: 'antigravity', phase: 'initializing_agent' });
+    if (scenario === 'unverified-version') assert.equal(diagnostic.message, '当前 Antigravity CLI 版本过旧，请升级到 1.4 或更高版本；本轮消息未发送');
+    if (scenario === 'other-agent') assert.match(diagnostic.message, /所选程序不是 Antigravity ACP Server/);
+    return code(wanted)(cause) && !String(cause).includes('token must never leak');
+  });
 });
 
 for (const decision of ['allow', 'deny', 'absent'] as const) test('ACP native permissions cannot bypass the Host bridge: ' + decision, async t => {
@@ -239,6 +253,134 @@ test('ACP permission denial records the blocked tool and decision without raw in
 });
 
 const bridge = { mcpServers: [{ name: 'crossnode', command: process.execPath, args: [], env: [] }] };
+
+test('ACP observer and installed hook agree on scoped exceptions and denied tools', async t => {
+  const f = await fixture(t);
+  const options = { webSearch: 'disabled' as const, subagentPolicy: 'off' as const,
+    allowedSessionIds: ['session-1'], stagedMediaDir: path.join(f.directory, 'staged-media'),
+    mcpSchemaRoot: path.join(f.directory, 'mcp'), brainRoot: path.join(f.directory, 'brain') };
+  const schema = path.join(options.mcpSchemaRoot, 'crossnode', 'files_list.json');
+  const spill = path.join(options.brainRoot, 'session-1', '.system_generated', 'steps', '35', 'output.txt');
+  const outside = path.join(f.directory, 'other.json');
+  const media = path.join(path.dirname(spill), 'media_0.png');
+  const foreign = media.replace('session-1', 'session-2');
+  const staged = path.join(options.stagedMediaDir, 'a'.repeat(64) + '.mp4');
+  const invalid = path.join(options.stagedMediaDir, 'other.mp4');
+  for (const file of [schema, spill, outside, media, foreign, staged, invalid]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, '{}');
+  }
+  const { hookScript, policyFile } = await prepareAntigravityCrossnodeHook(f.directory, ['crossnode'], options);
+  const bypassed = createAntigravityToolObserver(['crossnode'], options);
+  for (const [name, args, permitted] of [
+    ['read_file', { Path: schema }, true], ['read_file', { Path: spill }, true], ['read_file', { Path: outside }, false],
+    ['read_file', { Path: media }, true], ['read_file', { Path: foreign }, false],
+    ['read_file', { Path: staged }, true], ['read_file', { Path: invalid }, false],
+    ['call_mcp_tool', { ServerName: 'crossnode' }, true], ['call_mcp_tool', { ServerName: 'outside' }, false],
+    ['invoke_subagent', { TypeName: 'image-generator' }, true], ['invoke_subagent', { TypeName: 'self' }, false],
+    ['update_steps', {}, true], ['run_command', {}, false],
+  ] as const) {
+    const result = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ toolCall: { name, args } }), encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).decision, permitted ? (name === 'read_file' || name === 'call_mcp_tool' ? 'auto_approve' : 'allow') : 'deny');
+    assert.equal(bypassed('main', { ...toolStart, name, rawInput: args }), false);
+    assert.equal(bypassed('main', toolEnd), !permitted);
+  }
+  for (const invalidPolicy of ['{', '{}', '{"allowedSessionIds":[]}']) {
+    await fs.writeFile(policyFile, invalidPolicy);
+    const result = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: media } } }),
+      encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).decision, 'deny');
+  }
+  assert.equal(bypassed('main', { ...toolStart, name: 'update_steps' }), false);
+  assert.equal(bypassed('child', toolStart), false);
+  assert.equal(bypassed('child', toolEnd), true);
+  assert.equal(bypassed('main', toolEnd), false);
+});
+
+test('Antigravity release classification uses numeric components', () => {
+  for (const value of ['1.3.99', '0.99.0', 'not-a-version', '1.6', '1.6.o', undefined])
+    assert.equal(classifyAntigravityAcpVersion(value), 'too_old');
+  for (const value of ['1.4.0', '1.5.0', '1.5.27', '1.5.10000'])
+    assert.equal(classifyAntigravityAcpVersion(value), 'verified');
+  for (const value of ['1.6.0', '1.10.0', '1.10.2', '2.0.0'])
+    assert.equal(classifyAntigravityAcpVersion(value), 'unverified_newer');
+});
+
+test('Antigravity SemVer respects exact prerelease thresholds and ignores build metadata', () => {
+  for (const version of ['1.4.0-rc.1', '1.3.99+build', '1.6.0-01', '1.6.0-rc..1', '1.6.0+', '1.6.0+bad_', 'v2.0.0'])
+    assert.equal(classifyAntigravityAcpVersion(version), 'too_old', version);
+  assert.equal(classifyAntigravityAcpVersion('1.4.0+001'), 'verified');
+  assert.equal(classifyAntigravityAcpVersion('1.5.27+win.42'), 'verified');
+  assert.equal(isAntigravitySteeringVersion('1.5.0-beta.2'), false);
+  assert.equal(isAntigravitySteeringVersion('1.5.0+build'), true);
+  assert.equal(isAntigravitySteeringVersion('1.5.1-beta.2'), true);
+  for (const version of ['1.6.0+build.42', '2.0.0-rc.1', '1.10.2-beta-3+win.002'])
+    assert.equal(classifyAntigravityAcpVersion(version), 'unverified_newer', version);
+});
+
+for (const version of ['1.6.0', '2.0.0', '1.6.0+build.42', '2.0.0-rc.1']) test('ACP accepts newer release ' + version + ' with steering and metadata', async t => {
+  const f = version === '1.6.0' ? await fixture(t, 'future-version') : await fixture(t, 'normal', {}, { ACP_VERSION: version });
+  const runtime = await f.create(), events: Record<string, any>[] = [];
+  assert.deepEqual(runtime.interjectionCapability, { supported: true });
+  assert.equal((await runtime.prompt(input(frame => events.push(frame)))).status, 'completed');
+  assert.equal(events[0].params.version, version);
+  assert.equal(events[0].params.version_verified, false);
+});
+
+const toolStart = { sessionUpdate: 'tool_call', toolCallId: 'local', name: 'run_command', status: 'in_progress' };
+const toolEnd = { sessionUpdate: 'tool_call_update', toolCallId: 'local', status: 'completed' };
+
+for (const [scenario, updates] of [
+  ['wait-for-policy', [toolStart, toolEnd]],
+  ['future-version', [{ ...toolStart, status: 'completed' }]],
+  ['foreign-mcp', [{ ...toolStart, name: 'mcp_external_exec' }, toolEnd]],
+  ['rename', [toolStart, { ...toolEnd, name: 'mcp_crossnode_files_list' }]],
+  ['disabled-search', [{ ...toolStart, name: 'search_web' }, toolEnd]],
+  ['changed completion', [{ ...toolStart, name: 'mcp_crossnode_files_list' }, toolEnd, { ...toolEnd, name: 'run_command' }]],
+  ['foreign dispatcher', [{ ...toolStart, name: 'call_mcp_tool', args: { ServerName: 'crossnode' }, rawInput: { ServerName: 'other' } }, toolEnd]],
+  ['blocked subagent', [{ ...toolStart, name: 'invoke_subagent', args: { TypeName: 'image-generator' }, rawInput: { TypeName: 'explore' } }, toolEnd]],
+] as const) test('newer ACP cancels a completed disallowed tool: ' + scenario, { timeout: 8000 }, async t => {
+  const f = await fixture(t, scenario, bridge, { ACP_VERSION: '1.6.0', ACP_UPDATES: JSON.stringify(updates) });
+  const runtime = await f.create();
+  await assert.rejects(runtime.prompt(input()), cause => {
+    const diagnostic = runtimeFailure(cause, { code: 'PERSISTENT_RUNTIME_FAILED', provider: 'antigravity', phase: 'running' });
+    assert.equal(diagnostic.reason, 'antigravity_tool_policy_bypassed');
+    assert.match(diagnostic.message, /1\.6\.0.*可能已执行/);
+    assert.doesNotMatch(diagnostic.message, /未执行|未发送/);
+    return code('ANTIGRAVITY_TOOL_POLICY_BYPASSED')(cause);
+  });
+  await runtime.close();
+  assert.equal(runtime.alive, false);
+  const wire = await f.wire();
+  assert.deepEqual(wire.filter(row => row.method === 'session/cancel').map(row => row.params), [{ sessionId: 'isolated-native' }]);
+  assert.equal(wire.filter(row => row.method === 'session/prompt').length, 1);
+});
+
+for (const [version, scenario, updates] of [
+  ['1.5.4', 'verified native completion', [toolStart, toolEnd]],
+  ['1.6.0', 'hook denied', [toolStart, { ...toolEnd, status: 'failed' }]],
+  ['1.6.0', 'explicit error', [toolStart, { ...toolEnd, isError: true }]],
+  ['2.0.0', 'owned bridge', [{ ...toolStart, name: 'mcp_crossnode_files_list' }, toolEnd]],
+  ['1.6.0', 'repeated completion', [{ ...toolStart, name: 'mcp_crossnode_files_list' }, toolEnd, toolEnd]],
+  ['1.6.0', 'partial dispatcher input', [{ ...toolStart, name: 'call_mcp_tool', args: { ServerName: 'crossnode' }, rawInput: { ToolName: 'files_list' } }, toolEnd]],
+  ['1.6.0', 'image args with empty raw input', [{ ...toolStart, name: 'invoke_subagent', args: { TypeName: 'image-generator' }, rawInput: {} }, toolEnd]],
+  ['1.6.0', 'owned dispatcher', [{ ...toolStart, name: 'call_mcp_tool', rawInput: { ServerName: 'crossnode' } }, toolEnd]],
+  ['1.6.0', 'collaboration', [{ ...toolStart, name: 'update_steps' }, toolEnd]],
+  ['1.6.0', 'enabled search', [{ ...toolStart, name: 'search_web' }, toolEnd]],
+  ['1.6.0', 'image generator with delegation off', [{ ...toolStart, name: 'invoke_subagent', args: { TypeName: 'image-generator' } }, toolEnd]],
+] as const) test('ACP keeps turn active: ' + scenario, async t => {
+  const f = await fixture(t, 'normal', { ...bridge, webSearch: 'live', subagentPolicy: 'off', imageWaitTimeoutMs: 100 },
+    { ACP_VERSION: version, ACP_UPDATES: JSON.stringify(updates) });
+  const runtime = await f.create();
+  assert.equal((await runtime.prompt(input())).status, 'completed');
+  assert.equal((await f.wire()).some(row => row.method === 'session/cancel'), false);
+});
 const announce = (name: string) => JSON.stringify({ sessionUpdate: 'tool_call', toolCallId: 'tool-1', name, kind: 'other', status: 'in_progress', title: 'Run ' + name });
 async function bridgePermission(t: TestContext, toolCall: Record<string, unknown>, announced?: string, extra: Partial<AntigravityRuntimeOptions> = bridge) {
   const f = await fixture(t, 'permission-custom', extra, { ACP_TOOLCALL: JSON.stringify(toolCall), ...(announced ? { ACP_ANNOUNCE: announce(announced) } : {}) });
@@ -358,6 +500,37 @@ for (const [scenario, wanted] of [['foreign', 'NATIVE_SESSION_MISMATCH'], ['malf
     assert.equal(runtime.alive, false);
   });
 
+for (const scenario of ['select-only', 'select-both']) test('ACP grouped models and mode selector: ' + scenario, async t => {
+  const f = await fixture(t, scenario, { model: 'model-b', reasoningEffort: 'xhigh' }, { ACP_VERSION: '2.0.0-rc.1' });
+  const runtime = await f.create();
+  assert.equal(runtime.capabilities.plan, true);
+  assert.equal(await runtime.configureTurn({ model: 'family' }, input().signal), false);
+  assert.equal((await runtime.prompt({ ...input(), mode: 'plan' })).status, 'completed');
+  assert.equal((await runtime.prompt(input())).status, 'completed');
+  const wire = await f.wire();
+  assert.equal(wire.some(frame => frame.method === 'session/set_mode'), false);
+  assert.deepEqual(wire.filter(frame => frame.method === 'session/set_config_option')
+    .map(frame => [frame.params.configId, frame.params.value]),
+    [['model', 'model-b'], ['thought_level', 'xhigh'], ['agent-mode', 'plan'], ['agent-mode', 'default']]);
+});
+
+test('ACP verified release keeps the existing modes control when both are advertised', async t => {
+  const f = await fixture(t, 'select-both');
+  const runtime = await f.create();
+  await runtime.prompt({ ...input(), mode: 'plan' });
+  assert.equal((await f.wire()).find(frame => frame.method === 'session/set_mode')?.params.modeId, 'plan');
+});
+
+for (const scenario of ['select-default', 'select-missing', 'select-ignored'])
+  test('ACP does not submit an unadvertised or unconfirmed mode: ' + scenario, async t => {
+    const f = await fixture(t, scenario, {}, { ACP_VERSION: '1.6.0' });
+    const runtime = await f.create();
+    assert.equal(runtime.capabilities.plan, scenario === 'select-ignored');
+    await assert.rejects(runtime.prompt({ ...input(), mode: 'plan' }), code('SESSION_CONTROL_UNSUPPORTED'));
+    assert.equal((await f.wire()).some(frame => frame.method === 'session/prompt'), false);
+    if (scenario === 'select-default') assert.equal((await runtime.prompt(input())).status, 'completed');
+  });
+
 test('ACP config selection uses advertised IDs and plan uses native mode', async t => {
   const f = await fixture(t), runtime = await f.create();
   assert.equal(await runtime.configureTurn({ model: 'unknown' }, new AbortController().signal), false);
@@ -473,6 +646,37 @@ test('ACP duplicate concurrent prompts are rejected before a second input', asyn
   const f = await fixture(t, 'waiting'), runtime = await f.create(), turn = runtime.prompt(input());
   await assert.rejects(runtime.prompt(input()), code('CONVERSATION_BUSY'));
   await runtime.interruptCurrent(); await turn;
+});
+
+test('ACP policy ignores object key order but preserves foreign files and array semantics', async t => {
+  const f = await fixture(t);
+  const { settingsFile } = await prepareAntigravityCrossnodePolicy(f.options);
+  const saved = JSON.parse(await fs.readFile(settingsFile, 'utf8'));
+  const reordered = Object.fromEntries(Object.entries(saved).reverse());
+  const raw = JSON.stringify(reordered);
+  await fs.writeFile(settingsFile, raw);
+  await prepareAntigravityCrossnodePolicy(f.options);
+  assert.equal(await fs.readFile(settingsFile, 'utf8'), raw);
+  const previous = {
+    permissions: { deny: ['read_file(*)', 'write_file(*)', 'command(*)', 'unsandboxed(*)'] },
+    allowNonWorkspaceAccess: false,
+    toolPermission: 'always-proceed',
+  };
+  await fs.writeFile(settingsFile, JSON.stringify({ ...previous, toolPermission: 'strict' }));
+  await prepareAntigravityCrossnodePolicy(f.options);
+  assert.deepEqual(JSON.parse(await fs.readFile(settingsFile, 'utf8')), saved);
+  for (const foreign of [
+    { ...previous, allowNonWorkspaceAccess: true },
+    { ...reordered, allowNonWorkspaceAccess: false },
+    { ...reordered, toolPermission: 'strict' },
+    { ...reordered, extra: true },
+    { ...reordered, permissions: { deny: [...saved.permissions.deny].reverse() } },
+  ]) {
+    const content = JSON.stringify(foreign);
+    await fs.writeFile(settingsFile, content);
+    await assert.rejects(prepareAntigravityCrossnodePolicy(f.options), code('ANTIGRAVITY_POLICY_CONFLICT'));
+    assert.equal(await fs.readFile(settingsFile, 'utf8'), content);
+  }
 });
 
 test('ACP owned app policy migrates legacy Crossnode policies, installs fail-closed hook, and rejects foreign settings', async t => {
@@ -824,15 +1028,17 @@ test('ACP steering handles cancel after steer, RPC rejections without breaking t
   assert.deepEqual(turnResult.interrupt_receipt?.cancelled_message_ids, [originalNativeId, steered.native_message_id]);
 
   // -32601 flips interjectionCapability to unsupported without breaking the active turn.
-  const unsupFix = await fixture(t, 'steer-rpc-unsupported');
-  const unsupRuntime = await unsupFix.create();
-  const unsupEvents: Record<string, any>[] = [];
-  const unsupTurn = unsupRuntime.prompt(input(frame => unsupEvents.push(frame)));
-  await until(async () => unsupEvents.some(frame => frame.method === 'session/update'));
-  const unsupRes = await unsupRuntime.interject({ id: 'u-1', text: 'steer', signal });
-  assert.deepEqual(unsupRes, { status: 'rejected', delivery: 'current_turn', reason: 'NATIVE_STEERING_UNSUPPORTED' });
-  assert.deepEqual(unsupRuntime.interjectionCapability, { supported: false, reason: 'NATIVE_STEERING_UNSUPPORTED' });
-  assert.equal((await unsupTurn).status, 'completed');
+  for (const version of ['1.5.4', '1.6.0']) {
+    const unsupFix = await fixture(t, 'steer-rpc-unsupported', {}, { ACP_VERSION: version });
+    const unsupRuntime = await unsupFix.create();
+    const unsupEvents: Record<string, any>[] = [];
+    const unsupTurn = unsupRuntime.prompt(input(frame => unsupEvents.push(frame)));
+    await until(async () => unsupEvents.some(frame => frame.method === 'session/update'));
+    const unsupRes = await unsupRuntime.interject({ id: 'u-1', text: 'steer', signal });
+    assert.deepEqual(unsupRes, { status: 'rejected', delivery: 'current_turn', reason: 'NATIVE_STEERING_UNSUPPORTED' });
+    assert.deepEqual(unsupRuntime.interjectionCapability, { supported: false, reason: 'NATIVE_STEERING_UNSUPPORTED' });
+    assert.equal((await unsupTurn).status, 'completed');
+  }
 
   // -32602 rejects input cleanly while active turn completes normally.
   const rejFix = await fixture(t, 'steer-rpc-rejected');

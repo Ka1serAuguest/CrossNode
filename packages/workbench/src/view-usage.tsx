@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import type { UsageBreakdownRow, UsageRange, UsageSummary } from '../../coordinator/src/usage.ts';
 import { read } from './lib-api.ts';
-import { useFeature } from './lib-caps.ts';
+import { reloadCapabilities, useFeature } from './lib-caps.ts';
 import { ago } from './lib-format.ts';
 import { useResource } from './lib-hooks.ts';
 import { useOnChange } from './lib-hooks2.ts';
@@ -176,30 +176,23 @@ export function UsageView() {
           <Button
             variant="quiet"
             icon="refresh"
-            disabled={capability.flag !== true}
-            onClick={usage.reload}
+            disabled={capability.flag !== true && !capability.error}
+            onClick={capability.flag === true ? usage.reload : () => void reloadCapabilities()}
           >
             {t('刷新', 'Refresh')}
           </Button>
         </div>
       </header>
 
-      {!capability.loading && capability.flag !== true ? (
-        <Notice
-          tone="wait"
-          title={t(
-            '运行中的后端尚未启用用量统计',
-            'Token usage stats require restarting the backend',
-          )}
-          detail={
-            capability.error ? <span className="mono">{capability.error.code}</span> : undefined
-          }
-        >
-          {t(
-            '当前连接的后端进程还没有载入 token_usage_stats 能力。重启桌面端或后端服务后即可查看实时累计统计。',
-            'The running backend does not advertise token_usage_stats yet. Restart the app or host service to enable usage statistics.',
-          )}
+      {!capability.loading && capability.flag !== true && capability.error ? (
+        <Notice tone="wait" title={t('暂时无法读取后端能力', 'Could not read backend capabilities')}>
+          {t('点击刷新重新读取。', 'Click Refresh to try again.')}
         </Notice>
+      ) : !capability.loading && capability.flag !== true ? (
+        <Notice tone="wait" title={capability.flag === false
+          ? t('当前后端未启用用量统计', 'Usage statistics are disabled on this backend')
+          : t('后端未声明用量统计能力', 'The backend does not advertise usage statistics')}
+        />
       ) : null}
 
       <ErrorNote error={usage.error} onRetry={usage.reload} />

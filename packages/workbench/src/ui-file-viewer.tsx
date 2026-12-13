@@ -1,3 +1,4 @@
+import { useWordWrap } from './ui-word-wrap.tsx';
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t, useLocale } from './lib-i18n.ts';
@@ -357,7 +358,8 @@ export function FilePane({
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [source, setSource] = useState(false);
-  const [wrapped, setWrapped] = useState(true);
+  const wrap = useWordWrap('file');
+  const { wrapped } = wrap;
   const [attempt, setAttempt] = useState(0);
   const onProjectRootRef = useRef(onProjectRoot);
   onProjectRootRef.current = onProjectRoot;
@@ -472,7 +474,7 @@ export function FilePane({
   ];
   const menuGroups = externalItems.length ? [externalItems, utilityItems] : [utilityItems];
 
-  return <section className="file-pane" aria-label={t('文件预览', 'File preview')} data-external-file={externalFile ? 'true' : undefined}>
+  return <section {...(preview?.kind === 'text' && (!markdown || source) ? wrap.props : {})} className="file-pane" aria-label={t('文件预览', 'File preview')} data-external-file={externalFile ? 'true' : undefined}>
     <header className="file-pane-head">
       <FileBreadcrumb
         projectId={projectId}
@@ -493,18 +495,7 @@ export function FilePane({
           <button type="button" aria-pressed={!source} onClick={() => setSource(false)}>{t('预览', 'Preview')}</button>
           <button type="button" aria-pressed={source} onClick={() => setSource(true)}>{t('源码', 'Source')}</button>
         </div> : null}
-        {preview?.kind === 'text' && (!markdown || source) ? (
-          <button
-            type="button"
-            className="btn quiet sm icon"
-            title={wrapped ? t('关闭自动换行', 'Disable word wrap') : t('开启自动换行', 'Enable word wrap')}
-            aria-label={wrapped ? t('关闭自动换行', 'Disable word wrap') : t('开启自动换行', 'Enable word wrap')}
-            aria-pressed={wrapped}
-            onClick={() => setWrapped((value) => !value)}
-          >
-            <Icon name="wrap" size={15} />
-          </button>
-        ) : null}
+        {preview?.kind === 'text' && (!markdown || source) ? wrap.button : null}
         <button
           ref={menuBtnRef}
           type="button"

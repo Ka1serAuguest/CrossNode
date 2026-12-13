@@ -1642,11 +1642,30 @@ export class Conversations {
   releaseChangeCache(projectId?: string) {
     this.changes?.release(projectId);
   }
-  unreadCounts(): Array<{ project_id: string; unread: number; attention: number }> {
-    const rows = this.db
+  private unreadCandidates(): Row[] {
+    return this.db
       .prepare('SELECT id,project_id,created_at FROM conversations WHERE deleted_at IS NULL AND archived_at IS NULL AND sidecar_of IS NULL')
       .all();
-    if (!rows.length) return [];
+  }
+  unreadCounts(): Array<{ project_id: string; unread: number; attention: number }> {
+    const counts = new Map<string, { unread: number; attention: number }>();
+    this.countUnread(this.unreadCandidates(), counts);
+    return [...counts].map(([project_id, count]) => ({ project_id, ...count }));
+  }
+  /** Keep the interactive RPC responsive on cold, history-heavy catalogues.
+   * Each batch finishes its reads before yielding. Publish the totals once. */
+  async unreadCountsInBatches() {
+    const rows = this.unreadCandidates();
+    const counts = new Map<string, { unread: number; attention: number }>();
+    const size = 32;
+    for (let i = 0; i < rows.length; i += size) {
+      if (i) await new Promise<void>(resolve => setImmediate(resolve));
+      this.countUnread(rows.slice(i, i + size), counts);
+    }
+    return [...counts].map(([project_id, count]) => ({ project_id, ...count }));
+  }
+  private countUnread(rows: Row[], counts: Map<string, { unread: number; attention: number }>) {
+    if (!rows.length) return;
     const ids = rows.map((row) => String(row.id));
     const { pathsByConv } = this.batchSummaryPaths(ids);
     const readAtById = new Map<string, string>();
@@ -1677,7 +1696,6 @@ export class Conversations {
     }
     const timingRows = this.timings.loadRows(lastIds);
     const now = new Date().toISOString();
-    const counts = new Map<string, { unread: number; attention: number }>();
     for (const row of rows) {
       const id = String(row.id);
       const path = pathsByConv.get(id) ?? [];
@@ -1737,7 +1755,6 @@ export class Conversations {
       if (attention !== 'none') count.attention++;
       counts.set(projectId, count);
     }
-    return [...counts].map(([project_id, count]) => ({ project_id, ...count }));
   }
   list(input: unknown): Conversation[] {
     const { project_id, limit, before, include_archived } = conversationProcedures['conversations.list'].parse(input);
@@ -3058,12 +3075,12 @@ export class Conversations {
       ...this.background.turn(id),
     };
   }
-  messages(input: unknown): ConversationTurn[] {
+  messages(input: unknown, options: { includeChanges?: boolean } = {}): ConversationTurn[] {
     const { conversation_id, before, limit, turn_id } =
       conversationProcedures['conversations.messages'].parse(input);
     const conversation = this.row(conversation_id);
     const attachChanges = (turns: ConversationTurn[], visiblePath?: Row[]): ConversationTurn[] => {
-      if (!turns.length) return turns;
+      if (!turns.length || options.includeChanges === false) return turns;
       const turnsWithSession = turns.filter((turn) => !!turn.session);
       if (!turnsWithSession.length) return turns;
       this.changes ??= new ConversationChanges(this.db, this.ports.host);

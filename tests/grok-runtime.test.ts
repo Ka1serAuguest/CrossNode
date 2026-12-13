@@ -32,7 +32,9 @@ const buildConfigOptions = () => [
       { value: 'high', name: 'High' },
     ],
   },
-];
+].map(option => process.argv.includes('--fixture-groups')
+  ? { ...option, options: [{ group: 'family', name: 'Family', options: option.options }] }
+  : option);
 
 rl.on('line', async (line) => {
   const trimmed = line.trim();
@@ -59,6 +61,7 @@ rl.on('line', async (line) => {
             claudeSkills: process.env.GROK_CLAUDE_SKILLS_ENABLED,
           },
           modelState: {
+            _meta: { acceptsUnlistedModelIds: process.argv.includes('--fixture-custom') },
             currentModelId: 'grok-4.7',
             availableModels: [
               { modelId: 'grok-4.7', name: 'Grok 4.7' },
@@ -89,26 +92,7 @@ rl.on('line', async (line) => {
           claudeSkills: process.env.GROK_CLAUDE_SKILLS_ENABLED,
         },
         modes: { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: 'plan' }] },
-        configOptions: [
-          {
-            id: 'model',
-            category: 'model',
-            currentValue: 'grok-4.7',
-            options: [
-              { value: 'grok-4.7', name: 'Grok 4.7' },
-              { value: 'composer-2.5', name: 'Composer 2.5' },
-            ],
-          },
-          {
-            id: 'reasoning_effort',
-            category: 'thought_level',
-            currentValue: 'medium',
-            options: [
-              { value: 'medium', name: 'Medium' },
-              { value: 'high', name: 'High' },
-            ],
-          },
-        ],
+        configOptions: process.argv.includes('--fixture-no-selector') ? [] : buildConfigOptions(),
       },
     });
     return;
@@ -167,6 +151,10 @@ rl.on('line', async (line) => {
         id,
         error: { code: -32602, message: 'Invalid params: value must be string' },
       });
+      return;
+    }
+    if (params.value === 'custom-denied') {
+      send({jsonrpc:'2.0',id,error:{code:-32602,message:'model not available'}});
       return;
     }
     if (params.configId === 'model') currentModelId = params.value;
@@ -382,6 +370,50 @@ async function withFakeGrokScript<T>(fn: (scriptPath: string, tempDir: string) =
     await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {});
   }
 }
+
+for (const allowCustom of [true, false]) test('Grok grouped choices and custom model capability agree across startup and live changes: ' + allowCustom, async () => {
+  await withFakeGrokScript(async (scriptPath, cwd) => {
+    const base = {
+      executable: process.execPath, cwd,
+      executableArgs: [scriptPath, '--fixture-groups', ...(allowCustom ? ['--fixture-custom'] : [])],
+      nativeConfig: { kind: 'grok' as const, grok_home: path.join(cwd, 'grok-home') },
+    };
+    const custom = 'org/custom-1';
+    if (!allowCustom) await assert.rejects(createGrokRuntime({ ...base, model: custom }), { code: 'MODEL_UNAVAILABLE' });
+    const runtime = await createGrokRuntime({ ...base, model: allowCustom ? custom : 'composer-2.5', reasoningEffort: 'high' });
+    try {
+      const signal = new AbortController().signal;
+      const current = () => (runtime.nativeSession.configOptions as Array<{ currentValue: string }>).map(row => row.currentValue);
+      assert.deepEqual(current(), [allowCustom ? custom : 'composer-2.5', 'high']);
+      assert.equal(await runtime.configureTurn({ model: 'grok-4.7', reasoningEffort: 'medium' }, signal), true);
+      assert.equal(await runtime.configureTurn({ model: custom }, signal), allowCustom);
+      assert.deepEqual(current(), [allowCustom ? custom : 'grok-4.7', 'medium']);
+      assert.equal(await runtime.configureTurn({ reasoningEffort: 'family' }, signal), false);
+      assert.equal(await runtime.configureTurn({ model: 'invalid model' }, signal), false);
+      if (allowCustom) {
+        await assert.rejects(runtime.configureTurn({ model: 'custom-denied' }, signal), { code: -32602 });
+        assert.deepEqual(current(), [custom, 'medium']);
+      }
+      assert.equal(runtime.sessionId, 'grok-sess-live-1');
+    } finally {
+      await runtime.close();
+    }
+  });
+});
+
+test('Grok custom model capability does not invent a missing model selector', async () => {
+  await withFakeGrokScript(async (scriptPath, cwd) => {
+    const runtime = await createGrokRuntime({
+      executable: process.execPath, cwd, executableArgs: [scriptPath, '--fixture-no-selector', '--fixture-custom'],
+      nativeConfig: { kind: 'grok', grok_home: path.join(cwd, 'grok-home') },
+    });
+    try {
+      assert.equal(await runtime.configureTurn({ model: 'custom' }, new AbortController().signal), false);
+    } finally {
+      await runtime.close();
+    }
+  });
+});
 
 test('Grok runtime executes ACP handshake, plain-string config switching, env isolation, and MCPTool permission gating', async () => {
   await withFakeGrokScript(async (scriptPath, tempDir) => {

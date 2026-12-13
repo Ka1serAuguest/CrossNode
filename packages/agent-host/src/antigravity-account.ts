@@ -13,7 +13,8 @@ import {
   readAntigravityServerLog,
 } from './antigravity-diagnostics.ts';
 import {
-  isVerifiedAntigravityAcpVersion,
+  antigravitySelectOption,
+  inspectAntigravityAgent,
   prepareAntigravityChildEnvironment,
   prepareAntigravityCrossnodePolicy,
 } from './antigravity-runtime.ts';
@@ -382,14 +383,13 @@ export async function readAntigravityAccount(
           clientCapabilities: {},
           clientInfo: { name: 'crossnode_account_reader', version: '1.0.0' },
         });
-        if (
-          !record(init) ||
-          init.protocolVersion !== 1 ||
-          !record(init.agentInfo) ||
-          init.agentInfo.name !== 'Antigravity ACP Server' ||
-          !isVerifiedAntigravityAcpVersion(init.agentInfo.version)
-        ) {
-          finish(unavailableAntigravityAccount('ANTIGRAVITY_VERSION_UNVERIFIED'));
+        if (!record(init) || init.protocolVersion !== 1) {
+          finish(unavailableAntigravityAccount('ACP_PROTOCOL_UNSUPPORTED'));
+          return;
+        }
+        const agent = inspectAntigravityAgent(init.agentInfo);
+        if ('error' in agent) {
+          finish(unavailableAntigravityAccount(agent.error));
           return;
         }
         if (probe) {
@@ -410,12 +410,7 @@ export async function readAntigravityAccount(
         ) {
           createdSessionId = created.sessionId;
         }
-        const hasModelOption =
-          record(created) &&
-          Array.isArray(created.configOptions) &&
-          created.configOptions.some(
-            (row) => record(row) && row.category === 'model' && row.type === 'select',
-          );
+        const hasModelOption = record(created) && !!antigravitySelectOption(created.configOptions, 'model');
         if (!hasModelOption) {
           if (!settled) await diagnose('ACCOUNT_READ_INVALID');
           return;

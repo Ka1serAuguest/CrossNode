@@ -35,6 +35,11 @@ if (code !== 0)
 const report = JSON.parse(await fs.readFile(evidence, 'utf8'));
 if (report.native_window_created !== true || report.webview_page_loaded !== true)
   throw new Error('The native Owner window did not complete its page load.');
+// The Host stdout watcher can finish before the smoke worker exits. Check its
+// actual observations even if Windows reported a successful process exit.
+if (!report.native_theme_dark_verified || !report.native_theme_light_verified ||
+    !report.geometry?.centered || !report.geometry?.within_work_area || !report.browser_dock?.passed)
+  throw new Error('Native desktop checks failed. Inspect ' + evidence);
 const lockRemains = await fs.access(path.join(fixture.state, 'host.lock')).then(
   () => true,
   () => false,

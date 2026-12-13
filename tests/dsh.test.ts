@@ -161,6 +161,7 @@ test(
     assert.ok('error' in normalized);
     assert.equal(normalized.error?.code, 'RATE_LIMIT');
     assert.equal(JSON.stringify(terminal).includes('SECRET'), false);
+    assert.equal(JSON.stringify(events).includes('SECRET_PROVIDER_BODY'), false);
     assert.equal(JSON.stringify(normalized).includes('https://'), false);
     const continued = await runDsh({...common,resume:failed.sessionId!,
       environment:{...process.env,CROSSNODE_DSH_FIXTURE:'resume'}});

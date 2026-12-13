@@ -12,10 +12,12 @@ import './styles-feedback.css';
 import './styles-onboarding.css';
 import './styles-connections.css';
 import './styles-chat.css';
+import './styles-word-wrap.css';
 import './styles-history-memory.css';
 import { createRoot } from 'react-dom/client';
+import { initialLanguageReady } from './lib-i18n.ts';
 import { useEffect, useState } from 'react';
-import { App, themeMode, lightPalette, LIGHT_PALETTE_KEY } from './view-shell.tsx';
+import { App, prepareInitialChat, themeMode, lightPalette, LIGHT_PALETTE_KEY } from './view-shell.tsx';
 import { AppErrorBoundary } from './ui-error-boundary.tsx';
 import { parseBrowserDockRoute, browserDockTargetKey } from './lib-browser-dock.ts';
 import { lazyView } from './ui-lazy-view.tsx';
@@ -82,4 +84,9 @@ function EntryPoint() {
   return target ? <TaskBrowserWorkspace key={browserDockTargetKey(target)} projectId={target.project_id}
     target={{ kind: target.kind, id: target.id }} viewer /> : <><AppUpdateObserver /><App /><BetaWatermark /></>;
 }
-if (root) createRoot(root).render(<AppErrorBoundary><EntryPoint /></AppErrorBoundary>);
+if (root) {
+  prepareInitialChat();
+  const mount = () => createRoot(root).render(<AppErrorBoundary><EntryPoint /></AppErrorBoundary>);
+  if (initialLanguageReady) void initialLanguageReady.then(mount);
+  else mount();
+}

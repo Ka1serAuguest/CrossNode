@@ -1,5 +1,7 @@
 # Crossnode / Codex 官方适配复盘进度
 
+2026-12-13 Windows 桌面更新与历史续接。核对本机 0.177.1 和已生成的 `ThreadResumeParams`、`ConfigReadParams`，无协议变更。Store 通知组件版本迁移、默认目录显式绑定和已保存 CLI 迁移已实现。真实旧摘要和 25 份历史对话快照通过本地隔离回放，使用替代启动入口，不向线上模型发消息。见[配置兼容记录](CODEX_NATIVE_INTERFACES.md)。
+
 2026-12-12 旧会话续接。已核对本机 0.177.1 的 `ThreadResumeParams` 和 `ConfigReadParams`。同档案已保存的新摘要可续接旧线程，覆盖受管理 CLI 同时升级。隔离测试及历史快照比对已通过，线上模型和运行中桌面端未验收。见[续接规则与验证](CODEX_NATIVE_INTERFACES.md)。
 
 2026-12-12 原生配置摘要。已实现 [Codex 档案校验与旧摘要兼容](CODEX_NATIVE_INTERFACES.md)，没有新增 App Server 方法。已核对 0.177.1 生成的 schema。隔离测试覆盖项目记录、普通偏好、旧摘要、命名配置、提供商、MCP、权限、失败提示与重试。真实 0.177.1 在独立 CODEX_HOME 修改推理强度、追加项目后完成 initialize 和 config/read，读取到新值。未提交线上模型请求，未在用户运行中的桌面会话验收。

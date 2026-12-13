@@ -1,4 +1,5 @@
 import { t as tr, getLocale, useLocale as useChatLocale } from './lib-i18n.ts';
+import { testReason } from './lib-labels.ts';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { read, mutate, type Params, type Data } from "./lib-api.ts";
 import { Button, Field, ErrorNote, useAction } from "./ui-kit.tsx";
@@ -96,8 +97,8 @@ function catalogError(value: Catalog): string {
     return tr('Agent 未登录；请在终端运行该 CLI 完成登录后重新读取。', 'The Agent is not signed in. Sign in with the CLI in a terminal, then reload.');
   if (reason === 'NETWORK_UNREACHABLE')
     return tr('无法连接 Google 服务；请开启代理软件的系统代理后重新读取。', 'Cannot reach Google services. Turn on your proxy app\'s system proxy, then reload.');
-  if (reason === 'ANTIGRAVITY_VERSION_UNVERIFIED')
-    return tr('当前 Antigravity CLI 版本尚未验证（支持 1.4.x 和 1.5.x）。', 'This Antigravity CLI version is not verified (1.4.x and 1.5.x are supported).');
+  if (reason === 'ANTIGRAVITY_VERSION_TOO_OLD' || reason === 'ANTIGRAVITY_AGENT_MISMATCH' || reason === 'ACP_PROTOCOL_UNSUPPORTED')
+    return testReason[reason];
   if (reason === 'CODEX_CONFIG_UNREADABLE')
     return tr('当前所选 Codex CLI 无法读取本地配置（常见原因是选中的 CLI 版本过旧，与现有 config.toml 不兼容；请切换到较新版本的 Codex CLI 或检查配置）。', 'The selected Codex CLI could not read the local Codex configuration (often because an older CLI cannot parse the current config.toml; switch to a newer Codex CLI or check the config).');
   if (reason === 'CLI_PROTOCOL_UNSUPPORTED')

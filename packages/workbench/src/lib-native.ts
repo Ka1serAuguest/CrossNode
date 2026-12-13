@@ -31,6 +31,12 @@ export function notifyNative(title: string, body: string): void {
   );
 }
 
+/** Local desktop timing only. Browsers and older shells need no bridge. */
+export function reportStartupPhase(phase: string): void {
+  if (!(window as Window & { __crossnodeCustomChrome?: boolean }).__crossnodeCustomChrome) return;
+  void internals()?.invoke?.('startup_phase', { phase }).catch(() => {});
+}
+
 export function setNativeTitle(title: string): void {
   void internals()?.invoke?.('plugin:window|set_title', { label: 'main', value: title }).catch(() => {});
 }

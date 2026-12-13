@@ -66,6 +66,7 @@ function createBatchDHarness(options: {
   const revokedGrants = new Set<string>();
   const reconciledOps = new Set<string>();
   const busyCheckouts = new Set<string>();
+  const runningCmdsByGrant = new Map<string, number>();
   const runningCmdsByCheckout = new Map<string, number>();
   const dispatched: SwarmTurnDispatchContext[] = [];
   const events: Array<{ kind: string; payload: Record<string, unknown> }> = [];
@@ -79,6 +80,8 @@ function createBatchDHarness(options: {
     },
     files: { root: 'D:/tmp/swarm-batch-d', rootIdentity: 'mock_d' },
     isCheckoutBusy: (checkoutId: string) => busyCheckouts.has(checkoutId),
+    runningCommandActivity: (id: string) => ({ count: runningCmdsByGrant.get(id) ?? 0,
+      lastOutputMs: runningCmdsByGrant.has(id) ? now : 0 }),
     runningCommandsForCheckout: (checkoutId: string) => runningCmdsByCheckout.get(checkoutId) ?? 0,
     store: {
       db: opsDb,
@@ -222,6 +225,7 @@ function createBatchDHarness(options: {
     revokedGrants,
     reconciledOps,
     busyCheckouts,
+    runningCmdsByGrant,
     runningCmdsByCheckout,
     getGrant: (id: string) => grantsById.get(id)!,
     getNow: () => now,
@@ -848,6 +852,7 @@ test('Batch D Gate 4 & Quota Isolation: 0-Token Watchdog single-nudge/STALL_UNRE
   await h.service.dispatchMemberTurn(swarmId, 'claude-acct1-w');
   const q1Ctx = h.dispatched.find((d) => d.member.name === 'claude-acct1-w')!;
   h.runningCmdsByCheckout.set('primary', 1);
+  h.runningCmdsByGrant.set(q1Ctx.grant_id, 1);
   h.advanceNow(200_000);
   const busyCmdTick = await h.service.runWatchdogTick();
   assert.equal(busyCmdTick[0]!.healthy_reasons.includes('running_host_commands'), true);
@@ -856,7 +861,9 @@ test('Batch D Gate 4 & Quota Isolation: 0-Token Watchdog single-nudge/STALL_UNRE
     false,
     'Worker with active Host command must NOT be flagged as silent hang',
   );
-  h.runningCmdsByCheckout.set('primary', 0);
+  // Another member on the same checkout must not suppress this warning.
+  h.runningCmdsByGrant.delete(q1Ctx.grant_id);
+  h.runningCmdsByGrant.set('unrelated', 1);
   const hangTick = await h.service.runWatchdogTick();
   assert.equal(
     hangTick[0]!.actions.some(
@@ -865,6 +872,14 @@ test('Batch D Gate 4 & Quota Isolation: 0-Token Watchdog single-nudge/STALL_UNRE
     true,
     'Silent working member with 0 running commands past 180s must trigger SILENT_WORKING_HANG',
   );
+
+  h.runningCmdsByGrant.set(q1Ctx.grant_id, 1);
+  h.advanceNow(1_500_000);
+  const outputTick = await h.service.runWatchdogTick();
+  assert.equal(outputTick[0]!.actions.some(a => a.kind === 'report_silent_hang' &&
+    a.member_name === 'claude-acct1-w'), false, 'ongoing command output is evidence of progress');
+  h.runningCmdsByGrant.clear();
+  h.runningCmdsByCheckout.set('primary', 0);
 
   // Now settle claude-acct1-w with HTTP 429 Quota Exhausted (Retry-After: 45s)!
   h.service.settleTurn(swarmId, 'claude-acct1-w', q1Ctx.session_id, q1Ctx.grant_id, null, {

@@ -23,7 +23,6 @@ const cleanText = z
   .regex(/^[^\x00-\x1f\x7f]+$/);
 const uniqueIds = z
   .array(id)
-  .max(256)
   .refine((values) => new Set(values).size === values.length, 'IDs must be unique.');
 const absolutePath = cleanText.refine(
   (value) =>
@@ -342,8 +341,8 @@ export const extensionSnapshotSchema = z
   .object({
     schema_version: z.literal(1),
     context: extensionResolveSchema,
-    extensions: z.array(extensionRecordSchema).max(256),
-    bindings: z.array(extensionBindingRecordSchema).max(1000),
+    extensions: z.array(extensionRecordSchema),
+    bindings: z.array(extensionBindingRecordSchema),
     denied_ids: uniqueIds,
     snapshot_hash: digest,
   })

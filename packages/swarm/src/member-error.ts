@@ -9,7 +9,10 @@
  * are bounded by code points so the result is safe to embed in JSON and XML attributes.
  */
 
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
+
 export interface SwarmMemberErrorSummary {
+  subcode?: string;
   code: string | null;
   message: string | null;
 }
@@ -70,7 +73,7 @@ export function sanitizeSwarmMemberError(raw: unknown): SwarmMemberErrorSummary 
     cleanField(record.message, SWARM_MEMBER_ERROR_MESSAGE_MAX_CHARS) ??
     cleanField(record.reason, SWARM_MEMBER_ERROR_MESSAGE_MAX_CHARS);
   if (!code && !message) return null;
-  return { code, message };
+  return { code, message, ...(code === 'NATIVE_PROVIDER_FAILED' ? dshFailureCause(record.subcode) : {}) };
 }
 
 /** One-line `CODE: message` summary for the `<roster>` `error` attribute (not yet XML-escaped). */

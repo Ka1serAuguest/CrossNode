@@ -218,7 +218,8 @@ test('MCP startup bounds and malformed discovery fail without claiming tool exec
   });
   await assert.rejects(runtime.probe(stdio(['echo'], 'cycle')), { code: 'MCP_PROTOCOL_ERROR' });
   await assert.rejects(runtime.probe(stdio(['echo'], 'malformed-schema')), {
-    code: 'MCP_UNAVAILABLE',
+    code: 'MCP_SCHEMA_INVALID',
+    message: /echo.*inputSchema/,
   });
 });
 

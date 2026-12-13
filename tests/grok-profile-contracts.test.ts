@@ -156,6 +156,30 @@ test('Grok account and quota parsers normalize live CLI and ACP payloads', () =>
   assert.equal(acpQuota.windows[1].used, 2.5);
 });
 
+test('Grok skips invalid model rows from both ACP sources and retains a valid default', () => {
+  const modelState = {
+    currentModelId: 'second',
+    availableModels: [{ modelId: 'first' }, { modelId: 'Model (preview)' }, { modelId: 'second' }],
+  };
+  const configOptions = [
+    { id: 'model', currentValue: 'bad id', options: [{ value: 'bad id' }, { value: 'third' }] },
+    { id: 'reasoning_effort', currentValue: 'Extra High', options: [{ value: 'high' }, { value: 'bad effort' }] },
+  ];
+  for (const catalog of [grokModels(configOptions, { result: modelState }), buildGrokResidentCatalog({ configOptions, modelState })]) {
+    assert.ok(catalog);
+    assert.equal(catalog.reason, null);
+    assert.deepEqual(catalog.models.map(m => m.id), ['first', 'second', 'third']);
+    assert.deepEqual(catalog.models.filter(m => m.is_default).map(m => m.id), ['second']);
+    assert.equal(catalog.current_model, 'second');
+    assert.equal(catalog.current_reasoning_effort, null);
+    assert.deepEqual(catalog.models[0].reasoning_efforts.map(e => e.id), ['high']);
+  }
+  const invalid = { availableModels: [{ modelId: 'bad id' }] };
+  assert.equal(grokModels([], invalid).reason, 'MODEL_CATALOG_INVALID');
+  assert.equal(buildGrokResidentCatalog({ modelState: invalid }), null);
+  assert.equal(grokModels([], {}).reason, 'MODEL_CATALOG_EMPTY');
+});
+
 test('Grok model catalog parses availableModels and dynamic reasoning_effort configOptions', () => {
   const catalog = grokModels(
     [
@@ -665,7 +689,7 @@ if (args[0] === 'agent') {
         id,
         result: {
           currentModelId: 'grok-4.7',
-          availableModels: [{ modelId: 'grok-4.7', name: 'Grok 4.7', description: 'Flagship' }],
+          availableModels: [{ modelId: 'grok-4.7', name: 'Grok 4.7', description: 'Flagship' }, { modelId: 'Model (preview)' }],
         },
       });
     } else if (method === 'session/new') {
@@ -724,6 +748,7 @@ if (args[0] === 'agent') {
     assert.equal(catalog.reason, null);
     assert.equal(catalog.current_model, 'grok-4.7');
     assert.equal(catalog.current_reasoning_effort, 'high');
+    assert.deepEqual(catalog.models.map(model => model.id), ['grok-4.7']);
     assert.deepEqual(
       catalog.models[0].reasoning_efforts.map((e) => e.id),
       ['low', 'medium', 'high', 'xhigh'],

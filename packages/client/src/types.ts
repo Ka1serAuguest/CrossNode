@@ -498,6 +498,7 @@ type KnownResults = {
     usage_limit_auto_continue: boolean;
     interleaved_progress_commentary: boolean;
     swarm_auto_bootstrap: 'on_user_request' | 'always' | 'manual_only';
+    word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;
@@ -512,6 +513,7 @@ type KnownResults = {
     usage_limit_auto_continue: boolean;
     interleaved_progress_commentary: boolean;
     swarm_auto_bootstrap: 'on_user_request' | 'always' | 'manual_only';
+    word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;

@@ -2,11 +2,11 @@
   "date": "2026-11-10",
   "inventories": {
     "cli": {
-      "total": 239,
+      "total": 240,
       "kinds": {
         "slash": 44,
         "acp-notification": 1,
-        "acp-method": 2,
+        "acp-method": 3,
         "keybinding": 27,
         "flag": 21,
         "acp-flag": 9,
@@ -21,7 +21,7 @@
         "native-flag": 62,
         "command-syntax": 9
       },
-      "unique": 239
+      "unique": 240
     },
     "config": {
       "total": 161,
@@ -62,7 +62,7 @@
       "unique": 397
     }
   },
-  "total_items": 1662,
+  "total_items": 1663,
   "official_source_urls": 114,
   "captured": 111,
   "unavailable_sources": [

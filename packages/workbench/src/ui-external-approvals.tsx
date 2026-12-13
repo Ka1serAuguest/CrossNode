@@ -1,3 +1,4 @@
+import { WrapRegion } from './ui-word-wrap.tsx';
 import { useId, useMemo, useState } from 'react';
 import { mutate, read, type Data } from './lib-api.ts';
 import { useLiveResource } from './lib-live-resource.ts';
@@ -281,7 +282,7 @@ function ExternalWriteApprovalCard({
                     {diffLines.length > 0 ? (
                       <details className="external-approval-diff" open={files.length <= 2}>
                         <summary>{tr('改动预览', 'Diff preview')}</summary>
-                        <div className="external-approval-diff-well">
+                        <WrapRegion><div className="external-approval-diff-well" tabIndex={0}>
                           <pre className="external-approval-diff-code">
                             <code>
                               {diffLines.map((line, lineIndex) => (
@@ -295,7 +296,7 @@ function ExternalWriteApprovalCard({
                               ))}
                             </code>
                           </pre>
-                        </div>
+                        </div></WrapRegion>
                         {file.diff_truncated ? (
                           <p className="external-approval-diff-truncated">
                             {tr('差异预览已截断，仅显示部分变更。', 'Diff preview truncated; showing partial changes.')}

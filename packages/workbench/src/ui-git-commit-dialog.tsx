@@ -1,3 +1,4 @@
+import { useWordWrap } from './ui-word-wrap.tsx';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { mutate, newId, read, toApiError, type ApiError } from './lib-api.ts';
 import { changeDiffLines, changePathParts } from './lib-changes-card.ts';
@@ -332,6 +333,7 @@ function InlineGitDiff({
 }) {
   useLocale();
   const flags = entryFlags(entry);
+  const wrap = useWordWrap('diff');
   const hasBoth = flags.staged && flags.unstaged;
   const defaultMode: 'unstaged' | 'staged' = flags.staged && !flags.unstaged ? 'staged' : 'unstaged';
   const [mode, setMode] = useState<'unstaged' | 'staged'>(defaultMode);
@@ -417,9 +419,10 @@ function InlineGitDiff({
     );
   }
 
+  const canWrap = !state.loading && !state.error && lines.length > 0;
   return (
-    <div className="git-commit-diff-box">
-      {hasBoth || state.truncated ? (
+    <div className="git-commit-diff-box" {...(canWrap ? wrap.props : {})}>
+      {hasBoth || state.truncated || canWrap ? (
         <div className="git-commit-diff-head">
           <span>
             {state.mode === 'staged'
@@ -427,6 +430,7 @@ function InlineGitDiff({
               : tr('工作区差异', 'Working tree diff')}
             {state.truncated ? tr(' · 已截断', ' · Truncated') : ''}
           </span>
+          {canWrap && wrap.button}
           {hasBoth ? (
             <div className="git-commit-diff-tabs" role="group" aria-label={tr('差异视图', 'Diff view')}>
               <button
@@ -460,7 +464,7 @@ function InlineGitDiff({
           <span>{tr('无文本内容变化（可能仅权限或空文件改动）。', 'No textual diff (mode or empty file change).')}</span>
         </div>
       ) : (
-        <pre className="git-commit-diff-pre">
+        <pre tabIndex={0} className="git-commit-diff-pre">
           {lines.map((line, index) => (
             <span key={index} className="git-commit-diff-line" data-kind={line.kind}>
               <span className="git-commit-diff-num">{line.before ?? ''}</span>

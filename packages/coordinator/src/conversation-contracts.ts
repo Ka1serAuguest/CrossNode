@@ -30,8 +30,8 @@ export const conversationSettingsSchema = z
     authorization: conversationAuthorizationSchema.default(() =>
       conversationAuthorizationSchema.parse({}),
     ),
-    extension_ids: z.array(id).max(256).optional(),
-    disabled_extension_ids: z.array(id).max(256).default([]),
+    extension_ids: z.array(id).optional(),
+    disabled_extension_ids: z.array(id).default([]),
     expected_extensions_hash: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/)

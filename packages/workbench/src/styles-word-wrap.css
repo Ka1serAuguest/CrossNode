@@ -1,0 +1,66 @@
+.wrap-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 25px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--ink-2);
+  background: transparent;
+  cursor: pointer;
+}
+.wrap-toggle:hover { background: var(--hover); color: var(--ink); }
+.wrap-toggle[aria-pressed='true'] {
+  background: color-mix(in srgb, var(--persimmon-ink) 12%, var(--paper));
+  color: var(--persimmon-ink);
+  border-color: color-mix(in srgb, var(--persimmon-ink) 27%, transparent);
+}
+.wrap-toggle:focus-visible, [data-wrap-scope] pre:focus-visible {
+  outline: 2px solid var(--persimmon-ink);
+  outline-offset: -2px;
+}
+.wrap-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.wrap-region { min-width: 0; max-width: 100%; }
+.wrap-region > .wrap-actions { margin-block: 3px; }
+.md-pre-head { container-type: inline-size; }
+.md-pre-head .wrap-toggle { margin-left: auto; }
+.md-pre-lang, .md-pre-live { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.md-pre-head .md-pre-copy { flex: none; margin-left: 0; }
+@container (max-width: 280px) {
+  .md-pre-copy span { display: none; }
+}
+.worktree-diff-pre { overflow: auto; white-space: pre; }
+[data-wrap-enabled='true'].md-pre pre,
+[data-wrap-enabled='true'] .worktree-diff-pre,
+[data-wrap-enabled='true'] .external-approval-diff-code,
+[data-wrap-enabled='true'] .conversation-change-diff-line code,
+[data-wrap-enabled='true'] .git-commit-diff-line code,
+.step-detail .step-view[data-wrap-enabled='true'] .step-results .step-lines {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  min-width: 0;
+}
+[data-wrap-enabled='true'].md-pre pre,
+[data-wrap-enabled='true'] .worktree-diff-pre,
+[data-wrap-enabled='true'] .external-approval-diff-well,
+[data-wrap-enabled='true'] .conversation-change-diff,
+[data-wrap-enabled='true'] .git-commit-diff-pre,
+[data-wrap-enabled='true'] .step-results { overflow-x: hidden; }
+[data-wrap-enabled='true'] .conversation-change-diff-line,
+[data-wrap-enabled='true'] .git-commit-diff-line { width: 100%; align-items: flex-start; }
+.git-commit-diff-box[data-wrap-scope] .git-commit-diff-head { flex-wrap: wrap; }
+.git-commit-diff-head .wrap-toggle { margin-left: auto; }
+.step-view[data-wrap-enabled='true'] { grid-template-columns: minmax(0, 1fr); }
+[data-wrap-enabled='true'] .step-result-file { min-width: 0; }
+[data-wrap-enabled='true'] .step-file-name { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+[data-wrap-enabled='true'] .step-line-row {
+  display: block;
+  position: relative;
+  padding-inline-start: 4.2em;
+}
+[data-wrap-enabled='true'] .step-line-no { position: absolute; left: 0; white-space: nowrap; }
+.step-view .wrap-actions .wrap-toggle { margin-left: auto; order: 1; }

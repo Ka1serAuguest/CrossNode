@@ -507,6 +507,24 @@ export async function inspectNativeConfiguration(
   // No fallback to older [profiles] syntax: silently pinning the wrong input is unsafe.
   const binding = codexConfigBinding(config, native.profile, selected, native.config_sha256);
   let matches = binding.matches;
+  // A v1/v2 digest cannot reveal its package version after a restart. Remember
+  // just that number outside CODEX_HOME. The cache is an untrusted hint: only
+  // a complete reconstruction of the pinned digest can authorize a launch.
+  const legacy = binding.legacyStore;
+  if (legacy && native.config_sha256 && source.LOCALAPPDATA && path.isAbsolute(source.LOCALAPPDATA)) {
+    const dir = path.join(source.LOCALAPPDATA, 'Crossnode', 'cache', 'codex-store-versions');
+    const file = path.join(dir, native.config_sha256.slice(7) + '.txt');
+    if (!matches) {
+      const hint = await configurationBytes(file, true).catch(() => null);
+      if (hint) matches = legacy.matchesVersion(hint.toString('utf8'));
+    } else if (requirePinned && legacy.previousVersion) {
+      const version = legacy.previousVersion;
+      await fs.access(file).catch(async () => {
+        await fs.mkdir(dir, { recursive: true });
+        await fs.writeFile(file, version, { flag: 'wx' });
+      }).catch(() => undefined);
+    }
+  }
   if (!matches && native.config_sha256 && binding.matchesPriorBase) {
     const backup = await configurationBytes(path.join(home, 'config.toml.bak'), true).catch(() => null);
     if (backup) matches = binding.matchesPriorBase(backup);

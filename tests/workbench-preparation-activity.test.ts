@@ -8,19 +8,56 @@ const start='2026-10-30T10:00:00.000Z';
 const turn=(phase='preparing_runtime')=>({status:'running',session:{id:'session-a',runtime:{activity:{phase,updated_at:start}}}});
 const event=(stage:string,sequence=1,elapsed_ms=0,created_at=start,session_id='session-a'):StartupEvent=>({sequence,session_id,kind:'session.preparation',payload:{stage,elapsed_ms},created_at});
 
-test('model wait shows native reconnect and fallback until the next activity',()=>{
+test('model wait shows a transient HTTPS notice and preserves subsequent activity',()=>{
   setLocale('zh-CN');
   const retry={...event('ignored',1),kind:'native.event',payload:{native:{method:'error',params:{
     threadId:'thread',turnId:'turn',willRetry:true,error:{codexErrorInfo:{responseStreamDisconnected:{}}}}}}};
   const fallback={...retry,sequence:2,payload:{native:{method:'warning',params:{threadId:'thread',
     message:'Falling back from WebSockets to HTTPS transport. private'}}}};
+  const now=Date.parse(start);
   const waiting=turn('waiting_model');
   assert.equal(conversationActivity(waiting,undefined,[retry]).label,'Codex 正在重连');
-  assert.equal(conversationActivity(waiting,undefined,[fallback,retry]).label,'已切换到 HTTPS，等待回复');
+  assert.equal(conversationActivity(waiting,undefined,[fallback,retry],now).label,'已切换到 HTTPS，等待回复');
+  const beforeExpiry=conversationActivity(waiting,undefined,[fallback,retry],now+4999);
+  assert.equal(beforeExpiry.short,'已切换 HTTPS');
+  assert.equal(beforeExpiry.noticeExpiresAt,now+5000);
+  assert.doesNotMatch(beforeExpiry.detail??'',/private/);
+  for(const time of [now+5000,now+41000]){
+    const after=conversationActivity(waiting,undefined,[fallback,retry],time);
+    assert.equal(after.label,'等待模型');
+    assert.equal(after.pending,recordedActivity({phase:'waiting_model'})?.pending);
+    assert.equal(after.noticeExpiresAt,undefined);
+    assert.equal(after.transport,'https');
+  }
+  assert.equal(conversationActivity(waiting,undefined,[fallback,{...retry,sequence:3}],now+41000).label,'Codex 正在重连');
+  assert.equal(conversationActivity(waiting,undefined,[fallback,
+    {...event('ignored',3),kind:'session.activity',payload:{phase:'waiting_model'}}],now).transport,undefined);
   assert.equal(conversationActivity(waiting,undefined,[{...retry,session_id:'other'}]).label,'等待模型');
   assert.equal(conversationActivity(waiting,undefined,[retry,fallback,
-    {...event('ignored',3),kind:'session.activity',payload:{phase:'responding'}}]).phase,'responding');
+    {...event('ignored',3),kind:'session.activity',payload:{phase:'responding'}}],now).phase,'responding');
   assert.equal(conversationActivity(turn('waiting_input'),undefined,[retry,fallback]).phase,'waiting_input');
+});
+
+test('oversized Codex requests keep a safe explanation while waiting, without restarting the notice on replay',()=>{
+  const fallback={...event('ignored',2,0,'2026-10-30T10:00:06.000Z'),kind:'native.event',
+    payload:{native:{method:'warning',params:{threadId:'thread',
+      message:"Falling back from WebSockets to HTTPS transport. websocket request exceeds the peer's message size limit"}}}};
+  const now=Date.parse(start);
+  const waiting=turn('waiting_model');
+  setLocale('zh-CN');
+  assert.equal(conversationActivity(waiting,undefined,[fallback],now+10000).short,'已切换 HTTPS');
+  const replay=conversationActivity(waiting,undefined,[fallback],now+41000);
+  assert.equal(replay.short ?? replay.label,'等待模型');
+  assert.match(replay.detail??'',/WebSocket.*大小限制/);
+  assert.doesNotMatch(replay.detail??'',/peer/);
+  assert.equal(conversationActivity(waiting,undefined,[{...fallback,session_id:'other'}],now+6100).detail,undefined);
+  assert.equal(conversationActivity({...waiting,status:'cancelled'},undefined,[fallback],now+6100).phase,'cancelled');
+  setLocale('en');
+  try {
+    const english=conversationActivity(waiting,undefined,[fallback],now+41000);
+    assert.equal(english.label,'Waiting for model');
+    assert.match(english.detail??'',/WebSocket.*size limit/);
+  } finally { setLocale('zh-CN'); }
 });
 
 test('a legacy memory event cannot display the removed admission wait or override a running model',()=>{

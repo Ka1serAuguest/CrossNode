@@ -95,6 +95,7 @@ import { acceptsAttachmentDrag, hasFileTransfer, readAttachmentTransfer } from '
 import { appendDirectoryRefs, resolveDroppedDirectoryPaths } from './lib-directory-refs.ts';
 import { useMenu } from './ui-file-refs.tsx';
 import { readChatDraft, writeChatDraft } from './lib-chat-storage.ts';
+import { useStartupComposer } from './lib-startup.ts';
 import {
   readRecentConversationChoices,
   recordRecentAgentChoice,
@@ -1028,6 +1029,7 @@ export function ChatComposer({
   onActiveSlashChange,
   mainSegmentRef,
   onEditorActivity,
+  startupTarget = false,
   provider,
   inlineQuoteKey,
   quoteInsertRequest,
@@ -1039,6 +1041,7 @@ export function ChatComposer({
   unfocusedHidden = false,
 }: {
   onEditorActivity?: () => void;
+  startupTarget?: boolean;
   /** Agent provider of this conversation; selects the command accent palette. */
   provider?: string;
   /** Whether this pane currently has focus in split-workspace mode. */
@@ -1852,6 +1855,8 @@ export function ChatComposer({
     requestAnimationFrame(() => focusComposerInputEvent());
   }, [quoteFocusNonce, focusComposerInputEvent]);
   const attachmentBlocked = (attachments.items.length > 0 && !attachments.ready) || !!externalSendBlocked;
+  useStartupComposer(composer, startupTarget && isFocused && !unfocusedHidden,
+    !inputBlocked, !blocked && !attachmentBlocked, !!hasContent, !!followUpActive);
   const reportAttachmentError = attachments.reportError;
   const clearAcknowledgedSubmission = useEventCallback(
     (submission: NonNullable<typeof acknowledgedSubmission>) => {

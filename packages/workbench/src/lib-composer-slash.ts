@@ -1,5 +1,4 @@
-import type { Locale } from './lib-i18n.ts';
-import { toTraditionalZh } from './lib-zh-tw.ts';
+import { toTraditionalZh, type Locale } from './lib-i18n.ts';
 import {
   composerSegmentsHasContent,
   composerSegmentsQuotes,

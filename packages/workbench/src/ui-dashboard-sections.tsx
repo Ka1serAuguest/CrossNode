@@ -2,6 +2,7 @@ import { Fragment, useMemo } from 'react';
 import { t as tr } from './lib-i18n.ts';
 import type { DashboardSnapshot } from '../../contracts/src/dashboard.ts';
 import {
+  minimaxWeeklyFirst,
   quotaCompactSegments,
   quotaDisplayViews,
   quotaLevel,
@@ -183,9 +184,7 @@ export function useDashboardDerived(
                       : active
                         ? tr('正在等待本轮用量', "Waiting for this turn's usage")
                         : tr('暂不可用', 'Unavailable')
-                : contextStale
-                  ? tr('上次读数，等待新用量', 'Last reading; waiting for new usage')
-                  : null;
+                : null;
 
   const speedKnown = speed?.quality !== 'unavailable' && finite(speed?.tokens_per_second);
   const previousSpeed = speedKnown && (!!speed?.stale || stale);
@@ -259,15 +258,16 @@ export function useDashboardDerived(
       : speedDetail;
 
   const rawQuotaWindows = useMemo(() => quota?.windows ?? [], [quota?.windows]);
-  const views = quotaDisplayViews(rawQuotaWindows);
+  const weeklyFirst = minimaxWeeklyFirst(effectiveProvider, effectiveModel);
+  const views = quotaDisplayViews(rawQuotaWindows, weeklyFirst);
   const antigravityQuota = isAntigravity && views.some((view) => view.kind === 'ratio');
   const quotaSegments = antigravityQuota
     ? antigravityCompactQuotaSegments(rawQuotaWindows, effectiveModel, now)
-    : quotaCompactSegments(rawQuotaWindows, now, data?.provider);
+    : quotaCompactSegments(rawQuotaWindows, now, effectiveProvider, weeklyFirst);
   const quotaStale = stale || !!quota?.stale || !!quotaStatus?.error;
   const showQuota = shouldShowQuotaSection({
     quota,
-    provider: data?.provider,
+    provider: effectiveProvider,
     viewCount: views.length,
   });
   const retryAt =
@@ -280,7 +280,7 @@ export function useDashboardDerived(
   const quotaCompactFallback =
     showQuota && allQuotaPending
       ? quota?.reason === 'auth_required'
-        ? tr('额度 未登录', 'Quota signed out')
+        ? effectiveProvider === 'minimax' ? tr('检查订阅 Key', 'Check plan key') : tr('额度 未登录', 'Quota signed out')
         : quota?.reason === 'permission_required'
           ? tr('额度 无权限', 'Quota no access')
           : quota?.reason === 'node_disconnected'
@@ -308,13 +308,16 @@ export function useDashboardDerived(
     .filter((part): part is string => !!part)
     .join(' · ');
 
-  const rawQuotaNote = quotaStatus?.error ?? error ?? quotaMessage(quota);
-  const quotaNoteText =
-    views.length > 0 && quota?.reason === 'rate_limited'
-      ? ''
-      : !views.length && quotaLoading
-        ? ''
-        : rawQuotaNote;
+  const planNote = effectiveProvider === 'minimax' && (quota?.reason === 'auth_required' || quota?.reason === 'permission_required')
+    ? tr('请核对执行节点的 M Plan 订阅 Key 和站点。原有登录不受影响。', 'Check the M Plan key and region on the execution node. Your sign-in is unchanged.')
+    : null;
+  const rawQuotaNote = quotaStatus?.error ?? error ?? planNote ?? quotaMessage(quota);
+  const retainedNote = views.length > 0 && quota?.stale
+    ? tr('当前显示的额度包含上次读数', 'Includes previously recorded quota values.')
+    : '';
+  const quotaNoteText = !views.length && quotaLoading
+    ? ''
+    : [rawQuotaNote, retainedNote].filter(Boolean).join(' · ');
 
   const hasContextBarReading =
     contextPercent !== null ||
@@ -349,7 +352,7 @@ export function useDashboardDerived(
     speed,
     quota,
     model: effectiveModel,
-    snapshotProvider: data?.provider,
+    snapshotProvider: effectiveProvider,
     effectiveProvider,
     isAntigravity,
     isCodex,
@@ -493,7 +496,7 @@ export function DashboardQuotaSection({
   return (
     <section className="dashboard-section" aria-label={tr('账号额度', 'Account allowance')}>
       <div className="dashboard-section-head">
-        <h4>{tr('账号额度', 'Account allowance')}</h4>
+        <h4>{snapshotProvider === 'minimax' ? tr('M Plan 余量', 'M Plan remaining') : tr('账号额度', 'Account allowance')}</h4>
         <div className="dashboard-panel-actions" style={{ gap: '4px' }}>
           <span
             className="dashboard-quota-status"

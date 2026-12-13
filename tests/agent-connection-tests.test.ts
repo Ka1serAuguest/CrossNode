@@ -81,6 +81,30 @@ if (process.argv.includes('--version')) {
   return { directory, fixture, host, db, nodes, profiles, tests, draft, checks, release };
 }
 
+for (const version of ['1.5.27', '1.6.0']) test('Antigravity CLI check annotates only newer versions: ' + version, async t => {
+  const f = await setup(t);
+  await fs.writeFile(f.draft.executable_args[0], `
+    import { createInterface } from 'node:readline';
+    if (process.argv.includes('--version')) console.log('${version}');
+    else createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method } = JSON.parse(line);
+      const result = method === 'initialize'
+        ? { protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: '${version}' }, agentCapabilities: {} }
+        : { sessionId: 'profile-test', configOptions: [{ id: 'model', category: 'model', type: 'select',
+          currentValue: 'fixture', options: [{ value: 'fixture', name: 'Fixture' }] }] };
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  `);
+  const profile = { ...f.draft, provider: 'antigravity' as const,
+    native_config: { kind: 'antigravity' as const, gemini_dir: path.join(f.directory, '.gemini') } };
+  const { id } = await f.tests.start({ id: 'agy-configuration', profile, mode: 'configuration' });
+  const result = await until(() => f.tests.get(id), value => terminal.has(value.state));
+  assert.equal(result.state, 'succeeded', result.reason ?? '');
+  assert.equal(result.cli_check?.version, version);
+  assert.equal(result.cli_check?.version_verified, version === '1.6.0' ? false : undefined);
+  assert.equal(result.model_call_attempted, false);
+});
+
 test('Draft configuration tests are replay-safe and never create profiles, sessions, grants or project effects', async (t) => {
   const f = await setup(t);
   await fs.writeFile(f.release, 'release');

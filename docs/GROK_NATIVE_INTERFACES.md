@@ -86,3 +86,10 @@ Crossnode 接入 `grok` 采用**常驻 ACP v1 进程**路径（与 `minimax-runt
 | 模型目录与热切换 | `grok-model-catalog.ts`（ACP `initialize` / `_x.ai/models/list` + 静态 fallback）；运行中通过 `session/set_config_option`（纯字符串 `value`）原地切换，支持 `grok_live_settings: true` |
 | 会话恢复 / 分叉 / 压缩 | 恢复优先 `session/resume`，旧端使用 `session/load`，保留 `replaying` 保护；分叉：`_x.ai/session/fork` + `session/load`；压缩：`session/prompt('/compact')` |
 | 二进制发现 | `agent-discovery-adapters.ts` 注册 `grokAdapter`：`binaries: ['grok']`，扫描 `GROK_HOME/bin`、`D:\GrokCLI\bin`、`~/.grok/bin`、`PATH` |
+
+## 5. 2026-12-13 目录容错与模型热切换
+
+`availableModels` 与 `configOptions` 按模型 ID 逐项过滤，保留合法条目、有效默认模型及最终目录校验。模型与推理档位接受 ACP 分组。启动及热切换使用同一个选择规则。模型选择器可用且 `initialize._meta.modelState._meta.acceptsUnlistedModelIds` 为 `true` 时，允许提交符合模型 ID 契约的自定义值。推理档位仍需实际通告。
+
+- **真实 CLI**。Windows Grok 2.0.15 隔离执行 `initialize`，协议为 1，上述能力值为 `true`。未发起认证、会话或模型请求。
+- **隔离测试**。模拟 ACP 覆盖混合非法条目、启动自定义模型、切回列表内模型、再切回自定义模型，以及未通告、缺少选择器和 RPC 拒绝。真实自定义模型切换未实测。

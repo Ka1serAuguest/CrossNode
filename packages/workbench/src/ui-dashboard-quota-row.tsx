@@ -28,8 +28,9 @@ export function QuotaRatioRow({
   const level = pendingReset ? 'normal' : view.level;
   const valueLevel = level === 'normal' ? undefined : level;
   const exhausted = !pendingReset && view.usedPercent >= 100;
-  const displayedPercent = pendingReset ? 0 : view.usedPercent;
-  const displayedUsed = pendingReset ? '0%' : view.used;
+  const remaining = provider === 'minimax';
+  const displayedPercent = pendingReset ? 0 : remaining ? view.remainingPercent : view.usedPercent;
+  const displayedUsed = remaining ? (pendingReset ? tr('待刷新', 'Pending') : view.value) : pendingReset ? '0%' : view.used;
   const resetTimestamp = effectiveReset.resetsAt ?? view.resetsAt;
   const resetSentence = quotaResetText(view, now, provider);
   const resetTooltip =
@@ -58,7 +59,7 @@ export function QuotaRatioRow({
       >
         <i style={{ width: `${displayedPercent}%` }} />
       </div>
-      <strong className="dashboard-usage-row-value" data-level={valueLevel} title={tr('已用', 'Used')}>
+      <strong className="dashboard-usage-row-value" data-level={valueLevel} title={remaining ? tr('剩余', 'Remaining') : tr('已用', 'Used')}>
         {displayedUsed}
       </strong>
       <span className="dashboard-quota-reset" title={resetTooltip}>

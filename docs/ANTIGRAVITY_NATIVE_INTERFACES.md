@@ -176,3 +176,40 @@
 | 未公开/未验证 | 私有后端、凭据文件细节、未证明的协议行为 | 可当作长期稳定契约 |
 
 不承诺穷尽未公开接口，不把社区逆向 SDK、OAuth 转发代理或 IDE 内部 RPC 当作官方接入路径。后续实现应先定位相应接口的来源和版本，再运行无用户历史的隔离验收。
+
+## 2026-12-13 补充 · Antigravity CLI 版本与工具执行检查
+
+### Crossnode 适配策略
+
+会话启动、账号读取和模型目录读取都要求 ACP v1 且 `agentInfo.name` 为 `Antigravity ACP Server`。协议不匹配报 `ACP_PROTOCOL_UNSUPPORTED`，程序不匹配报 `ANTIGRAVITY_AGENT_MISMATCH`。三个入口共用 `antigravity-runtime.ts` 对 `agentInfo.version` 的数值判断。
+
+| 版本 | 分类 | 行为 |
+| --- | --- | --- |
+| 1.4.x、1.5.x | `verified` | 保留原有行为，不执行新增的工具完成检查 |
+| 1.6.x 及更高版本，包含 1.6.0 的预发布版、1.10.x、2.x | `unverified_newer` | 允许启动、读账号和读目录。会话的 `session_started` 携带 `version` 和 `version_verified: false`。成员档案的 CLI 检查只显示实际版本号 |
+| 低于 1.4.0 或不符合 SemVer 格式 | `too_old` | 返回 `ANTIGRAVITY_VERSION_TOO_OLD`，提示升级到 1.4 或更高版本 |
+
+1.5.0 起尝试运行中插话。如果并发 `session/prompt` 返回 `-32601`，本运行时关闭 steering，插话降级排队。fork、resume 和斜杠命令继续依据原生通告。账号与目录不参与发送判断。
+
+PreToolUse 仍是执行前的权限边界。仅在 `unverified_newer` 的活动轮次内，按会话和 `toolCallId` 关联 ACP 工具帧，复用 Hook 的允许列表和本轮策略。Crossnode 自有 MCP、获准的协同工具、`invoke_subagent` 的 `image-generator`、获准的自有 MCP 描述文件与工具溢出文件读取均可通过。仅当未获准的调用报告 `completed` 且无失败标记时，发送 `session/cancel`，停止复用该进程并报 `ANTIGRAVITY_TOOL_POLICY_BYPASSED`。失败、已识别的拒绝与历史回放不触发。检查仅覆盖实际收到的工具事件，不能撤销已经发生的操作。用户应先核对结果，再切换到已验证的 1.5.x 或等待适配。
+
+### 验证范围
+
+- **文档快照**（2026-12-13 核对）。[agy ACP 入口](https://antigravity.google/docs/cli/acp/)、[PreToolUse](https://antigravity.google/docs/hooks/)、[ACP 工具状态](https://agentclientprotocol.com/protocol/v1/tool-calls)和[轮次取消](https://agentclientprotocol.com/protocol/v1/prompt-turn)用于核对协议语义。此处调整的是 Crossnode 适配策略，未新增原生方法或修改历史接口清单。
+- **隔离单测**。模拟 ACP 和本地生成的 Hook 脚本覆盖新旧版本、身份与协议拒绝、账号和目录、插话降级、工具分帧、允许例外及越权取消。运行时与模型目录两文件共 97 项通过，包含在全部 18 个 `antigravity-*.test.ts` 文件的 182 项通过中。成员档案和原生插话另有 25 项通过。
+- **真实 CLI**。Windows 本机 `agy --version` 为 1.5.27，隔离目录通过 `prepareAntigravityRuntime` 完成 ACP 初始化并关闭进程，未创建会话或调用模型。真实 1.6.0、1.10.x、2.x **未实测**。新版本的账号、模型目录、插话、Hook 行为、越权取消和桌面展示均未做真实联调。
+
+### 同日补充 · 误拦修复
+
+- 工具完成更新可能只携带调用 ID 和状态。活动轮次内按原生会话与调用 ID 关联，保留已完成调用的策略字段，重复完成不再丢失身份。`rawInput` 为空或字段不全时，从 `args` 补齐策略判断所需的字段，显式冲突以 `rawInput` 为准。改名冲突和实际越权仍停止本轮。
+- 权限设置按 JSON 结构比较，忽略对象键顺序，保留字段、值和数组顺序校验。旧版 strict 策略仍只在结构完整匹配时迁移。续接时先验证历史快照，再将省略的应用目录与显式默认值 `crossnode` 对齐。
+- **隔离测试**。本次修复后，18 个 `antigravity-*.test.ts` 文件的 189 项测试通过，包括模拟 ACP 事件和临时策略文件。
+- **历史回放**。只读比较最近 30 份 Antigravity 成功会话快照，修改前后 30 份自身校验及 28 对同档案比较均兼容。未改写快照。
+- **真实 CLI**。本机 agy 1.5.27 在临时目录使用调换键顺序的设置完成 ACP 初始化，设置原文未变，未创建会话或调用模型。真实新版 agy 的重复完成帧与参数组合**未实测**。
+
+### 2026-12-13 补充 · 版本后缀与 ACP 配置选项
+
+- **文档依据**。按 [SemVer](https://semver.org/) 比较 1.4.0 的启动下限及 1.5.0 的插话下限。预发布版本低于同号正式版，构建元数据不影响排序。会话、账号、目录沿用同一分类，保留原始版本字符串。
+- **适配实现**。按 [ACP 会话配置选项](https://agentclientprotocol.com/protocol/v1/session-config-options) 展开一层模型和推理档位分组。计划模式的能力判断和发送共用模式选择逻辑。仅提供 `configOptions` 时使用实际通告的 `configId` 和字符串 `value`。双通告时，已验证版本沿用 `session/set_mode`，新版本优先使用模式选择器。未通告所选模式或切换回包显示其他模式时，不发送本轮消息。
+- **隔离单测**。`tests/antigravity-runtime.test.ts` 和 `tests/antigravity-model-catalog.test.ts` 覆盖版本后缀、插话阈值、账号、目录、计划模式往返与拒绝路径。`tests/acp-config-options.test.ts` 覆盖 Antigravity、Grok、MiniMax 共用的分组解析。
+- **真实 CLI**。Windows agy 1.5.27 隔离初始化通过。带预发布或构建后缀的新版本、仅通告模式选择器及分组目录的真实服务端均未实测。

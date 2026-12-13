@@ -6,6 +6,7 @@ export const agentProviderSchema = z.enum(['claude', 'codex', 'dsh', 'antigravit
 export type AgentProvider = z.infer<typeof agentProviderSchema>;
 export const subagentPolicySchema = z.enum(['off', 'balanced', 'aggressive']);
 export type SubagentPolicy = z.infer<typeof subagentPolicySchema>;
+export const defaultAntigravityAppDataDir = 'crossnode';
 export const antigravitySubagentPolicySchema = subagentPolicySchema;
 export type AntigravitySubagentPolicy = SubagentPolicy;
 

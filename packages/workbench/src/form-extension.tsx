@@ -125,6 +125,7 @@ export function ExtensionEditor({
   const [startup, setStartup] = useState(mcp?.startup_timeout_ms ? String(mcp.startup_timeout_ms) : '');
   const [callTimeout, setCallTimeout] = useState(mcp?.call_timeout_ms ? String(mcp.call_timeout_ms) : '');
   const [tools, setTools] = useState((mcp?.allowed_tools ?? []).join('\n'));
+  const [probeWarnings, setProbeWarnings] = useState<string[]>([]);
   const [trusted, setTrusted] = useState(!!mcp);
   const action = useAction();
 
@@ -248,6 +249,7 @@ export function ExtensionEditor({
     if (nodeId !== 'local') return;
     if (transport === 'stdio' && !command.trim()) return;
     if (transport === 'http' && !url.trim()) return;
+    setProbeWarnings([]);
     void action.run('detect-tools', async () => {
       const report = await read('extensions.probe_draft', {
         node_id: nodeId,
@@ -271,6 +273,8 @@ export function ExtensionEditor({
         .map((t) => t.name)
         .filter((n) => /^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(n))
         .slice(0, 256);
+      if (!names.length && report.warnings?.length) throw new Error(report.warnings[0]);
+      setProbeWarnings(report.warnings ?? []);
       if (names.length) setTools(names.join('\n'));
     }, agentT('已自动探测工具并补全路径', 'Tools detected and command resolved'));
   };
@@ -434,6 +438,12 @@ export function ExtensionEditor({
                 )}
               </div>
               <textarea className="textarea mono" value={tools} onChange={(e) => setTools(e.target.value)} />
+              {probeWarnings.length > 0 && (
+                <div role="status" className="hint">
+                  {agentT('已跳过以下工具', 'Skipped tools')}
+                  <ul>{probeWarnings.map((warning, i) => <li key={i}>{warning}</li>)}</ul>
+                </div>
+              )}
               <span className="hint">{agentT("可点「自动探测工具」自动解析命令路径并填入可用工具", "Click Auto-detect tools to resolve command paths and populate discovered tools")}</span>
             </div>
             <div className="stack tight">

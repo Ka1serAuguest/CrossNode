@@ -1,3 +1,4 @@
+import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { patchAgentProfile, useAgentProfiles, useAppearances } from './lib-catalog-resources.ts';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { agentLabels } from './lib-agent-localization.ts';
@@ -517,13 +518,14 @@ function ProfileHistory({ profile }: { profile: Profile }) {
   const history = useResource('profile-history:' + profile.id, (signal) =>
     read('agent_profiles.history', { id: profile.id, limit: 20 }, signal),
   );
+  const reloadHistory = history.reload;
   const lastRev = useRef(profile.revision);
   useEffect(() => {
     if (lastRev.current !== profile.revision) {
       lastRev.current = profile.revision;
-      history.reload();
+      reloadHistory();
     }
-  }, [profile.revision, history.reload]);
+  }, [profile.revision, reloadHistory]);
   const rows = (Array.isArray(history.data) ? history.data : []) as Array<Record<string, unknown>>;
   if (!history.data) return history.error ? <ErrorNote error={history.error} onRetry={history.reload} /> : <Loading />;
   return (
@@ -567,13 +569,14 @@ function ProfileInfo({ profile, node, onChanged }: { profile: Profile; node?: No
   const preview = useResource(profile.archived_at ? null : 'preview:' + profile.id, (signal) =>
     read('agent_profiles.preview', { id: profile.id }, signal),
   );
+  const reloadPreview = preview.reload;
   const lastPreviewRev = useRef(profile.revision);
   useEffect(() => {
     if (lastPreviewRev.current !== profile.revision) {
       lastPreviewRev.current = profile.revision;
-      if (!profile.archived_at) preview.reload();
+      if (!profile.archived_at) reloadPreview();
     }
-  }, [profile.revision, profile.archived_at, preview.reload]);
+  }, [profile.revision, profile.archived_at, reloadPreview]);
 
   const nodeName =
     profile.node_id === 'local' ? agentT('本机', 'This computer') : (node?.name ?? profile.node_id);
@@ -583,6 +586,7 @@ function ProfileInfo({ profile, node, onChanged }: { profile: Profile; node?: No
   return (
     <div className="agents-info-stack">
       <ProfileSessionDefaults profile={profile} onSaved={onChanged} />
+      {profile.provider === 'minimax' && !profile.archived_at && <MinimaxPlanHelp />}
       {profile.provider === 'codex' && !profile.archived_at &&
         <CodexNetworkSettings key={profile.id} id={profile.id} revision={profile.revision} />}
 

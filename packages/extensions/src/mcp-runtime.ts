@@ -79,19 +79,21 @@ type McpSdk = {
   ToolListChangedNotificationSchema: typeof import('@modelcontextprotocol/sdk/types.js').ToolListChangedNotificationSchema;
   AjvJsonSchemaValidator: typeof import('@modelcontextprotocol/sdk/validation/ajv').AjvJsonSchemaValidator;
   Ajv: typeof import('ajv').Ajv;
+  Ajv2020: typeof import('ajv/dist/2020.js').Ajv2020;
 };
 
 let mcpSdkPromise: Promise<McpSdk> | undefined;
 function loadMcpSdk(): Promise<McpSdk> {
   if (mcpSdkPromise) return mcpSdkPromise;
   const pending = (async (): Promise<McpSdk> => {
-    const [clientMod, httpMod, stdioMod, typesMod, ajvValidatorMod, ajvMod] = await Promise.all([
+    const [clientMod, httpMod, stdioMod, typesMod, ajvValidatorMod, ajvMod, modernMod] = await Promise.all([
       import('@modelcontextprotocol/sdk/client/index.js'),
       import('@modelcontextprotocol/sdk/client/streamableHttp.js'),
       import('@modelcontextprotocol/sdk/shared/stdio.js'),
       import('@modelcontextprotocol/sdk/types.js'),
       import('@modelcontextprotocol/sdk/validation/ajv'),
       import('ajv'),
+      import('ajv/dist/2020.js'),
     ]);
     /** Terminate only this client's MCP session, never the external HTTP service. */
     class OwnedHttpTransport extends httpMod.StreamableHTTPClientTransport {
@@ -117,6 +119,7 @@ function loadMcpSdk(): Promise<McpSdk> {
       ToolListChangedNotificationSchema: typesMod.ToolListChangedNotificationSchema,
       AjvJsonSchemaValidator: ajvValidatorMod.AjvJsonSchemaValidator,
       Ajv: ajvMod.Ajv,
+      Ajv2020: modernMod.Ajv2020,
     };
   })();
   mcpSdkPromise = pending;
@@ -126,11 +129,31 @@ function loadMcpSdk(): Promise<McpSdk> {
   return pending;
 }
 
-function schemaValidator(sdk: McpSdk, schema: Tool['inputSchema']) {
-  // Never let schema-controlled warnings reach process logs. No network refs are fetched.
-  return new sdk.AjvJsonSchemaValidator(
-    new sdk.Ajv({ strict: false, allErrors: false, ownProperties: true, logger: false }),
-  ).getValidator(schema);
+function schemaValidator(
+  sdk: McpSdk,
+  schema: Tool['inputSchema'],
+  toolName: string,
+  field: 'inputSchema' | 'outputSchema',
+) {
+  const dialect = schema.$schema;
+  const legacy = dialect === 'http://json-schema.org/draft-07/schema#' ||
+    dialect === 'http://json-schema.org/draft-07/schema';
+  const modern = dialect === undefined || dialect === 'https://json-schema.org/draft/2020-12/schema' ||
+    dialect === 'https://json-schema.org/draft/2020-12/schema#';
+  const label = 'MCP tool ' + toolName + ' (' + field + ')';
+  if (!legacy && !modern)
+    fail('MCP_SCHEMA_UNSUPPORTED', label + ' uses an unsupported JSON Schema dialect. Supported: 2020-12 and draft-07.');
+  // Isolate $id and local refs per schema. Never fetch external refs, log or return compiler details.
+  const Validator = legacy ? sdk.Ajv : sdk.Ajv2020;
+  try {
+    if (schema.$async === true) throw new Error();
+    return new sdk.AjvJsonSchemaValidator(
+      new Validator({ strict: false, allErrors: false, ownProperties: true, logger: false }),
+    ).getValidator(schema);
+  } catch {
+    fail('MCP_SCHEMA_INVALID', label + ' could not be compiled as JSON Schema ' +
+      (legacy ? 'draft-07' : '2020-12') + '.');
+  }
 }
 
 /** The same active-time clock used by session approval waits, with a scheduled deadline. */
@@ -486,6 +509,7 @@ export type McpProbeResult = {
   ready: boolean;
   tools: McpToolMetadata[];
   missing_allowed_tools: string[];
+  warnings?: string[];
   authentication: 'connection_accepted_not_independently_verified';
   model_called: false;
   os_sandbox: false;
@@ -505,6 +529,7 @@ type Connection = {
   closed: boolean;
   catalogVersion: number;
   discoveredVersion: number;
+  warnings: string[];
   lifetime: AbortSignal;
   elicitation?: ElicitationContext;
   completions: ElicitationCompletions;
@@ -787,61 +812,33 @@ export class ExtensionMcpRuntime {
           if (tools.size >= 256) break;
           if (!/^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(tool.name) || tool.name.length > 200)
             continue;
-          if (tools.has(tool.name)) continue;
-          if (bytes(tool.inputSchema) > 65536) continue;
-          if (tool.execution?.taskSupport === 'required') continue;
-          try {
-            const validator = schemaValidator(sdk, tool.inputSchema);
-            if (tool.outputSchema) {
-              if (bytes(tool.outputSchema) > 65536) continue;
-              outputValidators.set(tool.name, schemaValidator(sdk, tool.outputSchema));
-            }
-            tools.set(
-              tool.name,
-              redacted(
-                {
-                  name: tool.name,
-                  description: tool.description?.slice(0, 4000),
-                  inputSchema: tool.inputSchema,
-                  ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
-                },
-                secrets,
-              ),
-            );
-            validators.set(tool.name, validator);
-          } catch {
-            // Skip tools with unsupported/malformed schemas during draft discovery.
-          }
-          continue;
+          if (tools.has(tool.name) || tool.execution?.taskSupport === 'required') continue;
+        } else {
+          if (!allowed.has(tool.name)) continue;
+          if (tools.has(tool.name))
+            fail('MCP_PROTOCOL_ERROR', 'MCP discovery returned a duplicate allowed tool.');
+          if (tool.execution?.taskSupport === 'required')
+            fail('UNSUPPORTED', 'Task-only MCP tools are not supported by the synchronous extension connector.');
         }
-        if (!allowed.has(tool.name)) continue;
-        if (tools.has(tool.name))
-          fail('MCP_PROTOCOL_ERROR', 'MCP discovery returned a duplicate allowed tool.');
-        if (bytes(tool.inputSchema) > 65536)
-          fail('OUTPUT_LIMIT', 'MCP tool schema exceeds its limit.');
-        if (tool.execution?.taskSupport === 'required')
-          fail(
-            'UNSUPPORTED',
-            'Task-only MCP tools are not supported by the synchronous extension connector.',
-          );
-        const validator = schemaValidator(sdk, tool.inputSchema);
-        tools.set(
-          tool.name,
-          redacted(
-            {
-              name: tool.name,
-              description: tool.description?.slice(0, 4000),
-              inputSchema: tool.inputSchema,
-              ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
-            },
-            secrets,
-          ),
-        );
-        validators.set(tool.name, validator);
-        if (tool.outputSchema) {
-          if (bytes(tool.outputSchema) > 65536)
-            fail('OUTPUT_LIMIT', 'MCP tool output schema exceeds its limit.');
-          outputValidators.set(tool.name, schemaValidator(sdk, tool.outputSchema));
+        const label = redacted(tool.name, secrets);
+        try {
+          if (bytes(tool.inputSchema) > 65536)
+            fail('OUTPUT_LIMIT', 'MCP tool ' + label + ' (inputSchema) exceeds 64 KiB.');
+          if (tool.outputSchema && bytes(tool.outputSchema) > 65536)
+            fail('OUTPUT_LIMIT', 'MCP tool ' + label + ' (outputSchema) exceeds 64 KiB.');
+          const input = schemaValidator(sdk, tool.inputSchema, label, 'inputSchema');
+          if (tool.outputSchema)
+            outputValidators.set(tool.name, schemaValidator(sdk, tool.outputSchema, label, 'outputSchema'));
+          tools.set(tool.name, redacted({
+            name: tool.name,
+            description: tool.description?.slice(0, 4000),
+            inputSchema: tool.inputSchema,
+            ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+          }, secrets));
+          validators.set(tool.name, input);
+        } catch (error) {
+          if (!includeAllForDraft || !(error instanceof CrossnodeError)) throw error;
+          if (connection.warnings.length < 20) connection.warnings.push(error.message);
         }
       }
       cursor = result.nextCursor;
@@ -887,6 +884,7 @@ export class ExtensionMcpRuntime {
       closed: false,
       catalogVersion: 0,
       discoveredVersion: -1,
+      warnings: [],
       lifetime: abort.signal,
       completions: new ElicitationCompletions(),
       transportState,
@@ -1183,6 +1181,7 @@ export class ExtensionMcpRuntime {
         ready: tools.length > 0,
         tools,
         missing_allowed_tools: [],
+        ...(connection.warnings.length ? { warnings: connection.warnings } : {}),
         authentication: 'connection_accepted_not_independently_verified',
         model_called: false,
         os_sandbox: false,

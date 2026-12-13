@@ -8,7 +8,8 @@ import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { agentToolSchemas } from '../packages/contracts/src/index.ts';
 import { NextStepsStream } from '../packages/contracts/src/next-steps.ts';
-import { readMinimaxQuota } from '../packages/agent-host/src/quota-minimax.ts';
+import { readMinimaxAccount } from '../packages/agent-host/src/minimax-account.ts';
+import { minimaxPlan, readMiniMaxQuota } from '../packages/agent-host/src/quota-minimax.ts';
 import { PublicBrowserProxy, publicBrowserTarget, windowsBrowserUpstream } from '../packages/coordinator/src/browser-network.ts';
 
 test('MiniMax bridge repairs only empty nullable hash and array placeholders', () => {
@@ -24,44 +25,63 @@ test('MiniMax bridge repairs only empty nullable hash and array placeholders', (
   assert.deepEqual(post.mentions, []);
 });
 
-test('MiniMax plan reads remaining counts and percentages without model calls or secret output', async () => {
+test('MiniMax plan reads percentages only from the selected site without model calls or secret output', async () => {
   const key = randomUUID();
-  const env = { MINIMAX_API_KEY: key };
+  assert.equal(minimaxPlan({ MINIMAX_API_KEY: key }), undefined);
+  const plan = minimaxPlan({ CROSSNODE_MINIMAX_QUOTA_KEY: key })!;
   const requests: string[] = [];
-  const result = await readMinimaxQuota({ env, fetch: async (url, init) => {
+  const result = await readMiniMaxQuota(undefined, plan, async (url, init) => {
     requests.push(String(url));
     assert.equal(init?.method, 'GET');
     assert.equal(init?.redirect, 'error');
     assert.ok(init?.signal);
-    if (requests.length === 1) return new Response(null, { status: 404 });
-    return Response.json({ data: { model_remains: [{ model_name: 'MiniMax-M4',
-      current_interval_total_count: 100, current_interval_usage_count: 25,
-      current_weekly_remaining_percent: 80 }] } });
-  } });
-  assert.equal(requests.length, 2);
+    return Response.json({ base_resp: { status_code: 0 }, model_remains: [{ model_name: 'MiniMax-M4',
+      current_interval_used_percent: '75%', current_weekly_used_percent: '20%' }] });
+  });
   assert.deepEqual(result.update.quota.windows.map(w => w.used_percent), [75, 20]);
+  assert.deepEqual(result.update.quota.windows.map(w => w.remaining), [25, 80]);
   assert.equal(result.model_called, false);
   assert.ok(!JSON.stringify(result).includes(key));
-  assert.equal((await readMinimaxQuota({ env, fetch: async () => { throw Error(key); } })).update.quota.status, 'unavailable');
+  const missing = await readMiniMaxQuota(undefined, plan, async url => {
+    requests.push(String(url));
+    return new Response(null, { status: 404 });
+  });
+  assert.equal(missing.update.quota.reason, 'read_failed');
+  assert.deepEqual(requests, Array(2).fill('https://api.minimax.io/backend/account/token_plan/remains_percent'));
+  const failure = await readMiniMaxQuota(undefined, plan, async () => { throw Error(key); });
+  assert.equal(failure.update.quota.status, 'error');
+  assert.equal(failure.update.quota.reason, 'read_failed');
+  assert.ok(!JSON.stringify(failure).includes(key));
 });
 
-test('MiniMax local OAuth honors logged-out state and reads the regional quota route', async t => {
+test('MiniMax local OAuth honors logout and remains separate from regional M Plan quota', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'quota-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const root = path.join(dir, 'auth', 'prod', 'cn', 'mcode-public');
   await mkdir(root, { recursive: true });
   const env = { MINIMAX_DATA_DIR: dir };
+  assert.equal((await readMinimaxAccount({ env })).status, 'unauthenticated');
+  const accessToken = randomUUID();
+  await writeFile(path.join(root, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: {
+    current: { accessToken, refreshToken: randomUUID() },
+  } }));
+  assert.equal((await readMinimaxAccount({ env })).auth_method, 'oauth');
+  assert.equal(minimaxPlan(env), undefined);
+  const key = randomUUID();
+  const plan = minimaxPlan({ ...env, CROSSNODE_MINIMAX_CN_QUOTA_KEY: key });
   let calls = 0;
-  const fetch: typeof globalThis.fetch = async url => {
+  const result = await readMiniMaxQuota(undefined, plan, async (url, init) => {
     calls++;
-    assert.equal(new URL(String(url)).pathname, '/backend/account/token_plan/remains_percent');
-    return Response.json({ model_remains: [{ model_name: 'MiniMax', current_interval_used_percent: '18%', current_interval_total_percent: '100%', current_weekly_used_percent: '32.5%' }] });
-  };
-  assert.equal((await readMinimaxQuota({ env, fetch })).update.quota.reason, 'auth_required');
-  await writeFile(path.join(root, 'auth.json'), JSON.stringify({ schemaVersion: 1, records: { current: { accessToken: randomUUID() } } }));
-  assert.deepEqual((await readMinimaxQuota({ env, fetch })).update.quota.windows.map(w => w.used_percent), [18, 32.5]);
+    assert.equal(String(url), 'https://api.minimax.cn/backend/account/token_plan/remains_percent');
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer ' + key);
+    return Response.json({ base_resp: { status_code: 0 }, model_remains: [{ model_name: 'MiniMax',
+      current_interval_used_percent: '18%', current_weekly_used_percent: '32.5%' }] });
+  });
+  assert.deepEqual(result.update.quota.windows.map(w => w.used_percent), [18, 32.5]);
+  assert.ok(!JSON.stringify(result).includes(accessToken));
   await writeFile(path.join(root, 'auth-state.json'), JSON.stringify({ status: 'anonymous' }));
-  assert.equal((await readMinimaxQuota({ env, fetch })).update.quota.reason, 'auth_required');
+  assert.equal((await readMinimaxAccount({ env })).status, 'unauthenticated');
+  assert.equal(minimaxPlan(env), undefined);
   assert.equal(calls, 1);
 });
 

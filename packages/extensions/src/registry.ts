@@ -31,6 +31,24 @@ import type {
 
 type Table = 'extensions' | 'extension_bindings';
 type AnyRecord = ExtensionRecord | ExtensionBindingRecord;
+type RevisionRow = Record<string, unknown>;
+const revisionRef = z.object({ id, revision: z.number().int().positive() }).strict();
+const storedSnapshot = extensionSnapshotSchema.extend({
+  storage: z.literal('revision_refs_v1'),
+  extensions: z.array(revisionRef),
+  bindings: z.array(revisionRef),
+});
+
+function sameRows(previous: RevisionRow[], current: RevisionRow[]) {
+  return previous.length === current.length && current.every((row, i) =>
+    Object.keys(row).every(key => row[key] === previous[i]![key]));
+}
+
+function freezeTree(value: unknown) {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return;
+  for (const child of Object.values(value)) freezeTree(child);
+  Object.freeze(value);
+}
 
 /** Stores versioned extension definitions and scope bindings. */
 export class ExtensionRegistry {
@@ -163,6 +181,7 @@ export class ExtensionRegistry {
         });
       }
     };
+    const lookup = this.db.prepare('SELECT * FROM extensions WHERE id=?');
     const visit = (extensionId: string, dependentId?: string) => {
       const dependency = Boolean(dependentId);
       if (selected.has(extensionId)) {
@@ -193,7 +212,7 @@ export class ExtensionRegistry {
         );
         return;
       }
-      const row = this.db.prepare('SELECT * FROM extensions WHERE id=?').get(extensionId);
+      const row = lookup.get(extensionId);
       if (!row) {
         issue(
           'EXTENSION_NOT_FOUND',
@@ -243,21 +262,6 @@ export class ExtensionRegistry {
           visit(dependencyId, extensionId);
     };
     for (const extensionId of [...requested].sort()) visit(extensionId);
-    if (selected.size > 256)
-      issues.push({
-        code: 'EXTENSION_LIMIT',
-        message: 'A session cannot load more than 256 extensions.',
-      });
-    if (bindings.length > 1000)
-      issues.push({
-        code: 'BINDING_LIMIT',
-        message: 'A session cannot resolve more than 1000 bindings.',
-      });
-    if (denied.size > 256)
-      issues.push({
-        code: 'EXTENSION_LIMIT',
-        message: 'A session cannot resolve more than 256 denied extension IDs.',
-      });
     if (issues.length) return { snapshot: null, blocking_issues: issues };
     const content = {
       schema_version: 1 as const,
@@ -279,8 +283,79 @@ export class ExtensionRegistry {
     };
   }
 
+  /** Only the physical representation changes. The hash still covers the full v1 snapshot. */
+  encodeSnapshot(snapshot: ExtensionSnapshot) {
+    const ref = (record: AnyRecord) => ({ id: record.definition.id, revision: record.revision });
+    return JSON.stringify({
+      ...snapshot, storage: 'revision_refs_v1',
+      extensions: snapshot.extensions.map(ref), bindings: snapshot.bindings.map(ref),
+    });
+  }
+
+  // A single immutable working set accelerates consecutive catalog pages. Re-read all rows
+  // on every use, including current definitions. Never cache a grant or a deny decision.
+  private lastRead?: { raw: string; rows: RevisionRow[]; snapshot: ExtensionSnapshot };
+  private pinnedRows(table: Table, refs: z.infer<typeof revisionRef>[]) {
+    if (!refs.length) return [];
+    const rows = this.db.prepare(`
+      SELECT r.*, c.revocation_epoch AS current_epoch, c.archived_at AS current_archived,
+             c.definition_hash AS current_hash,
+             c.definition_json = r.definition_json AS same_definition
+      FROM json_each(?) AS requested
+      JOIN ${table}_revisions r ON r.id=json_extract(requested.value,'$.id')
+                              AND r.revision=json_extract(requested.value,'$.revision')
+      LEFT JOIN ${table} c ON c.id=r.id
+      ORDER BY requested.key`).all(JSON.stringify(refs));
+    if (rows.length !== refs.length)
+      fail('INVALID_EXTENSION_SNAPSHOT', 'A pinned extension or binding revision is missing.');
+    return rows;
+  }
+
+  readSnapshot(raw: string, forUse = false): ExtensionSnapshot {
+    const value = JSON.parse(raw);
+    if (value?.storage === undefined)
+      return forUse ? this.validateSnapshot(value) : value;
+    const { storage, extensions, bindings, ...base } = storedSnapshot.parse(value);
+    const definitions = this.pinnedRows('extensions', extensions);
+    const rules = this.pinnedRows('extension_bindings', bindings);
+    const rows = [...definitions, ...rules];
+    let snapshot: ExtensionSnapshot;
+    if (this.lastRead?.raw === raw && sameRows(this.lastRead.rows, rows)) {
+      snapshot = this.lastRead.snapshot;
+    } else {
+      snapshot = this.parseSnapshot({
+        ...base,
+        extensions: definitions.map(row => this.readRow('extensions', row)),
+        bindings: rules.map(row => this.readRow('extension_bindings', row)),
+      });
+      freezeTree(snapshot);
+      this.lastRead = { raw, rows, snapshot };
+    }
+    // History may be viewed after an archive. Only active use needs today's authority.
+    if (!forUse) return snapshot;
+    this.checkCurrent('extensions', snapshot.extensions, definitions);
+    this.checkCurrent('extension_bindings', snapshot.bindings, rules);
+    return this.validateAssignments(snapshot, true);
+  }
+
+  private checkCurrent(table: Table, records: AnyRecord[], rows: RevisionRow[]) {
+    for (const [i, record] of records.entries()) {
+      const row = rows[i]!;
+      if (row.current_archived !== null || row.current_epoch !== record.revocation_epoch ||
+          record.archived_at || !record.definition.enabled)
+        fail(table === 'extensions' ? 'EXTENSION_REVOKED' : 'BINDING_REVOKED',
+          'The frozen capability has been disabled, archived, or revoked.');
+      // The common case already matched the exact revision bytes in SQLite.
+      if (row.same_definition !== 1 || row.current_hash !== record.definition_hash)
+        this.validatePinnedRecord(table, record);
+    }
+  }
+
   /** Call before every use. Re-enabling a definition never revives an older capability. */
   validateSnapshot(input: unknown): ExtensionSnapshot {
+    return this.validateAssignments(this.parseSnapshot(input), false);
+  }
+  private parseSnapshot(input: unknown) {
     const snapshot = extensionSnapshotSchema.parse(input);
     const { snapshot_hash, ...content } = snapshot;
     if (hash(canonical(content)) !== snapshot_hash)
@@ -288,6 +363,9 @@ export class ExtensionRegistry {
         'INVALID_EXTENSION_SNAPSHOT',
         'The extension snapshot hash does not match its contents.',
       );
+    return snapshot;
+  }
+  private validateAssignments(snapshot: ExtensionSnapshot, pinsChecked: boolean) {
     const selected = new Map(snapshot.extensions.map((record) => [record.definition.id, record]));
     if (
       selected.size !== snapshot.extensions.length ||
@@ -298,7 +376,7 @@ export class ExtensionRegistry {
     const allowed = new Set<string>();
     const denied = new Set(snapshot.context.disabled_extension_ids);
     for (const binding of snapshot.bindings) {
-      this.validatePinnedRecord('extension_bindings', binding);
+      if (!pinsChecked) this.validatePinnedRecord('extension_bindings', binding);
       if (!this.applies(binding.definition, snapshot.context))
         fail(
           'INVALID_EXTENSION_SNAPSHOT',
@@ -320,7 +398,7 @@ export class ExtensionRegistry {
             );
       }
     for (const record of snapshot.extensions) {
-      this.validatePinnedRecord('extensions', record);
+      if (!pinsChecked) this.validatePinnedRecord('extensions', record);
       if (!allowed.has(record.definition.id) || denied.has(record.definition.id))
         fail('INVALID_EXTENSION_SNAPSHOT', 'The extension is not allowed by the frozen bindings.');
       if (record.definition.kind === 'skill') {

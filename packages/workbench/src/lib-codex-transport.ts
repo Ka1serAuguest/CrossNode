@@ -1,6 +1,6 @@
 import type { StartupEvent } from './lib-agent-activity.ts';
 
-type Notice = { kind: 'retry' | 'https'; thread: string; turn?: string };
+type Notice = { kind: 'retry' | 'https'; thread: string; turn?: string; sizeLimit?: boolean };
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' ? value as Record<string, unknown> : {};
 
@@ -15,7 +15,8 @@ export function codexTransportNotice(event: Pick<StartupEvent, 'kind' | 'payload
   if (native.method === 'warning') {
     // The selected CLI has no structured fallback notification. Match only its explicit warning.
     return typeof params.message === 'string' && params.message.startsWith('Falling back from WebSockets to HTTPS transport.')
-      ? { kind: 'https', thread } : null;
+      ? { kind: 'https', thread, sizeLimit: params.message.endsWith("websocket request exceeds the peer's message size limit") }
+      : null;
   }
   const info = record(record(params.error).codexErrorInfo);
   return params.willRetry === true && Object.hasOwn(info, 'responseStreamDisconnected') &&

@@ -195,3 +195,24 @@ Crossnode 已有 `adapter:'deepseek-native'` → `@deepseek-ai/dsh-llm-deepseek-
 - **官方文档和静态实现**。发现通过应用的标识和固定布局识别内置 `dsh`，扫描期间不执行启动器。读取器使用应用内的 Electron 解析 `app.asar` 中的档案依赖和 SDK 控制模块。受保护包向 Host 和持有 `index`、`runners` 密钥的 runner 提供同一读取器。参见[内置命令运行时](https://github.com/deepseek-ai/deepseek-harness/blob/master/apps/desktop/README.md#bundled-command-runtime)。
 - **隔离测试**。Node 替身覆盖档案解析、按清单定位 SDK、控制能力验证、带噪声的标准输出、诊断脱敏、取消和缓存失效。CNPK 测试覆盖 runner 与 Host 的读取权限。
 - **真实桌面运行时验证**。本机 `DeepSeek Harness.app 0.2.2-rc.5` 的内置 Electron 从实际 ASAR 解析出两个模型和原生状态控制能力，验证期间没有发出模型请求。
+
+## 14. 2026-12-13 指定路由的模型目录读取
+
+`dshModels(input, selectedProvider)` 只遍历 `providers` 中的指定路由，其他路由的嵌套内容不会消耗该次读取的深度和对象预算，也不会覆盖默认模型或推理档位。未指定路由时继续读取全部可用路由。选中分支与全量读取保留原有限制，超限仍返回 `MODEL_CATALOG_LIMIT`。
+
+此项只调整 Crossnode 的目录投影。隔离测试使用合成配置，覆盖未选路由过深、对象过多、嵌套模型及预算拒绝。未在真实 DSH 大型配置上实测。
+
+## 15. 2026-12-13 Swarm 长流进度与错误摘要（#22）
+
+DSH SDK 的 `session.event` 提供持久事件。当前受控适配器通过插件的 `agent/assistant-stream` 观察实时增量，沿用 Crossnode 私有的 `crossnode/activity` 通知。未新增或改变官方 SDK 方法、工具授权和恢复条件。
+
+- `reasoning-delta.text` 与 `tool-call-delta.argumentsDelta` 仅在字符串非空时更新进度。会话及尝试切换后立即上报，连续同阶段最多每 15 秒一帧，结束时清理。没有后台定时心跳，通知只包含会话 ID 和阶段。正文增量仍按原协议转发，空正文跳过。
+- `swarm_status` 与 Watchdog 使用同一组数据，公开 `last_activity_age_ms`、`activity_phase`、`activity_source`、`waiting_for`、`running_commands_count`、`local_process_alive`。未观测到本机进程时返回 null。成员各自的命令输出参与进度统计，其他成员在同工作目录执行的命令、尚未送达的催促不刷新该成员的时间。
+- 普通静默告警维持 180 / 360 秒。考虑到构建和外部工具可能长时间没有输出，等待工具或命令的提示阈值分别为原强告警阈值的 2 倍和 4 倍，默认 12 / 24 分钟。等待用户输入或审批期间不催促。提醒不终止任务。
+- 请求失败保留主码 `NATIVE_PROVIDER_FAILED`，只对结构化的 `TRANSPORT` 与 `MALFORMED_RESPONSE` 提供 `subcode`。未知类型仍使用通用摘要。原始错误正文不进入转发的终态事件，未增加模型重试或工具重放。
+
+证据分层：本机相邻源码版本为 0.2.3-alpha.2。另从官方 npm 的 [dsh-llm 0.2.2-rc.5](https://www.npmjs.com/package/@deepseek-ai/dsh-llm/v/0.2.2-rc.5) 完整性校验包静态核对了两种增量字段和错误码。实际隔离运行使用已安装的 DSH 0.2.2-rc.2，对本地回环服务完成了首轮与原生会话恢复。长流和真实停流对照使用模拟时钟，见 `tests/dsh-swarm-progress.test.ts`。未获取报告人原始会话，未在其真实模型环境复现。
+
+## 16. 2026-12-13 Command Code 第三方额度（#23 补充）
+
+DSH 选择 Command Code 官方推理地址时，在执行节点沿用已选择的 API Key 引用，只读查询 `https://api.commandcode.ai/alpha/billing/credits`。只取 `windowLimits.fiveHour` 与 `windowLimits.weekly` 的用量、上限及重置时间。保留 DeepSeek API、账号模式与 OpenCode Go 的原有分流。参考 [Command Code 用量说明](https://commandcode.ai/docs/resources/usage-limits)。该查询属于 alpha 接口，字段解析和目标选择使用模拟响应验证，没有使用真实账户。

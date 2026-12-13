@@ -293,7 +293,9 @@ export class ConversationUsageLimitContinue {
     const fromErrorMs = fromErrorIso ? Date.parse(fromErrorIso) : null;
     const errorOverdue = fromErrorMs !== null && now - fromErrorMs > USAGE_LIMIT_MAX_OVERDUE_MS;
     const turnOverdue = now - cut.turnUpdatedAtMs > USAGE_LIMIT_MAX_OVERDUE_MS;
+    // The optional M Plan display key can belong to a different account than mcode.
     const canAdoptLiveQuota =
+      cut.provider !== 'minimax' &&
       !cancelled &&
       !errorOverdue &&
       !turnOverdue &&
@@ -619,7 +621,7 @@ export class ConversationUsageLimitContinue {
 
     // Optional post-reset real-quota verification (mirrors Orca's UsageLimitAccountHolds):
     // Wait up to READING_WAIT_MS (2 min) for a post-reset reading; extend if still limited.
-    if (profile && ['claude', 'codex', 'antigravity', 'minimax', 'zcode', 'grok'].includes(profile.provider)) {
+    if (profile && ['claude', 'codex', 'antigravity', 'zcode', 'grok'].includes(profile.provider)) {
       const attempt = this.attempts.get(cut.sourceSessionId) ?? {
         count: 0,
         lastAt: 0,

@@ -14,7 +14,7 @@ export const MODE_TEXT: Record<Mode, string> = liveLabels(() => ({
   execute: tr('运行命令', 'Run commands'),
 }));
 /** Backend default and maximum-friendly page size; a shorter page means the end was reached. */
-export const PAGE = 40;
+export { conversationPageSize as PAGE } from '../../bootstrap-contract.ts';
 
 export function profileName(session: Session, profiles: Profile[] | undefined) {
   const id = session.agent_profile?.profile_id;

@@ -699,6 +699,13 @@ test('Online one-time activation burns code permanently, binds hardware, unlocks
     const lockedHtml = await lockedHome.text();
     assert.match(lockedHtml, /激活此设备/);
     assert.equal(lockedHtml.includes('WORKBENCH_UNLOCKED_BODY'), false);
+    server.backend.preferences.set('zh-TW');
+    const twHome = await fetch(launch.endpoint + '/', { headers: { Cookie: cookie } });
+    assert.match(await twHome.text(), /啟用此裝置/);
+    const twScript = await fetch(launch.endpoint + '/__beta_gate.js', { headers: { Cookie: cookie } });
+    assert.match(await twScript.text(), /請輸入內測啟用碼/);
+    assert.equal(gate.isUnlocked(), false);
+    server.backend.preferences.set('zh-CN');
 
     const lockedAsset = await fetch(`${launch.endpoint}/assets/clip-EFGH5678.mp4`, {
       headers: { Cookie: cookie },

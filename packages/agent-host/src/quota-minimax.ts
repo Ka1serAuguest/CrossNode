@@ -1,112 +1,109 @@
-import path from 'node:path';
-import { z } from 'zod';
-import { minimaxDataDirectory, readPreferredRegion, readSafeJson } from './minimax-account.ts';
-import { quotaReaderResultSchema, unavailableQuota, type QuotaReaderResult } from './quota-reader-contract.ts';
+import { createHash } from 'node:crypto';
+import type { DashboardQuota } from '../../contracts/src/dashboard.ts';
+import { unavailableQuota, type QuotaReaderResult } from './quota-reader-contract.ts';
 
-type Options = {
-  config?: Parameters<typeof minimaxDataDirectory>[0];
-  env?: NodeJS.ProcessEnv;
-  signal?: AbortSignal;
-  fetch?: typeof fetch;
-};
-const object = z.record(z.string(), z.unknown());
-const numeric = (v: unknown) => {
-  const n = typeof v === 'string' && v.trim() ? Number(v) : v;
-  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined;
-};
-const millis = (n: number) => n < 1e11 ? n * 1000 : n;
+type Plan = { site: 'cn' | 'io'; key: string };
 
-async function credential(options: Options) {
-  const env = options.env ?? process.env;
-  const dir = minimaxDataDirectory(options.config, env);
-  const region = env.MAVIS_REGION ?? await readPreferredRegion(dir);
-  const key = env.MCODE_PROVIDER_API_KEY?.trim() || env.MINIMAX_API_KEY?.trim();
-  if (key || env.MINIMAX_CN_API_KEY?.trim()) return {
-    secret: key || env.MINIMAX_CN_API_KEY!.trim(), cn: !key || region === 'cn', oauth: false,
-  };
-  for (const lane of region === 'en' ? ['en', 'cn'] : ['cn', 'en']) {
-    const root = path.join(dir, 'auth', 'prod', lane, 'mcode-public');
-    const state = object.safeParse(await readSafeJson(path.join(root, 'auth-state.json'))).data;
-    if (state?.status === 'anonymous' || state?.status === 'logging_out') continue;
-    const auth = object.safeParse(await readSafeJson(path.join(root, 'auth.json'))).data;
-    if (auth?.schemaVersion !== 1) continue;
-    for (const item of Object.values(object.safeParse(auth.records).data ?? {})) {
-      const row = object.safeParse(item).data;
-      if (!row || typeof row.accessToken !== 'string' || !row.accessToken.trim()) continue;
-      const expires = numeric(row.expiresAt ?? row.expiresAtMs);
-      if (expires !== undefined && millis(expires) <= Date.now()) continue;
-      return { secret: row.accessToken.trim(), cn: lane === 'cn', oauth: true };
-    }
-  }
+// Keep subscription keys separate from the API/OAuth credentials used by mcode.
+// The two sites have independent credentials. Never retry a key on the other site.
+export function minimaxPlan(env: NodeJS.ProcessEnv = process.env): Plan | undefined {
+  const domestic = env.CROSSNODE_MINIMAX_CN_QUOTA_KEY?.trim();
+  const global = env.CROSSNODE_MINIMAX_QUOTA_KEY?.trim();
+  if (domestic) return { site: 'cn', key: domestic };
+  if (global) return { site: 'io', key: global };
 }
 
-function windowsFrom(body: unknown) {
-  const root = object.parse(body);
-  const data = object.safeParse(root.data).data ?? root;
-  const base = object.safeParse(data.base_resp ?? root.base_resp).data;
-  const windows: QuotaReaderResult['update']['quota']['windows'] = [];
-  if (base?.status_code !== undefined && numeric(base.status_code) !== 0) return windows;
-  for (const row of z.array(object).parse(data.model_remains)) {
-    const model = row.model_name;
-    if (typeof model !== 'string' || !/^[\w .()+-]{1,60}$/.test(model)) continue;
-    for (const weekly of [false, true]) {
-      const prefix = weekly ? 'current_weekly_' : 'current_interval_';
-      const field = (suffix: string) => {
-        const value = row[prefix + suffix];
-        return numeric(suffix.endsWith('_percent') && typeof value === 'string'
-          ? value.trim().replace(/%$/, '') : value);
-      };
-      const limit = field('total_count');
-      const remaining = field('remains_count') ?? field('usage_count'); // The plan endpoint reports unused requests here.
-      const counted = limit && remaining !== undefined && remaining <= limit;
-      const left = field('remaining_percent');
-      const spent = field('used_percent');
-      const used = left !== undefined ? 100 - left : spent !== undefined
-        ? spent * 100 / (field('total_percent') || 100)
-        : counted ? 100 * (limit! - remaining!) / limit! : undefined;
-      if (used === undefined || used < 0 || used > 100 || (!counted && field('status') === 3 && !used)) continue;
-      const minutes = weekly ? 10080 : 300;
-      const end = numeric(row[weekly ? 'weekly_end_time' : 'end_time']);
-      const duration = numeric(row[weekly ? 'weekly_remains_time' : 'remains_time']);
-      const reset = end && millis(end) > Date.now() ? millis(end)
-        : duration ? Date.now() + duration * (duration > minutes * 60 ? 1 : 1000) : null;
-      windows.push({
-        id: prefix + windows.length, scope: model, label: weekly ? 'Weekly' : '5 hours',
-        used_percent: used, window_minutes: minutes,
-        ...(counted ? { unit: 'requests' as const, remaining, limit } : { unit: 'percent' as const }),
-        resets_at: reset ? new Date(reset).toISOString() : null,
-      });
-      if (windows.length === 20) return windows;
-    }
+export function minimaxPlanIdentity(plan: Plan | undefined): string {
+  return plan ? createHash('sha256').update(plan.site + '\0' + plan.key).digest('hex') : 'unconfigured';
+}
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+function percent(value: unknown): number | undefined {
+  const n = typeof value === 'string' && /^\d+(?:\.\d+)?%?$/.test(value)
+    ? Number(value.replace('%', '')) : value;
+  return typeof n === 'number' && n >= 0 && n <= 100 ? n : undefined;
+}
+
+// https://platform.minimax.cn/docs/m-plan/usage-rules#api-query
+export function parseMiniMaxWindows(value: unknown, now = Date.now()): DashboardQuota['windows'] {
+  if (!record(value) || !Array.isArray(value.model_remains)) return [];
+  const rows = value.model_remains.filter(record);
+  const row = rows.find(item => item.model_name === 'general') ?? rows[0];
+  if (!row) return [];
+  const windows: DashboardQuota['windows'] = [];
+  for (const [period, prefix, minutes] of [['interval', '', 300], ['weekly', 'weekly_', 10080]] as const) {
+    const state = row['current_' + period + '_status'];
+    if (state === 3) continue; // This plan has no such limit.
+    const used = state === 2 ? 100 : percent(row['current_' + period + '_used_percent']);
+    if (used === undefined) continue;
+    const end = row[prefix + 'end_time'];
+    const left = row[prefix + 'remains_time'];
+    const reset = typeof end === 'number' && end > 0 ? end
+      : typeof left === 'number' && left > 0 ? now + left : 0;
+    windows.push({
+      id: period === 'weekly' ? 'weekly' : 'five_hour',
+      unit: 'percent', window_minutes: minutes, used_percent: used, remaining: 100 - used,
+      resets_at: reset > 0 && Number.isFinite(new Date(reset).getTime()) ? new Date(reset).toISOString() : null,
+      ...(state === 2 ? { limited: true } : {}),
+    });
   }
   return windows;
 }
 
-export async function readMinimaxQuota(options: Options = {}): Promise<QuotaReaderResult> {
-  const timeout = AbortSignal.timeout(5000);
-  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+export async function readMiniMaxQuota(
+  signal?: AbortSignal,
+  plan = minimaxPlan(),
+  fetcher: typeof fetch = fetch,
+): Promise<QuotaReaderResult> {
+  const unavailable = (reason: NonNullable<DashboardQuota['reason']>) => unavailableQuota('minimax', reason);
+  // With no separate plan configured the native mcode source still exposes no quota.
+  if (!plan) return unavailable('unsupported_provider');
+  const account_key = minimaxPlanIdentity(plan);
+  const failed = (reason: NonNullable<DashboardQuota['reason']>) => {
+    const result = unavailable(reason);
+    result.update.quota.account_key = account_key;
+    return result;
+  };
+  const deadline = AbortSignal.timeout(6000);
+  const request = signal ? AbortSignal.any([signal, deadline]) : deadline;
   try {
-    signal.throwIfAborted();
-    const auth = await credential(options);
-    if (!auth) return unavailableQuota('minimax', 'auth_required');
-    const api = auth.cn ? 'https://api.minimaxi.com' : 'https://api.minimax.io';
-    const web = auth.cn ? 'https://www.minimax.cn' : 'https://www.minimax.io';
-    const endpoints = auth.oauth ? [api + '/backend/account/token_plan/remains_percent']
-      : [web + '/v1/token_plan/remains', api + '/v1/api/openplatform/coding_plan/remains'];
-    for (const url of endpoints) {
-      signal.throwIfAborted();
-      const response = await (options.fetch ?? fetch)(url, {
-        method: 'GET', redirect: 'error', signal, headers: { Authorization: 'Bearer ' + auth.secret },
-      });
-      if (response.status === 401 || response.status === 403) return unavailableQuota('minimax', 'auth_required');
-      if (!response.ok) continue;
-      const windows = windowsFrom(await response.json());
-      if (windows.length) return quotaReaderResultSchema.parse({
-        update: { version: 1, provider: 'minimax', observed_at: new Date().toISOString(),
-          quota: { status: 'available', windows } },
-        model_called: false, source: 'minimax_coding_plan',
-      });
+    request.throwIfAborted();
+    const endpoint = plan.site === 'cn'
+      ? 'https://api.minimax.cn/backend/account/token_plan/remains_percent'
+      : 'https://api.minimax.io/backend/account/token_plan/remains_percent';
+    const response = await fetcher(endpoint, {
+      method: 'GET', redirect: 'error', signal: request,
+      headers: { Authorization: 'Bearer ' + plan.key, Accept: 'application/json' },
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return failed(response.status === 429 ? 'rate_limited' : response.status === 401 ? 'auth_required'
+        : response.status === 403 ? 'permission_required' : 'read_failed');
     }
-  } catch { /* Do not expose credentials, response bodies or transport diagnostics. */ }
-  return unavailableQuota('minimax', 'not_reported');
+    if (!response.body) return failed('read_failed');
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 32768) return failed('read_failed');
+      chunks.push(chunk);
+    }
+    request.throwIfAborted();
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (!record(value) || !record(value.base_resp)) return failed('read_failed');
+    const code = value.base_resp.status_code;
+    if (code !== 0) return failed(code === 1016 || code === 1004 ? 'auth_required'
+      : code === 1003 ? 'permission_required' : 'read_failed');
+    const windows = parseMiniMaxWindows(value);
+    if (!windows.length) return failed('read_failed');
+    return {
+      update: { version: 1, provider: 'minimax', observed_at: new Date().toISOString(),
+        quota: { status: 'available', provider_label: 'M Plan', account_key, windows } },
+      source: 'minimax_plan', model_called: false,
+    };
+  } catch {
+    return failed('read_failed');
+  }
 }

@@ -173,6 +173,8 @@
 
 认证方法 ID：`oauth-personal`,`oauth-business`,`gemini-api-key`,`agent-platform`,`terminal-login`；无缓存认证可返回 `Authentication required`，code `-32000`。终端登录只对声明相应能力的客户端提供。取消会结束打开的工具调用并放弃待处理审批；必须实测 tool result/最终状态，不能把请求发出当取消已完成。
 
+2026-12-13 补录。[ACP 会话配置规范](https://agentclientprotocol.com/protocol/v1/session-config-options) 允许 `select` 的选项按 `group` 分组。切换时用 `session/set_config_option` 提交实际的 `sessionId`、`configId` 和叶子选项的 `value`，以返回的配置选项更新本地状态。仅通告模式选择器的 agy 路径已经模拟 ACP 验证，真实新版 CLI 未实测。
+
 ## 7. 会话、分支和中断待验项
 
 | 需求 | 已有资料 | 接入前还需核实 |

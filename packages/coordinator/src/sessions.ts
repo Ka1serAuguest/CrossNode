@@ -84,6 +84,7 @@ import {
   recordedSessionActivity,
   advanceNativeActivity,
 } from './session-activity.ts';
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
 import type { ActivityHint, SessionActivity, NativeActivityState } from './session-activity.ts';
 import { ApprovalAwareClock } from './approval-clock.ts';
 import { ConversationRuntimes, verifyLocalRuntimeStopped, verifyRemoteRuntimeStopped } from './conversation-runtimes.ts';
@@ -279,8 +280,8 @@ export const sessionSchema = z
       .nullable()
       .default(900000),
     idempotency_key: id,
-    extension_ids: z.array(id).max(256).optional(),
-    disabled_extension_ids: z.array(id).max(256).optional(),
+    extension_ids: z.array(id).optional(),
+    disabled_extension_ids: z.array(id).optional(),
     expected_extensions_hash: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}$/)
@@ -324,6 +325,7 @@ interface Live {
   grant_id: string;
   runtimeDirectory: string;
   last_activity_at: string;
+  localProcessAlive?: () => boolean;
   activityTick: number;
   lastHostEvent: number;
   inactivity_warning: boolean;
@@ -1712,7 +1714,7 @@ export class Sessions {
       extensions:
         row.extension_snapshot_json && this.extensions
           ? this.extensions.summary(
-              JSON.parse(String(row.extension_snapshot_json)),
+              this.extensions.registry.readSnapshot(String(row.extension_snapshot_json)),
               row.extension_changes_json
                 ? (JSON.parse(String(row.extension_changes_json)) as ExtensionChanges)
                 : null,
@@ -2621,28 +2623,20 @@ export class Sessions {
           agentProfile = withConversationDshHome(agentProfile, previousProfile.runtime.dsh.home);
         }
       }
-      const currentNode = args.node_id !== 'local' ? this.nodes.config(args.node_id) : undefined;
+      // Older sessions may only carry the node hash in agent_sessions.
       const binding = args.node_id !== 'local'
         ? this.db.prepare('SELECT node_runtime_hash FROM agent_sessions WHERE id=?').get(contextSource)
         : undefined;
       const recordedNodeHash =
         previousProfile?.node_runtime_hash ??
         (typeof binding?.node_runtime_hash === 'string' ? binding.node_runtime_hash : undefined);
-      const allowHostKeyRotation =
-        args.node_id !== 'local' &&
-        typeof this.nodes.isConfirmedHostKeyRotation === 'function' &&
-        this.nodes.isConfirmedHostKeyRotation(args.node_id, recordedNodeHash, {
-          current: currentNode,
-          provider: args.provider,
-        });
+      const resumeNode = this.resumeNodeBinding(args, parent.node_snapshot, recordedNodeHash);
       resumeProviderChange = explicitDshProviderChange(previousProfile, agentProfile,
         'agent_profile_id' in requested ? requested.runtime_options?.model_provider : undefined);
       const compatibility = compareRuntimeCompatibility(previousProfile, agentProfile, {
         allowInferenceChange: 'agent_profile_id' in requested && inferenceOverride !== undefined,
         allowProviderChange: resumeProviderChange,
-        ...(currentNode ? {
-          nodes: { previous: parent.node_snapshot, current: currentNode, allowHostKeyRotation },
-        } : {}),
+        nodes: resumeNode,
       });
       const allowExecutableUpdate =
         compatibility.reason === 'RUNTIME_CHANGED' &&
@@ -2673,10 +2667,10 @@ export class Sessions {
           'SCOPE_DENIED',
           'Resume requires a known completed session on the same project, provider and node.',
         );
-      if (args.node_id !== 'local' && currentNode) {
+      if (resumeNode) {
         if (!nodeRuntimeMatches(
           { node_id: args.node_id, node_runtime_hash: binding?.node_runtime_hash as string | undefined },
-          parent.node_snapshot, currentNode, args.provider, { allowHostKeyRotation },
+          resumeNode.previous, resumeNode.current, args.provider, { allowHostKeyRotation: resumeNode.allowHostKeyRotation },
         ))
           fail(
             'NODE_CONFIG_CHANGED',
@@ -2769,12 +2763,7 @@ export class Sessions {
       if (args.control === 'compact') extensionChanges = undefined;
       const recordedChanges =
         extensionChanges && hasExtensionChanges(extensionChanges) ? extensionChanges : null;
-      this.db
-        .prepare('UPDATE agent_sessions SET extension_snapshot_json=? WHERE id=?')
-        .run(JSON.stringify(extensionSnapshot), args.id);
-      this.db
-        .prepare('UPDATE agent_sessions SET extension_catalog_json=? WHERE id=?')
-        .run(JSON.stringify(extensionCatalog), args.id);
+      this.extensions!.storeSession(args.id, extensionSnapshot, extensionCatalog);
       if (recordedChanges) {
         this.db
           .prepare('UPDATE agent_sessions SET extension_changes_json=? WHERE id=?')
@@ -3158,6 +3147,19 @@ export class Sessions {
     return snapshot;
   }
 
+  private resumeNodeBinding(
+    args: Pick<SessionInput, 'node_id' | 'provider'>,
+    previous: unknown,
+    recordedHash: string | null | undefined,
+  ) {
+    if (args.node_id === 'local') return undefined;
+    const current = this.nodes.config(args.node_id);
+    const allowHostKeyRotation = this.nodes.isConfirmedHostKeyRotation?.(
+      args.node_id, recordedHash, { current, provider: args.provider },
+    ) ?? false;
+    return { previous, current, allowHostKeyRotation };
+  }
+
   private async prepareResumeCompatibility(
     args: SessionInput,
     state: Live,
@@ -3186,9 +3188,8 @@ export class Sessions {
         allowInferenceChange: state.resumeInferenceChange,
         allowProviderChange: state.resumeProviderChange,
         dshEvidence: { previous: evidence.previous, current: evidence.current },
-        ...(args.node_id !== 'local' ? {
-          nodes: { previous: this.get(parentId!).node_snapshot, current: this.nodes.config(args.node_id) },
-        } : {}),
+        // Recheck the confirmed revision chain now, not the pre-read decision.
+        nodes: this.resumeNodeBinding(args, this.get(parentId!).node_snapshot, previous.node_runtime_hash),
       });
       if (!result.compatible)
         fail(
@@ -3250,7 +3251,7 @@ export class Sessions {
       runnerError = false;
     let modelStarted: boolean | undefined;
     let commandError:
-      { code: string; message: string; phase: string; underlying_code?: string; usage_limit?: unknown } | undefined;
+      { code: string; message: string; phase: string; underlying_code?: string; subcode?: string; usage_limit?: unknown } | undefined;
     let runtimeCleanupUnconfirmed = false;
     let transportDiagnostic: ReturnType<typeof readRuntimeTransportDiagnostic>;
     let activeWorkspaceRoot: string | undefined;
@@ -3425,7 +3426,7 @@ export class Sessions {
         if (event.kind === 'turn.finished') {
           final = event;
           state.responseEnded = true;
-          const terminal = event as { status?: unknown; error?: { code?: unknown; message?: unknown; usage_limit?: unknown } };
+          const terminal = event as { status?: unknown; error?: { code?: unknown; subcode?: unknown; message?: unknown; usage_limit?: unknown } };
           const nativeError = terminal.error?.code;
           if (((args.provider==='claude'||args.provider==='antigravity'||args.provider==='minimax'||args.provider==='zcode'||args.provider==='grok')&&terminal.status==='failed'||args.provider==='codex'&&['failed','cancelled'].includes(String(terminal.status))) && !commandError &&
               typeof nativeError === 'string' && typeof terminal.error?.message === 'string')
@@ -3441,6 +3442,7 @@ export class Sessions {
               (nativeError === 'RATE_LIMIT' || nativeError === 'NATIVE_PROVIDER_FAILED'))
             commandError = {
               code: nativeError,
+              ...(nativeError === 'NATIVE_PROVIDER_FAILED' ? dshFailureCause(terminal.error?.subcode) : {}),
               message: nativeError === 'RATE_LIMIT'
                 ? '当前模型服务达到用量或速率上限。可等待额度恢复，或选择其他可用模型继续；原会话上下文仍保留。'
                 : '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。',
@@ -3962,6 +3964,7 @@ export class Sessions {
             : { ...process.env },
           collect,
         );
+        state.localProcessAlive = () => execution.child.exitCode === null && execution.child.signalCode === null;
         state.stop = () => {
           execution.stop();
         };

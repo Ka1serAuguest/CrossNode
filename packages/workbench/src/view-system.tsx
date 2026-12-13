@@ -1,3 +1,4 @@
+import { WordWrapSettings } from './ui-word-wrap.tsx';
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { mutate, read, type Data } from './lib-api.ts';
 import { reloadCapabilities, useCapabilities } from './lib-caps.ts';
@@ -13,7 +14,7 @@ const AnimationSettings = lazyView(async () => ({ default: (await import('./ui-a
 import { ConversationArchive, type ArchiveTab } from './ui-conversation-trash.tsx';
 import { AppUpdates } from './ui-app-updates.tsx';
 import './styles-settings.css';
-import { t, useLocale, setLocale, liveMessages, type Locale } from './lib-i18n.ts';
+import { t, useLocale, setLocale, prepareLocale, liveMessages, type Locale } from './lib-i18n.ts';
 import { Select } from './ui-select.tsx';
 import { usageLimitAutoContinuePreference } from './lib-usage-limit-continue.ts';
 import {
@@ -513,10 +514,11 @@ function Preferences() {
   };
   const changeLanguage = async (next: Locale) => {
     if (languageAction.busy || next === locale) return;
-    const saved = await languageAction.run('language', () =>
-      mutate('system.preferences.set', { locale: next }, t('切换界面语言', 'Change interface language')),
-    );
-    if (saved) setLocale(saved.locale);
+    const saved = await languageAction.run('language', async () => {
+      await prepareLocale(next);
+      return mutate('system.preferences.set', { locale: next }, t('切换界面语言', 'Change interface language'));
+    });
+    if (saved) await setLocale(saved.locale);
   };
   return (
     <div className="settings-stack">
@@ -731,7 +733,9 @@ function Preferences() {
         </section>
       </div>
 
-      <section className="settings-card" aria-labelledby="settings-typography">
+      <WordWrapSettings />
+
+        <section className="settings-card" aria-labelledby="settings-typography">
         <div className="settings-card-head settings-card-head-border">
           <div>
             <h2 className="h2" id="settings-typography">{t('字体与排版', 'Typography')}</h2>

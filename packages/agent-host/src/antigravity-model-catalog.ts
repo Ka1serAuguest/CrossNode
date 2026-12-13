@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { acpSelectChoices } from './acp-config-options.ts';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,8 @@ import {
   readAntigravityServerLog,
 } from './antigravity-diagnostics.ts';
 import {
-  isVerifiedAntigravityAcpVersion,
+  antigravitySelectOption,
+  inspectAntigravityAgent,
   prepareAntigravityChildEnvironment,
   prepareAntigravityCrossnodePolicy,
 } from './antigravity-runtime.ts';
@@ -44,9 +46,8 @@ const THOUGHT_LEVEL_BUDGET_MS = 6000;
 const THOUGHT_LEVEL_CALL_MS = 2500;
 
 function selectOption(configOptions: unknown, category: string) {
-  if (!Array.isArray(configOptions)) return undefined;
-  const option = configOptions.find(row => record(row) && row.category === category && row.type === 'select');
-  return record(option) && Array.isArray(option.options) ? option : undefined;
+  const option = antigravitySelectOption(configOptions, category);
+  return Array.isArray(option?.options) ? option : undefined;
 }
 
 /**
@@ -57,7 +58,7 @@ function selectOption(configOptions: unknown, category: string) {
 export function antigravityThoughtLevels(configOptions: unknown) {
   const thought = selectOption(configOptions, 'thought_level');
   const efforts = sortReasoningEfforts(
-    (thought?.options as unknown[] | undefined ?? []).slice(0, 20).flatMap(row =>
+    acpSelectChoices(thought?.options).slice(0, 20).flatMap(row =>
       record(row) && typeof row.value === 'string' && effortId.test(row.value)
         ? [{ id: row.value, name: label(row.name, row.value) }] : []),
   );
@@ -81,7 +82,7 @@ export function antigravityModels(configOptions: unknown): ModelCatalog {
   const model = selectOption(configOptions, 'model');
   if (!model) return emptyModelCatalog('antigravity', 'MODEL_CATALOG_INVALID');
   const { efforts: reasoning_efforts, current: currentEffort } = antigravityThoughtLevels(configOptions);
-  const rows = (model.options as unknown[]).slice(0, 500);
+  const rows = acpSelectChoices(model.options).slice(0, 500);
   out.models = rows.flatMap((row): CatalogModel[] => {
     if (!record(row) || typeof row.value !== 'string' || !modelIdentifier.test(row.value)) return [];
     return [{
@@ -289,9 +290,13 @@ export async function readAntigravityModelCatalog(
       void (async () => {
         const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {},
           clientInfo: { name: 'crossnode_model_catalog', version: '1.0.0' } });
-        if (!record(init) || init.protocolVersion !== 1 || !record(init.agentInfo) ||
-          init.agentInfo.name !== 'Antigravity ACP Server' || !isVerifiedAntigravityAcpVersion(init.agentInfo.version)) {
-          finish(emptyModelCatalog('antigravity', 'ANTIGRAVITY_VERSION_UNVERIFIED'));
+        if (!record(init) || init.protocolVersion !== 1) {
+          finish(emptyModelCatalog('antigravity', 'ACP_PROTOCOL_UNSUPPORTED'));
+          return;
+        }
+        const agent = inspectAntigravityAgent(init.agentInfo);
+        if ('error' in agent) {
+          finish(emptyModelCatalog('antigravity', agent.error));
           return;
         }
         // Only session/new needs Google. A failed probe while it is still

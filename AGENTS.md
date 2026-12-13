@@ -23,6 +23,11 @@
 - 修改 DeepSeek Harness 的 SDK、会话和控制适配前，查阅 [DeepSeek 原生接口档案](docs/DEEPSEEK_NATIVE_INTERFACES.md)，核对官方接口与实际安装版本。
 - DeepSeek 官方 API、Harness API-key 路由和账号路由分别处理。保留现有会话恢复及本地权限执行；记录旧版本兼容扩展与公开原生接口的区别。
 
+## 防止过度防御
+
+- 新增或修改校验、拦截、锁、确认、审批、超时或重试上限、摘要或版本比较、按关键词决定 allow/deny、能力或版本门、错误分类、限制类文案之前，先读 [docs/over-defense/README.md](docs/over-defense/README.md) 的通用原则，然后按其中“按改动定位模块”一节只读自己负责的那一个模块文件。
+- 每条拦截规则都要有双向测试：正常操作不被拦，真实风险仍会被拦。不要为了让测试全部通过而删除测试或放宽断言。用户反馈“被误拦”时，按 `11-testing-release.md` 中的 QA-7 处理。
+
 ## 唯一源码目录
 
 用户于 2026-11-01 明确规定：Crossnode 今后的修改统一在 `D:/PythonCode/Agent/work` 进行，这是唯一开发与发布源码目录。

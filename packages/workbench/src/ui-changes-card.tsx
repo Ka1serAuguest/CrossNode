@@ -1,3 +1,4 @@
+import { WrapRegion } from './ui-word-wrap.tsx';
 import {useEffect, useId, useMemo, useRef, useState, type ReactNode} from 'react';
 import {intents, newId, ownerToolMutation, read, replayIntent, toApiError, ApiError, type Data} from './lib-api.ts';
 import {useResource} from './lib-hooks.ts';
@@ -184,11 +185,11 @@ function ChangeFileDiffBody({
         <span>{({host: 'Crossnode', codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek', antigravity: 'Antigravity', minimax: 'MiniMax', zcode: 'ZCode', grok: 'Grok'} as Record<string, string>)[change.source] ?? change.source}{change.diff_scope === 'fragment' ? ' · ' + t('编辑片段', 'Edit fragment') : ''}{change.restored ? ' · ' + t('已撤销', 'Undone') : ''}</span>
         <time>{change.created_at ? new Date(change.created_at).toLocaleString(getLocale()) : ''}</time>
       </div>
-      {change.diff ? <pre className="conversation-change-diff" aria-label={t('文件差异', 'File diff')}>
+      {change.diff ? <WrapRegion><pre tabIndex={0} className="conversation-change-diff" aria-label={t('文件差异', 'File diff')}>
         {changeDiffLines(change.diff, change.diff_scope === 'fragment').map((line, index) => <span className="conversation-change-diff-line" data-kind={line.kind} key={index}>
           <span className="conversation-change-line-number" aria-hidden="true">{line.before ?? ''}</span><span className="conversation-change-line-number" aria-hidden="true">{line.after ?? ''}</span><code>{line.text || ' '}</code>
         </span>)}
-      </pre> : <p className="conversation-change-empty">{t('这次改动未记录可查看的差异。', 'No viewable diff was recorded for this change.')}</p>}
+      </pre></WrapRegion> : <p className="conversation-change-empty">{t('这次改动未记录可查看的差异。', 'No viewable diff was recorded for this change.')}</p>}
       {change.diff_truncated && <p className="conversation-change-empty">{t('记录中的差异已截断。', 'The recorded diff is truncated.')}</p>}
       {change.restorable && change.operation_id && projectId && <RestoreRecordedChange projectId={projectId} operationId={change.operation_id} onChanged={() => {
         setReloadNonce(n => n + 1);

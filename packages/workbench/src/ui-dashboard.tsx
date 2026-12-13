@@ -157,9 +157,7 @@ export function summarizeDashboardContext(
                       : opts?.active
                         ? tr('正在等待本轮用量', "Waiting for this turn's usage")
                         : tr('暂不可用', 'Unavailable')
-                : stale
-                  ? tr('上次读数，等待新用量', 'Last reading; waiting for new usage')
-                  : null;
+                : null;
   return {
     percent,
     percentText,

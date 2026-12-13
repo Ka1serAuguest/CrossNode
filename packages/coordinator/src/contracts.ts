@@ -14,6 +14,7 @@ import {
   LOCAL_FONT_FAMILY_UNSAFE_RE,
   isValidLocalFontFamily,
   workbenchLastRouteSchema,
+  wordWrapSchema,
 } from './preferences.ts';
 import { permissionModeSchema, approvalTools } from '../../contracts/src/permissions.ts';
 import { teamPermissionProcedures } from './team-permissions.ts';
@@ -231,6 +232,7 @@ export const procedures = {
       usage_limit_auto_continue: z.boolean().optional(),
       interleaved_progress_commentary: z.boolean().optional(),
       swarm_auto_bootstrap: z.enum(['on_user_request', 'always', 'manual_only']).optional(),
+      word_wrap: wordWrapSchema.optional(),
       last_route: workbenchLastRouteSchema.nullable().optional(),
       reply_font_style: z.enum(['serif', 'sans']).optional(),
       local_font_family: optionalFontFamilySchema,
@@ -247,6 +249,7 @@ export const procedures = {
         value.usage_limit_auto_continue !== undefined ||
         value.interleaved_progress_commentary !== undefined || value.swarm_auto_bootstrap !== undefined ||
         value.last_route !== undefined ||
+        Object.keys(value.word_wrap ?? {}).length > 0 ||
         value.reply_font_style !== undefined ||
         value.local_font_family !== undefined ||
         value.ui_font_family !== undefined ||

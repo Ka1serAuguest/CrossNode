@@ -45,7 +45,7 @@ export interface SoloAgentStripProps {
 const LONG_IDLE_THRESHOLD_MS = 10 * 60 * 1000;
 
 /** The same character surface as a team, with activity supplied by the recorded turn. */
-export function SoloAgentStrip({ profileId, provider, name, model, state, activityLabel, activityPhase, activityTone, appearance, timing, account, celebrationScope, waitingForUser = false, idleSince, compact = false, title, badge, actions, avatarSize, onAvatarClick }: SoloAgentStripProps) {
+export function SoloAgentStrip({ profileId, provider, name, model, state, activityLabel, activityPhase, activityTone, activityDetail, appearance, timing, account, celebrationScope, waitingForUser = false, idleSince, compact = false, title, badge, actions, avatarSize, onAvatarClick }: SoloAgentStripProps) {
   useChatLocale();
   const isCalmIdle = (state === 'standby' || state === 'completed') && !waitingForUser;
   const idleNow = useNow(60000, isCalmIdle && !!idleSince);
@@ -81,7 +81,7 @@ export function SoloAgentStrip({ profileId, provider, name, model, state, activi
                 {badge ? <><span className="split-pane-meta-sep" aria-hidden="true">·</span>{badge}</> : null}
               </span>
             </span>
-            <span className="ts-state" data-tone={activityTone} role="status"><i key={activityTone} aria-hidden="true" /><span key={activityLabel} className="ts-state-text">{activityLabel}</span>{timing ? <ActivityTiming timing={timing}/> : null}</span>
+            <span className="ts-state" data-tone={activityTone} role="status" title={activityDetail}><i key={activityTone} aria-hidden="true" /><span key={activityLabel} className="ts-state-text">{activityLabel}</span>{timing ? <ActivityTiming timing={timing}/> : null}</span>
             {actions ? <span className="solo-agent-pane-actions">{actions}</span> : null}
           </>
         ) : (
@@ -92,7 +92,7 @@ export function SoloAgentStrip({ profileId, provider, name, model, state, activi
                 {badge}
               </span>
               {displayModel ? <span className="solo-agent-model">{displayModel}</span> : null}
-              <span className="ts-state" data-tone={activityTone} role="status"><i key={activityTone} aria-hidden="true" /><span key={activityLabel} className="ts-state-text">{activityLabel}</span>{timing ? <ActivityTiming timing={timing}/> : null}</span>
+              <span className="ts-state" data-tone={activityTone} role="status" title={activityDetail}><i key={activityTone} aria-hidden="true" /><span key={activityLabel} className="ts-state-text">{activityLabel}</span>{timing ? <ActivityTiming timing={timing}/> : null}</span>
             </span>
             {account}
             {actions ? <span className="solo-agent-pane-actions">{actions}</span> : null}

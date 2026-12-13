@@ -4,8 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 export type SqliteProfile = 'ledger' | 'catalogue' | 'cache' | 'readonly';
 
 export const DEFAULT_WAL_CHECKPOINT_INTERVAL_MS = 5 * 60 * 1000;
-const STARTUP_COMPACTION_FREELIST_PAGES = 16384;
-const STARTUP_INCREMENTAL_VACUUM_PAGES = 8192;
+const LEGACY_COMPACTION_PAGES = 16384;
 const PERIODIC_VACUUM_FREELIST_PAGES = 4096;
 const PERIODIC_INCREMENTAL_VACUUM_PAGES = 1024;
 
@@ -17,7 +16,7 @@ export interface OpenSqliteOptions {
   /** Periodic PRAGMA wal_checkpoint(PASSIVE) interval for writable on-disk WAL databases.
    * Defaults to 5 minutes; set to 0 to disable. */
   walCheckpointIntervalMs?: number;
-  /** Skip the O(1) startup freelist compaction check on catalogue/ledger databases. */
+  /** Opt out of automatic format conversion. No rebuild ever runs during open. */
   skipStartupCompaction?: boolean;
 }
 
@@ -28,7 +27,59 @@ export interface SqliteMigration {
   up?: (db: DatabaseSync) => void;
 }
 
-function attachPeriodicWalCheckpoint(db: DatabaseSync, intervalMs: number): void {
+type Owner = {
+  idle: () => boolean;
+  running?: Promise<void>;
+  quietAt?: string;
+};
+const owners = new WeakMap<DatabaseSync, Owner>();
+
+/** Only long-lived, exclusively owned databases may upgrade their storage
+ * format. Short-lived readers, restores and caches never start a rebuild.
+ * The owner drains an in-flight conversion before releasing its Host lock. */
+export function enableIdleCompaction(db: DatabaseSync, idle: () => boolean) {
+  const owner: Owner = { idle };
+  owners.set(db, owner);
+  return async () => {
+    owners.delete(db);
+    await owner.running;
+  };
+}
+
+// Legacy auto_vacuum=NONE needs one full rewrite to enable incremental reclaim.
+// Start only after two quiet checkpoints. The worker uses SQLite's own atomic
+// VACUUM transaction, without copying or replacing a live WAL database.
+function scheduleLegacyCompaction(db: DatabaseSync, filename: string, owner: Owner) {
+  const stamp = String(db.prepare('SELECT total_changes() AS n').get()?.n) + ':' +
+    String(db.prepare('PRAGMA data_version').get()?.data_version);
+  if (stamp !== owner.quietAt) {
+    owner.quietAt = stamp;
+    return;
+  }
+  owner.quietAt = undefined;
+  owner.running = (async () => {
+    const { Worker } = await import('node:worker_threads');
+    if (owners.get(db) !== owner || !db.isOpen || db.isTransaction || !owner.idle()) return;
+    const worker = new Worker(`
+      const { workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(workerData.filename);
+      try {
+        db.exec('PRAGMA busy_timeout=0');
+        if (db.prepare('PRAGMA auto_vacuum').get().auto_vacuum === 0 &&
+            db.prepare('PRAGMA freelist_count').get().freelist_count >= workerData.threshold)
+          db.exec('PRAGMA auto_vacuum=INCREMENTAL; VACUUM;');
+      } finally { db.close(); }
+    `, { eval: true, execArgv: [], workerData: { filename, threshold: LEGACY_COMPACTION_PAGES } });
+    await new Promise<void>(resolve => {
+      worker.on('error', () => { /* Retry at a later idle checkpoint. */ });
+      worker.once('exit', () => resolve());
+    });
+  })().catch(() => { /* The original database remains usable. */ })
+    .finally(() => { owner.running = undefined; });
+}
+
+function attachPeriodicWalCheckpoint(db: DatabaseSync, intervalMs: number, filename: string, upgradeLegacy: boolean): void {
   const ref = new WeakRef(db);
   let closed = false;
   const timer = setInterval(() => {
@@ -37,17 +88,27 @@ function attachPeriodicWalCheckpoint(db: DatabaseSync, intervalMs: number): void
       clearInterval(timer);
       return;
     }
-    if (target.isTransaction) return;
+    const owner = owners.get(target);
+    if (target.isTransaction || owner?.running) {
+      if (owner) owner.quietAt = undefined;
+      return;
+    }
     try {
-      const autoVacuum = Number(target.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0);
-      if (autoVacuum === 2) {
-        const freelist = Number(target.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0);
-        if (freelist >= PERIODIC_VACUUM_FREELIST_PAGES) {
+      if (owner && !owner.idle()) {
+        owner.quietAt = undefined;
+      } else {
+        const mode = Number(target.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum);
+        const free = Number(target.prepare('PRAGMA freelist_count').get()?.freelist_count);
+        if (mode === 2 && free >= PERIODIC_VACUUM_FREELIST_PAGES) {
           target.exec(`PRAGMA incremental_vacuum(${PERIODIC_INCREMENTAL_VACUUM_PAGES});`);
+        } else if (mode === 0 && upgradeLegacy && owner && free >= LEGACY_COMPACTION_PAGES) {
+          scheduleLegacyCompaction(target, filename, owner);
+        } else if (owner) {
+          owner.quietAt = undefined;
         }
       }
     } catch {
-      /* Ignore transient busy/closed errors during opportunistic incremental vacuum. */
+      /* Transient busy/closed errors never interrupt foreground work. */
     }
     try {
       target.exec('PRAGMA wal_checkpoint(PASSIVE);');
@@ -60,6 +121,8 @@ function attachPeriodicWalCheckpoint(db: DatabaseSync, intervalMs: number): void
   const stop = () => {
     if (closed) return;
     closed = true;
+    const target = ref.deref();
+    if (target) owners.delete(target);
     clearInterval(timer);
   };
 
@@ -99,6 +162,15 @@ export function openSqliteDatabase(
   }
 
   const db = new DatabaseSync(filename);
+  const isOnDiskDatabase = !!filename.trim() && !filename.includes(':memory:');
+  const upgradeLegacy = (profile === 'catalogue' || profile === 'ledger') && !options.skipStartupCompaction;
+  if (upgradeLegacy && isOnDiskDatabase) {
+    // Empty files can opt in before WAL or the first table is created, for free.
+    try {
+      if (db.prepare('PRAGMA page_count').get()?.page_count === 0)
+        db.exec('PRAGMA auto_vacuum=INCREMENTAL;');
+    } catch { /* Preserve normal opening and its existing busy/error semantics. */ }
+  }
   const syncMode = profile === 'ledger' ? 'FULL' : 'NORMAL';
   const cacheKiB = Math.max(
     1024,
@@ -116,34 +188,12 @@ export function openSqliteDatabase(
   }
   db.exec(pragmas.join(' '));
 
-  const trimmedFilename = filename.trim();
-  const isOnDiskDatabase = trimmedFilename.length > 0 && !trimmedFilename.includes(':memory:');
-  if (
-    (profile === 'catalogue' || profile === 'ledger') &&
-    !options.skipStartupCompaction &&
-    isOnDiskDatabase
-  ) {
-    try {
-      const freelist = Number(db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0);
-      if (freelist >= STARTUP_COMPACTION_FREELIST_PAGES) {
-        const autoVacuum = Number(db.prepare('PRAGMA auto_vacuum').get()?.auto_vacuum ?? 0);
-        if (autoVacuum !== 2) {
-          db.exec('PRAGMA auto_vacuum=INCREMENTAL; VACUUM;');
-        } else {
-          db.exec(`PRAGMA incremental_vacuum(${STARTUP_INCREMENTAL_VACUUM_PAGES});`);
-        }
-      }
-    } catch {
-      /* Ignore transient SQLITE_BUSY / readonly errors so startup never fails. */
-    }
-  }
-
   const checkpointIntervalMs =
     options.walCheckpointIntervalMs === undefined
       ? DEFAULT_WAL_CHECKPOINT_INTERVAL_MS
       : Math.max(0, Math.trunc(options.walCheckpointIntervalMs));
   if (checkpointIntervalMs > 0 && isOnDiskDatabase) {
-    attachPeriodicWalCheckpoint(db, checkpointIntervalMs);
+    attachPeriodicWalCheckpoint(db, checkpointIntervalMs, filename, upgradeLegacy);
   }
   return db;
 }

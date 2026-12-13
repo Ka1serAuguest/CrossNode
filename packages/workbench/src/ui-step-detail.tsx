@@ -1,3 +1,4 @@
+import { useWordWrap } from './ui-word-wrap.tsx';
 import { useState } from 'react';
 // Operation rows read in English regardless of the app language; see `opT`.
 import { opT as tr, useLocale } from './lib-i18n.ts';
@@ -49,6 +50,7 @@ export function StepViewBody({ view, running = false, compact = false }: {
   compact?: boolean;
 }) {
   useLocale();
+  const wrap = useWordWrap('tools');
   switch (view.kind) {
     case 'command': {
       const [head, ...rest] = view.script.split(/(\s+)/);
@@ -84,11 +86,12 @@ export function StepViewBody({ view, running = false, compact = false }: {
       // The row already shows the query and its scope; the detail is the matches, in one well.
       const matches = view.groups.reduce((total, group) => total + group.lines.length, 0);
       const files = view.groups.length;
-      return <div className="step-view" data-view="search">
-        {files ? <div className="step-view-meta">
+      return <div className="step-view" data-view="search" {...(files ? wrap.props : {})}>
+        {files ? <div className="step-view-meta wrap-actions">
+          {wrap.button}
           {tr('{0} 处匹配，{1} 个文件', `${matches === 1 ? '1 match' : '{0} matches'} in ${files === 1 ? '1 file' : '{1} files'}`, { 0: matches, 1: files })}
         </div> : null}
-        {files ? <div className="step-results">
+        {files ? <div className="step-results" tabIndex={0}>
           {view.groups.map((group, index) => <div className="step-result-file" key={group.path + ':' + index}>
             <FileHeading path={group.path} />
             <NumberedLines lines={group.lines} />
@@ -108,8 +111,9 @@ export function StepViewBody({ view, running = false, compact = false }: {
       </div>;
     }
     case 'read':
-      return <div className="step-view" data-view="read">
-        <div className="step-results">
+      return <div className="step-view" data-view="read" {...(view.files.length ? wrap.props : {})}>
+        {view.files.length > 0 && <div className="wrap-actions">{wrap.button}</div>}
+        <div className="step-results" tabIndex={0}>
           {view.files.map((file, index) => <div className="step-result-file" key={file.path + ':' + index}>
             {view.files.length > 1 || !file.start ? <FileHeading path={file.path} /> : null}
             {file.start

@@ -18,6 +18,7 @@ import {
 import { inspectNativeConfiguration, nativeAgentEnvironment, nativeContentHash } from '../packages/agent-host/src/native-config.ts';
 import { AgentProfiles } from '../packages/coordinator/src/agent-profiles.ts';
 import { Nodes } from '../packages/coordinator/src/nodes.ts';
+import { compareRuntimeCompatibility } from '../packages/coordinator/src/runtime-compatibility.ts';
 import { Sessions } from '../packages/coordinator/src/sessions.ts';
 import { Host } from '../packages/p0-host/src/host.ts';
 import { createFixture } from '../scripts/fixture.ts';
@@ -210,6 +211,48 @@ test('resume accepts only the recovered path change and preserves persisted hist
     false,
   );
 });
+
+test('saved local Codex CLI migration keeps the implicit default thread store and rejects other targets',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await installation(t);
+    environment(t, 'LOCALAPPDATA', f.directory);
+    environment(t, 'USERPROFILE', f.directory);
+    await f.write(f.old);
+    const exe = path.join(f.directory, 'Crossnode', 'tools', 'codex-cli-0.177.1', 'codex.exe');
+    await f.write(exe);
+    const home = path.join(f.directory, '.codex');
+    const native = { kind: 'codex' as const, home, config_sha256: 'sha256:' + 'a'.repeat(64) };
+    const snap = (changes: Partial<AgentProfileRecord>) => previewAgentProfile({
+      ...f.profile, native_config: undefined, ...changes,
+    }, {} as Nodes);
+    const before = snap({});
+    const saved = { revision: 2, executable: exe, native_config: native };
+    const after = snap(saved);
+    const history = JSON.stringify([before, after]);
+    assert.equal(compareRuntimeCompatibility(before, after).compatible, true);
+    assert.equal(compareRuntimeCompatibility(before, snap({ ...saved, executable: f.old })).compatible, true);
+    assert.throws(() => snap({ ...saved, native_config: { ...native, home: undefined } }),
+      /Select a Codex home or native profile explicitly/);
+    const named = { ...native, profile: 'work' };
+    assert.equal(compareRuntimeCompatibility(snap({ native_config: { ...named, home: undefined } }),
+      snap({ ...saved, native_config: named })).compatible, true);
+    assert.equal(compareRuntimeCompatibility(snap({ native_config: native }), after).compatible, true);
+    assert.equal(compareRuntimeCompatibility(after, before).compatible, false);
+    const other = path.join(f.directory, 'other', 'Crossnode', 'tools', 'codex-cli-0.177.1', 'codex.exe');
+    await f.write(other);
+    for (const changed of [
+      { revision: 1 }, { id: 'another' }, { executable: other },
+      { executable: path.join(f.directory, 'Crossnode', 'tools', 'codex-cli-0.177.2', 'codex.exe') },
+      { executable_args: ['wrapper'] }, { environment_keys: ['OTHER_KEY'] },
+      { native_config: { ...native, home: path.join(home, 'other') } },
+      { native_config: { ...native, profile: 'personal' } },
+      { native_config: { ...native, config_sha256: undefined } },
+    ]) assert.equal(compareRuntimeCompatibility(before, snap({ ...saved, ...changed })).compatible, false);
+    assert.equal(compareRuntimeCompatibility(snap({ native_config: { kind: 'codex', home } }), after).compatible, false);
+    assert.equal(compareRuntimeCompatibility({ ...before, runtime_hash: 'bad' }, after).compatible, false);
+    assert.equal(JSON.stringify([before, after]), history);
+    assert.equal(resolveAgentExecutable(f.profile), f.old);
+  });
 
 test('restart and save after native config rejection resume the existing Codex session once', async (t) => {
   const f = await installation(t);

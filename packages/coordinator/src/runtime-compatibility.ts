@@ -1,5 +1,8 @@
+import path from 'node:path';
 import { z } from 'zod';
-import { agentProfileSchema } from '../../agent-host/src/profile.ts';
+import { executionHome } from '../../agent-host/src/native-config.ts';
+import { savedCodexInstallationChange } from '../../agent-host/src/quota-executable.ts';
+import { agentProfileSchema, defaultAntigravityAppDataDir } from '../../agent-host/src/profile.ts';
 import { catalogProfileRuntimeFields, runtimeSettings, runtimeSettingsSchema } from '../../agent-host/src/runtime-settings.ts';
 import {
   dshResumeEvidenceSchema,
@@ -283,7 +286,8 @@ const result = (
 
 /** The current saved pin is checked against disk before launch. A previous pin
  * identifies a config revision, not a different native thread store. Only
- * normalize freshly verified comparison copies, never persisted snapshots. */
+ * normalize freshly verified comparison copies, never persisted snapshots.
+ * Return whether this is a direct local launch with a saved Codex binding. */
 export function alignSavedCodexPin(
   previous: AgentRuntimeSnapshot,
   current: AgentRuntimeSnapshot,
@@ -293,16 +297,30 @@ export function alignSavedCodexPin(
   const oldConfig = before.native_config;
   const newConfig = after.native_config;
   if (
-    previous.provider === 'codex' && current.provider === 'codex' &&
-    previous.profile_id === current.profile_id &&
-    current.profile_revision > previous.profile_revision &&
-    oldConfig?.kind === 'codex' && newConfig?.kind === 'codex' &&
-    oldConfig.config_sha256 && newConfig.config_sha256
-  )
+    previous.provider !== 'codex' || current.provider !== 'codex' ||
+    previous.profile_id !== current.profile_id ||
+    !(current.profile_revision > previous.profile_revision) ||
+    newConfig?.kind !== 'codex' || !newConfig.config_sha256
+  ) return false;
+
+  const local = previous.node_id === 'local' && current.node_id === 'local';
+  const direct = !previous.executable_args.length && !current.executable_args.length;
+  if (oldConfig === undefined && local && direct && !newConfig.profile) {
+    // The legacy local launcher strips ambient CODEX_HOME. Only materialize
+    // that exact default, never a different account or a named overlay.
+    const home = path.join(executionHome().directory, '.codex');
+    if (newConfig.home === home)
+      before.native_config = { ...newConfig };
+  } else if (oldConfig?.kind === 'codex' && oldConfig.config_sha256) {
     before.native_config = { ...oldConfig, config_sha256: newConfig.config_sha256 };
+    if (local && !oldConfig.home && newConfig.home === path.join(executionHome().directory, '.codex'))
+      before.native_config.home = newConfig.home;
+  }
+  return local && direct && before.native_config?.kind === 'codex' &&
+    before.native_config.config_sha256 === newConfig.config_sha256;
 }
 
-/** Pure compatibility decision; collect/revalidate native evidence before allowing a DSH migration. */
+/** Compare verified snapshot copies; collect/revalidate native evidence before allowing a DSH migration. */
 export function compareRuntimeCompatibility(
   previous: RuntimeCompatibilitySnapshot | null | undefined,
   current: RuntimeCompatibilitySnapshot | null | undefined,
@@ -317,7 +335,16 @@ export function compareRuntimeCompatibility(
     const currentContract = verifiedContract(current);
     const before = binding(previous),
       after = binding(current);
-    alignSavedCodexPin(previous, current, before.runtime, after.runtime);
+    const directLocalCodex = alignSavedCodexPin(previous, current, before.runtime, after.runtime);
+    // A saved upgrade can retain the same thread store even while both CLIs
+    // exist. This only compares history, it never changes execution selection.
+    if (directLocalCodex && savedCodexInstallationChange(before.executable, after.executable))
+      before.executable = after.executable;
+    // Only align comparison copies after validating each historical v1 binding.
+    for (const entry of [before, after]) {
+      if (entry.provider === 'antigravity' && entry.runtime.native_config?.kind === 'antigravity')
+        entry.runtime.native_config.app_data_dir ??= defaultAntigravityAppDataDir;
+    }
     // A vendor-managed version and its stable launcher name the same install.
     // The Agent node validates the live launch target before spawning; this
     // comparison does not relax account, argument, node or runtime bindings.

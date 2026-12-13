@@ -30,12 +30,29 @@ export function runtimeFailurePhase(current: RuntimeFailurePhase, event: Record<
   return phases.has(phase) ? phase : current;
 }
 
+export const antigravityStartupMessages = {
+  ANTIGRAVITY_AGENT_MISMATCH: '所选程序不是 Antigravity ACP Server，请重新选择 Antigravity CLI；本轮消息未发送',
+  ANTIGRAVITY_VERSION_TOO_OLD: '当前 Antigravity CLI 版本过旧，请升级到 1.4 或更高版本；本轮消息未发送',
+};
+
+const antigravityPolicyMessage = (version?: string) =>
+  `当前 Antigravity CLI 版本${version ? '（' + version + '）' : ''}未按预期拦截原生工具，已停止本轮。部分操作可能已执行，请先核对结果，再切换到已验证的 1.5.x 版本或等待 Crossnode 适配。`;
+
+/** Only constructed with the validated ACP release. Never interpolate provider error text. */
+export class AntigravityToolPolicyError extends Error {
+  readonly code = 'ANTIGRAVITY_TOOL_POLICY_BYPASSED';
+  constructor(version: string) {
+    super(antigravityPolicyMessage(version));
+  }
+}
+
 const causes: Record<string, {reason: string; message: string}> = {
   ...claudeStartupCauses,
-  ANTIGRAVITY_VERSION_UNVERIFIED: {reason:'antigravity_version_unverified',message:'当前 Antigravity CLI 版本尚未验证。此接入支持 1.4.x 和 1.5.x，本轮消息未发送；请为成员选择已验证的 CLI。'},
+  ANTIGRAVITY_VERSION_TOO_OLD: {reason:'antigravity_version_too_old',message:antigravityStartupMessages.ANTIGRAVITY_VERSION_TOO_OLD},
+  ANTIGRAVITY_AGENT_MISMATCH: {reason:'antigravity_agent_mismatch',message:antigravityStartupMessages.ANTIGRAVITY_AGENT_MISMATCH},
+  ANTIGRAVITY_TOOL_POLICY_BYPASSED: {reason:'antigravity_tool_policy_bypassed',message:antigravityPolicyMessage()},
   ANTIGRAVITY_POLICY_CONFLICT: {reason:'antigravity_policy_conflict',message:'Antigravity 的 Crossnode 专用配置与工具权限策略不同，已保留原文件并停止启动。请选择独立的数据目录。'},
   ANTIGRAVITY_MCP_CONFLICT: {reason:'antigravity_mcp_conflict',message:'Antigravity 配置中存在与 Crossnode 自有 MCP 同名或前缀冲突的外部服务，已停止启动以防劫持。请停用该外部 MCP 或为 Crossnode 配置独立 gemini_dir。'},
-  MINIMAX_VERSION_UNVERIFIED: {reason:'minimax_version_unverified',message:'当前 MiniMax Code CLI 版本尚未验证，本轮消息未发送；请检查或升级已安装的 mcode 版本。'},
   MINIMAX_MODELS_UNAVAILABLE: {reason:'minimax_models_unavailable',message:'MiniMax 启动会话时未加载到可用模型，请检查认证信息及执行节点的网络设置后重试。本轮消息未发送。'},
   CODEX_CONFIG_UNREADABLE: {reason:'codex_config_unreadable',message:'当前所选 Codex CLI 无法读取本地 Codex 配置，本轮消息未发送。常见原因是选中的 CLI 版本过旧，与现有 config.toml 不兼容；请切换到较新版本的 Codex CLI 或检查配置文件。'},
   CLI_PROTOCOL_UNSUPPORTED: {reason:'cli_protocol_unsupported',message:'当前所选 Codex CLI 版本过旧，不支持所需协议接口，本轮消息未发送；请切换到较新版本的 Codex CLI。'},
@@ -177,6 +194,7 @@ export function runtimeFailure(error: unknown, context: {
     ...(context.provider === 'dsh' && (code === 'BUSY' || code === 'DSH_HOME_BUSY')
       && typeof record.reason === 'string' && Object.hasOwn(busyReasons, record.reason)
       ? busyReasons[record.reason] : forkReason ? {reason: forkReason, message: forkReasons[forkReason]} : context.provider === 'minimax' && code && Object.hasOwn(minimaxCauses, code) ? minimaxCauses[code] : context.provider === 'zcode' && code && Object.hasOwn(zcodeCauses, code) ? zcodeCauses[code] : context.provider === 'grok' && code && Object.hasOwn(grokCauses, code) ? grokCauses[code] : code ? causes[code] : fallback[context.phase]),
+    ...(error instanceof AntigravityToolPolicyError ? { message: error.message } : {}),
     ...dsh,
   };
 }

@@ -38,6 +38,8 @@ import {
 } from './swarm-controls.ts';
 import { buildEmbeddedRedirectReasonMap, formatNativeToolRedirectMessage } from './native-tool-redirects.ts';
 
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
+
 export interface DshConfiguration {
   home: string;
   profile: string;
@@ -53,10 +55,14 @@ export const inject = ['tools', 'loader'];
 export function apply(ctx) {
   const tools = ctx.get('tools');
   const phases = new Map();
-  const activity = (sessionId, phase) => {
-    if (!sessionId || phases.get(String(sessionId)) === phase) return;
-    if (phases.size >= 64 && !phases.has(String(sessionId))) phases.delete(phases.keys().next().value);
-    phases.set(String(sessionId), phase);
+  const activity = (sessionId, attemptId, phase, progress = false) => {
+    if (!sessionId) return;
+    const id = String(sessionId);
+    const last = phases.get(id);
+    const now = performance.now();
+    if (last?.attemptId === attemptId && last?.phase === phase &&
+        (!progress || now - last.sent < 15000)) return;
+    phases.set(id, { attemptId, phase, sent: now });
     process.stdout.write(JSON.stringify({jsonrpc:'2.0',method:'crossnode/activity',params:{sessionId:String(sessionId),phase}}) + '\\n');
   };
   if (typeof tools?.guard !== 'function' || typeof tools.schemas !== 'function') {
@@ -84,19 +90,28 @@ export function apply(ctx) {
   // Current DSH stores the completed stream in assistant/message. Its live
   // frames are process-local and are not included in SDK session.event.
   ctx.on('agent/assistant-stream', ({ agent, frame }) => {
-    if (agent?.session && frame?.type === 'chunk' &&
-        (frame.chunk?.type === 'reasoning-delta' || (frame.chunk?.type === 'block-start' && frame.chunk.blockType === 'reasoning'))) {
-      activity(agent.session.id, 'thinking');
-      return;
-    }
-    if (agent?.session && frame?.type === 'chunk' && frame.chunk?.type === 'block-end' && frame.chunk.block?.type === 'reasoning') {
-      activity(agent.session.id, 'waiting_model');
-      return;
-    }
-    if (agent?.session && frame?.type === 'chunk' && frame.chunk?.type === 'text-delta') phases.set(String(agent.session.id), 'responding');
-    if (agent?.session && (frame?.type === 'start' || frame?.type === 'end')) activity(agent.session.id, 'waiting_model');
-    if (!agent?.session || !frame || (frame.type !== 'start' && frame.type !== 'end' &&
-        !(frame.type === 'chunk' && frame.chunk?.type === 'text-delta'))) return;
+    const id = agent?.session?.id;
+    if (!id || !frame) return;
+    const { type, attemptId, chunk } = frame;
+    if (type === 'chunk') {
+      // Only real deltas renew activity. No timer and no reasoning or arguments on stdout.
+      if (chunk?.type === 'reasoning-delta' || chunk?.type === 'tool-call-delta') {
+        const reasoning = chunk.type === 'reasoning-delta';
+        const delta = reasoning ? chunk.text : chunk.argumentsDelta;
+        if (typeof delta === 'string' && delta.length)
+          activity(id, attemptId, reasoning ? 'thinking' : 'responding', true);
+        return;
+      }
+      if (chunk?.type === 'block-start' && chunk.blockType === 'reasoning')
+        activity(id, attemptId, 'thinking');
+      if (chunk?.type === 'block-end' && chunk.block?.type === 'reasoning')
+        activity(id, attemptId, 'waiting_model');
+      if (chunk?.type !== 'text-delta' || typeof chunk.text !== 'string' || !chunk.text.length) return;
+      phases.set(String(id), { attemptId, phase: 'responding', sent: performance.now() });
+    } else if (type === 'start' || type === 'end') {
+      activity(id, attemptId, 'waiting_model');
+      if (type === 'end') phases.delete(String(id));
+    } else return;
     const safeFrame = { type: frame.type, attemptId: frame.attemptId, revision: frame.revision };
     if (frame.type === 'start') Object.assign(safeFrame, { turn: frame.turn, step: frame.step });
     if (frame.type === 'chunk') Object.assign(safeFrame, {
@@ -461,11 +476,11 @@ export async function prepareDshProfile(options: {
 }
 
 /** Public provider failures never repeat native response bodies, URLs or account data. */
-function safeDshProviderError(code: unknown): { code: string; message: string } {
+function safeDshProviderError(code: unknown, subcode?: unknown): { code: string; message: string; subcode?: string } {
   if(code==='DSH_COMMAND_FAILED') return {code:'DSH_COMMAND_FAILED',message:'DeepSeek 原生命令未能完成，请查看执行记录；原会话上下文仍保留。'};
   return code === 'RATE_LIMIT'
     ? { code: 'RATE_LIMIT', message: '当前模型服务达到用量或速率上限。可等待额度恢复，或选择其他可用模型继续；原会话上下文仍保留。' }
-    : { code: 'NATIVE_PROVIDER_FAILED', message: '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。' };
+    : { code: 'NATIVE_PROVIDER_FAILED', ...dshFailureCause(code === 'NATIVE_PROVIDER_FAILED' ? subcode : code), message: '模型服务未能完成本轮回复，原会话上下文仍保留，可以重试续聊。' };
 }
 
 export function normalizeDshEvent(message: Record<string, any>) {
@@ -494,7 +509,7 @@ export function normalizeDshEvent(message: Record<string, any>) {
       status: message.params?.status ?? 'unverified',
       native_session_id: message.params?.session_id ?? null,
       ...(message.params?.status === 'failed'
-        ? { error: safeDshProviderError(message.params?.error?.code) }
+        ? { error: safeDshProviderError(message.params?.error?.code, message.params?.error?.subcode) }
         : {}),
     };
   if (message.method === 'session.event' && message.params?.event?.type === 'assistant/message') {
@@ -588,7 +603,7 @@ export interface DshRuntime {
 interface DshTurnState {
   options: DshPromptOptions;
   outputImages: OutputImageCollector;
-  progress: Array<{ receipts?: string[]; terminal?: string; error?: {code: string; message: string}; sequence?: number }>;
+  progress: Array<{ receipts?: string[]; terminal?: string; error?: ReturnType<typeof safeDshProviderError>; sequence?: number }>;
   messageId?: string;
   goalExecution?: DshGoalExecution;
   anchorEmitted?: boolean;
@@ -1040,11 +1055,13 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
         });
         emitAnchor();
       }
-      if (active && event.type === 'turn/end') {
+      if (event.type === 'turn/end') {
         const reason = event.data?.reason?.kind;
-        if (typeof reason !== 'string') throw new Error('DSH terminal event lacks a reason.');
-        active.progress.push({ terminal: reason,
-          ...(reason === 'error' ? {error:safeDshProviderError(event.data?.reason?.error?.code)} : {}) });
+        if (active && typeof reason !== 'string') throw new Error('DSH terminal event lacks a reason.');
+        const error = reason === 'error' ? safeDshProviderError(event.data?.reason?.error?.code) : undefined;
+        if (active) active.progress.push({ terminal: reason, ...(error ? { error } : {}) });
+        // The native event is stored too. Do not leak the original provider body on that path.
+        if (error) event.data.reason = { kind: 'error', error };
       }
       if (active) trimProgress(active);
     }

@@ -137,7 +137,8 @@ export function mergeDashboardReading(previous: DashboardReading | undefined, in
   }
 
   let quota = incoming.quota;
-  if (!sourceChanged && !codexQuotaUnsupported(incoming)) {
+  if (!sourceChanged && !codexQuotaUnsupported(incoming) &&
+      !(incoming.provider === 'minimax' && incoming.quota.reason === 'unsupported_provider')) {
     const old = previous.quota, next = incoming.quota;
     const oldWindows = new Map(old.windows.map(window => [window.id, window]));
     let inherited = false;
@@ -167,7 +168,7 @@ export function mergeDashboardReading(previous: DashboardReading | undefined, in
     const now = Date.now();
     for (const window of oldWindows.values()) if (quotaValue(window)) {
       const reset = window.resets_at ? Date.parse(window.resets_at) : NaN;
-      if (freshNext && Number.isFinite(reset) && reset <= now) continue;
+      if (freshNext && (incoming.provider === 'minimax' || (Number.isFinite(reset) && reset <= now))) continue;
       windows.push({ ...window }); inherited = true;
     }
     quota = { ...next, windows,
@@ -368,7 +369,7 @@ export function quotaTemporarilyUnavailable(quota: DashboardSnapshot['quota']): 
 
 /**
  * Determines whether the quota section should be shown.
- * Hide unsupported providers, including older nodes without a quota reader.
+ * Unintegrated providers report `unsupported_provider` and must never render a quota section or error block.
  * Claude, DeepSeek (DSH), and Grok keep their quota surface while the next reading is pending.
  */
 export function shouldShowQuotaSection(input: {
@@ -378,13 +379,13 @@ export function shouldShowQuotaSection(input: {
 }): boolean {
   const { quota, provider, viewCount } = input;
   if (quota?.reason === 'unsupported_provider') return false;
+  if (provider === 'minimax' && (quota?.reason === 'auth_required' || quota?.reason === 'permission_required')) return true;
   const quotaTemporary = !!quota && (quotaTemporarilyUnavailable(quota) || quota.status === 'error');
   return (
     viewCount > 0 ||
     provider === 'claude' ||
     provider === 'dsh' ||
     provider === 'grok' ||
-    provider === 'minimax' ||
     quotaTemporary
   );
 }

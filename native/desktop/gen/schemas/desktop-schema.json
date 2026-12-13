@@ -303,6 +303,12 @@
           "markdownDescription": "Enables the set_browser_dock command without any pre-configured scope."
         },
         {
+          "description": "Enables the startup_phase command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-startup-phase",
+          "markdownDescription": "Enables the startup_phase command without any pre-configured scope."
+        },
+        {
           "description": "Enables the update_cancel command without any pre-configured scope.",
           "type": "string",
           "const": "allow-update-cancel",
@@ -463,6 +469,12 @@
           "type": "string",
           "const": "deny-set-browser-dock",
           "markdownDescription": "Denies the set_browser_dock command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the startup_phase command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-startup-phase",
+          "markdownDescription": "Denies the startup_phase command without any pre-configured scope."
         },
         {
           "description": "Denies the update_cancel command without any pre-configured scope.",

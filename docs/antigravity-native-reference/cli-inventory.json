@@ -814,6 +814,15 @@
       "observed_behavior": "Can arrive after the session/load response. Invoke an advertised command with session/prompt in the same session."
     },
     {
+      "id": "acp-method:session/set_config_option",
+      "kind": "acp-method",
+      "name": "session/set_config_option",
+      "source": "https://agentclientprotocol.com/protocol/v1/session-config-options",
+      "capability": "configOptions",
+      "reviewed_date": "2026-12-13",
+      "verification": "Simulated ACP mode selector and grouped select options. No live agy verification of these variants."
+    },
+    {
       "id": "acp-method:session/resume",
       "kind": "acp-method",
       "name": "session/resume",

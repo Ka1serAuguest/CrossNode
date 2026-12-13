@@ -26,6 +26,8 @@ mod win_frame;
 mod folder_drop;
 mod closing_handoff;
 mod single_instance;
+#[cfg(windows)]
+mod startup;
 #[cfg(any(windows, target_os = "macos"))]
 mod external_links;
 mod protected;
@@ -338,38 +340,68 @@ impl Drop for HostProcess {
 }
 #[cfg(windows)]
 fn main() {
-    let args: Vec<_> = std::env::args_os().collect();
-    let packaged = option_env!("CROSSNODE_PACKAGED") == Some("1");
     let mut log_path: Option<PathBuf> = None;
     if let Err(error) = run(&mut log_path) {
-        let display = format_startup_error_for_display(&error.to_string());
-        eprintln!("Crossnode desktop failed: {display}");
-        if let Some(log) = &log_path {
-            append_startup_failure_log(log, &display);
-        }
-        let no_dialog = std::env::var_os("CROSSNODE_NO_ERROR_DIALOG")
-            .is_some_and(|value| !value.is_empty() && value != "0");
-        if should_show_startup_dialog(&args, packaged, no_dialog) {
-            let message: Vec<u16> = format_startup_dialog_message(&display, log_path.as_deref())
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
-                    None,
-                    windows::core::PCWSTR(message.as_ptr()),
-                    windows::core::w!("Crossnode"),
-                    windows::Win32::UI::WindowsAndMessaging::MB_OK
-                        | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
-                );
-            }
-        }
+        report_startup_failure(&error.to_string(), log_path.as_deref());
         std::process::exit(1);
     }
+}
+
+#[cfg(windows)]
+fn report_startup_failure(error: &str, log_path: Option<&std::path::Path>) {
+    let args: Vec<_> = std::env::args_os().collect();
+    let packaged = option_env!("CROSSNODE_PACKAGED") == Some("1");
+    let display = format_startup_error_for_display(error);
+    eprintln!("Crossnode desktop failed: {display}");
+    if let Some(log) = log_path {
+        append_startup_failure_log(log, &display);
+    }
+    let no_dialog = std::env::var_os("CROSSNODE_NO_ERROR_DIALOG")
+        .is_some_and(|value| !value.is_empty() && value != "0");
+    if should_show_startup_dialog(&args, packaged, no_dialog) {
+        let message: Vec<u16> = format_startup_dialog_message(&display, log_path)
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                None,
+                windows::core::PCWSTR(message.as_ptr()),
+                windows::core::w!("Crossnode"),
+                windows::Win32::UI::WindowsAndMessaging::MB_OK
+                    | windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+type HostLaunch = Result<(tauri::Url, BufReader<std::process::ChildStdout>, u64), String>;
+
+#[cfg(windows)]
+fn fail_pending_launch(
+    app: tauri::AppHandle, state: Arc<HostProcess>, closing: Arc<AtomicBool>,
+    offset: u64, error: String,
+) {
+    if closing.swap(true, Ordering::AcqRel) { return; }
+    if let Some(window) = browser_dock::shell_window(&app, "main") {
+        let _ = window.hide();
+    }
+    std::thread::spawn(move || {
+        let message = match extract_host_error_summary(&state.log, offset) {
+            Some(summary) => format!("{error}\n{summary}"),
+            None => error,
+        };
+        report_startup_failure(&message, Some(&state.log));
+        state.stop();
+        app.exit(1);
+    });
 }
 #[cfg(windows)]
 fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let launch_started = Instant::now();
+    let args: Vec<_> = std::env::args_os().collect();
+    let shortcut_ms = startup::shortcut_offset(&args);
     // Node's entrypoint resolver rejects extended-length \\?\ paths on this runtime.
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let packaged = option_env!("CROSSNODE_PACKAGED") == Some("1");
@@ -393,7 +425,6 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
     };
     let smoke = std::env::args().any(|a| a == "--smoke");
     let native_test = std::env::args().any(|a| a == "--native-browser-test");
-    let args: Vec<_> = std::env::args_os().collect();
     let explicit_config = args
         .iter()
         .position(|a| a == "--config")
@@ -452,20 +483,15 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             .env_remove("NODE_INSPECT_RESUME_ON_START")
             .env_remove("V8_FLAGS");
     }
-    let _boot_handoff = if protected::is_protected() {
-        let handoff = protected::start_host_handoff(&root)?;
-        command
-            .arg("--no-flush-bytecode")
-            .env("CROSSNODE_BOOT_PORT", handoff.port.to_string())
-            .env("CROSSNODE_BOOT_NONCE", &handoff.nonce_hex)
+    // Node options must precede the script path. Defer starting the handoff
+    // clock until this process actually owns the launch.
+    if protected::is_protected() {
+        command.arg("--no-flush-bytecode")
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .env_remove("NODE_INSPECT_RESUME_ON_START")
             .env_remove("V8_FLAGS");
-        Some(handoff)
-    } else {
-        None
-    };
+    }
     command
         .arg(host_entry)
         .arg("--desktop")
@@ -495,25 +521,19 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         );
     }
     let wait_closing_started = Instant::now();
-    if !smoke && !native_test {
-        closing_handoff::wait_if_closing(&control_root);
-    }
     let single_instance_guard = if !smoke && !native_test {
         let scope = explicit_config.as_deref().unwrap_or(control_root.as_path());
-        match single_instance::acquire_or_activate(scope) {
-            single_instance::AcquireOutcome::Primary(guard) => Some(Arc::new(guard)),
-            single_instance::AcquireOutcome::ActivatedExisting => {
-                return Ok(());
+        // Only a live closing instance in this scope should delay relaunch.
+        match single_instance::acquire_for_launch(scope, Duration::from_secs(25)) {
+            single_instance::AcquireOutcome::Primary(guard) => {
+                closing_handoff::discard_stale_marker(&control_root);
+                Some(Arc::new(guard))
             }
+            single_instance::AcquireOutcome::ActivatedExisting => return Ok(()),
             single_instance::AcquireOutcome::ExistingClosing => {
-                closing_handoff::wait_if_closing(&control_root);
-                match single_instance::acquire_or_activate(scope) {
-                    single_instance::AcquireOutcome::Primary(guard) => Some(Arc::new(guard)),
-                    single_instance::AcquireOutcome::ActivatedExisting => return Ok(()),
-                    single_instance::AcquireOutcome::ExistingClosing
-                    | single_instance::AcquireOutcome::LockUnavailable => None,
-                }
+                return Err("上一个窗口仍在关闭，请稍后重新打开 Crossnode。".into());
             }
+            // Where IPC is unavailable, the exclusive Host lock remains authoritative.
             single_instance::AcquireOutcome::LockUnavailable => None,
         }
     } else {
@@ -559,6 +579,15 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             .append(true)
             .open(&log)?,
     );
+    let _boot_handoff = if protected::is_protected() {
+        let handoff = protected::start_host_handoff(&root)?;
+        command
+            .env("CROSSNODE_BOOT_PORT", handoff.port.to_string())
+            .env("CROSSNODE_BOOT_NONCE", &handoff.nonce_hex);
+        Some(handoff)
+    } else {
+        None
+    };
     let mut child = command.spawn()?;
     let host_spawn_ms = launch_started.elapsed().as_millis() as u64;
     let stdout = child.stdout.take().ok_or("Missing child stream")?;
@@ -583,11 +612,16 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
     });
     let setup_state = state.clone();
     let smoke_path = control_root.join("desktop-smoke.json");
-
+    let timing = startup::Startup::new(
+        launch_started, shortcut_ms, smoke || native_test || explicit_config.is_some(), state.log.clone(),
+    );
+    let startup_id = timing.id.clone();
+    let isolated = timing.isolated;
     let app = tauri::Builder::default()
+        .manage(timing)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke, browser_dock::desktop_snap_left_for_edge,
+        .invoke_handler(tauri::generate_handler![startup::startup_phase,updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke, browser_dock::desktop_snap_left_for_edge,
             embedded_browser::embedded_browser_ensure,
             embedded_browser::embedded_browser_set_bounds,
             embedded_browser::embedded_browser_set_visible,
@@ -626,10 +660,16 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         let load_origin = allowed_origin.clone();
         let stop_state = setup_state.clone();
         let smoke_started = AtomicBool::new(false);
+        let native_caption = Arc::new(AtomicBool::new(false));
+        let switch_caption = native_caption.clone();
+        let starting_script = include_str!("../starting.js").replace(
+            "__CROSSNODE_DARK__", if initial_bg == window_state::DARK_BG { "true" } else { "false" },
+        );
         let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::External("about:blank".parse()?))
             .title(if native_test {"Crossnode · 原生浏览器验收"}else if packaged{"Crossnode"}else{"Crossnode · 开发工作台"}).inner_size(1360.0, 720.0).min_inner_size(780.0, 640.0)
             .background_color(initial_bg)
             .data_directory(data_directory.clone()).visible(false)
+            .initialization_script(&starting_script)
             .initialization_script(browser_dock::bridge_script("main"))
             // WebView2's native handler otherwise consumes OS file drops before the
             // composer can receive HTML5 DataTransfer files (Explorer, WeChat, etc.).
@@ -649,6 +689,14 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 None => url.as_str() == "about:blank",
             })
             .on_page_load(move |webview, payload| {
+                if matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+                    && load_origin.get().is_some_and(|origin| payload.url().origin().ascii_serialization() == *origin)
+                    && switch_caption.swap(false, Ordering::AcqRel)
+                {
+                    if let Err(err) = win_frame::install(&webview) {
+                        eprintln!("win_frame install skipped: {err}");
+                    }
+                }
                 if smoke
                     && load_origin
                         .get()
@@ -663,7 +711,20 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                         let mut verified = Vec::new();
                         if let Some(window) = browser_dock::shell_window(&handle,"main") {
                             for (mode, theme) in [("dark", tauri::Theme::Dark), ("light", tauri::Theme::Light)] {
-                                let _ = window.eval(format!("document.documentElement.dataset.theme='{mode}'"));
+                                // The first React commit also applies the saved theme.
+                                // Drive the isolated smoke document after that commit.
+                                let _ = window.eval(r#"(() => {
+                                    const apply = () => {
+                                        if (!document.querySelector('#root .app:not(.boot-shell)')) return false;
+                                        document.documentElement.dataset.theme = '__THEME__';
+                                        return true;
+                                    };
+                                    if (apply()) return;
+                                    const observer = new MutationObserver(() => {
+                                        if (apply()) observer.disconnect();
+                                    });
+                                    observer.observe(document.body, {subtree: true, childList: true});
+                                })()"#.replace("__THEME__", mode));
                                 let start = Instant::now();
                                 while start.elapsed() < Duration::from_secs(4) {
                                     if window.theme().ok() == Some(theme) { verified.push(mode); break; }
@@ -683,152 +744,22 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 }
             }).build()?;
         let webview_built_ms = launch_started.elapsed().as_millis() as u64;
-        if let Err(err) = win_frame::install(&window) {
+        let ready = host_rx.try_recv().ok();
+        let early = !smoke && ready.is_none();
+        if early {
+            // Until the Owner page loads the system caption provides working
+            // drag, minimize and close controls, even if the Host is stalled.
+            native_caption.store(true, Ordering::Release);
+        } else if let Err(err) = win_frame::install(&window) {
             eprintln!("win_frame install skipped: {err}");
         }
         browser_dock::register_shell(app.handle(),&window);
         window_state::place(&window, monitor.as_ref(), saved_size)?;
-        let host_wait_started = Instant::now();
-        let (launch, host_output, host_ready_ms) = match host_rx
-            .recv_timeout(Duration::from_secs(60))
-            .map_err(|_| format!("Host startup timed out; inspect {log_hint}"))
-            .and_then(|res| res)
-        {
-            Ok(ready) => ready,
-            Err(err) => {
-                setup_state.stop();
-                let detailed = match extract_host_error_summary(&setup_state.log, host_log_offset) {
-                    Some(summary) => format!("{err}\n{summary}"),
-                    None => err,
-                };
-                return Err(detailed.into());
-            }
-        };
-        let host_wait_ms = host_wait_started.elapsed().as_millis() as u64;
-        let origin = launch.origin().ascii_serialization();
-        app.manage(browser_dock::BrowserDock::new(launch.clone(), data_directory.clone(), smoke));
-        app.manage(updater::Updates::new(origin.clone(),setup_state.clone(),input,control_root.clone()));
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-updates").local(false).webview("main")
-            .remote(format!("{origin}/*")).permission("allow-update-status").permission("allow-update-check")
-            .permission("allow-update-download").permission("allow-update-install").permission("allow-update-cancel").permission("allow-update-restart")
-            .permission("core:event:allow-listen").permission("core:event:allow-unlisten"))?;
-        // Only the generated local Owner origin and main window can use the shell's
-        // theme and resize corner. No filesystem, process or shell access is granted.
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-theme")
-            .local(false).webview("main").webview("browser-dock")
-            .remote(format!("{origin}/*"))
-            .permission("core:window:allow-set-theme"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-notification")
-            .local(false).webview("main")
-            .remote(format!("{origin}/*"))
-            .permission("notification:default")
-            .permission("core:window:allow-request-user-attention")
-            .permission("core:window:allow-set-title"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-resize")
-            .local(false).webview("main")
-            .remote(format!("{origin}/*"))
-            .permission("core:window:allow-is-maximized")
-            .permission("core:window:allow-is-fullscreen")
-            .permission("core:window:allow-is-resizable")
-            .permission("core:window:allow-start-resize-dragging")
-            .permission("core:window:allow-minimize")
-            .permission("core:window:allow-toggle-maximize")
-            .permission("core:window:allow-close")
-            .permission("core:window:allow-start-dragging"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-embedded-browser")
-            .local(false).webview("main").remote(format!("{origin}/*"))
-            .permission("allow-embedded-browser-ensure")
-            .permission("allow-embedded-browser-set-bounds")
-            .permission("allow-embedded-browser-set-visible")
-            .permission("allow-embedded-browser-navigate")
-            .permission("allow-embedded-browser-go-back")
-            .permission("allow-embedded-browser-go-forward")
-            .permission("allow-embedded-browser-reload")
-            .permission("allow-embedded-browser-stop")
-            .permission("allow-embedded-browser-close-popup")
-            .permission("allow-embedded-browser-close"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-dock")
-            .local(false).webview("main")
-            .remote(format!("{origin}/*"))
-            .permission("allow-set-browser-dock")
-            .permission("allow-get-browser-dock")
-            .permission("allow-desktop-snap-left-for-edge"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-edge-host")
-            .local(false).webview("main")
-            .remote(format!("{origin}/*"))
-            .permission("allow-edge-host-attach")
-            .permission("allow-edge-host-set-bounds")
-            .permission("allow-edge-host-set-visible")
-            .permission("allow-edge-host-focus")
-            .permission("allow-edge-host-detach")
-            .permission("allow-edge-host-close"))?;
-        app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-viewer")
-            .local(false).webview("browser-dock")
-            .remote(format!("{origin}/*"))
-            .permission("allow-close-browser-viewer"))?;
-        if smoke {
-            app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-smoke")
-                .local(false).webview("main")
-                .remote(format!("{origin}/*"))
-                .permission("allow-ack-browser-dock-smoke"))?;
-        }
-        // Dropped folders in the composer become path references; WebView2 knows their paths.
-        folder_drop::install(&window, origin.clone());
-        let _ = allowed_origin.set(origin);
-        browser_dock::watch_main(&window);
-        embedded_browser::watch_main(&window);
-        edge_host::watch_main(&window);
-        if !smoke {
-            win_frame::install_process_failed_recovery(
-                &window,
-                launch.clone(),
-                setup_state.log.clone(),
-            );
-        }
-        window.navigate(launch.clone())?;
-        if !smoke {
-            // Showing the normal bounds first lets Windows retain the restored
-            // size; maximizing a hidden window keeps its original builder size.
-            window.show()?;
-            if saved_size.is_some_and(|size| size.maximized) { window.maximize()?; }
-            window.set_focus()?;
-            win_frame::ensure_owner_focus(app.handle(), "main");
-            if wake_pending.swap(false, Ordering::AcqRel) {
-                win_frame::restore_and_focus(app.handle(), "main");
-            }
-        }
-        // Records actual native bounds and startup timings off the main thread
-        // so diagnostic disk writes never delay showing the window.
-        let window_shown_ms = launch_started.elapsed().as_millis() as u64;
-        let geometry = window_geometry(&window).ok().map(|g| g.to_string());
-        let diag_control_root = control_root.clone();
-        let diag_log = setup_state.log.clone();
-        std::thread::spawn(move || {
-            if let Some(body) = geometry {
-                let _ = std::fs::write(diag_control_root.join("desktop-window.json"), body);
-            }
-            if !smoke {
-                if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&diag_log) {
-                    let _ = writeln!(
-                        file,
-                        "{}",
-                        serde_json::json!({
-                            "lifecycle": "desktop_startup",
-                            "wait_closing_ms": wait_closing_ms,
-                            "host_spawn_ms": host_spawn_ms,
-                            "webview_built_ms": webview_built_ms,
-                            "host_ready_ms": host_ready_ms,
-                            "host_wait_ms": host_wait_ms,
-                            "window_shown_ms": window_shown_ms,
-                        })
-                    );
-                }
-            }
-        });
         let handle = app.handle().clone(); let close_state = setup_state.clone();
         let close_control_root = control_root.clone();
         let close_single_instance = setup_single_instance.clone();
-        let closing = AtomicBool::new(false);
+        let closing = Arc::new(AtomicBool::new(false));
+        let launch_closing = closing.clone();
         let last_maximized = Arc::new(AtomicBool::new(saved_size.is_some_and(|size| size.maximized)));
         let last_state = Arc::new(Mutex::new((
             window.is_maximized().unwrap_or_else(|_| saved_size.is_some_and(|size| size.maximized)),
@@ -889,6 +820,12 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 api.prevent_close();
                 if updater::blocks_close(&handle){return;}
                 if closing.swap(true, Ordering::AcqRel) { return; }
+                if !smoke && !native_test {
+                    if let Some(guard) = &close_single_instance {
+                        guard.mark_closing();
+                    }
+                    closing_handoff::mark_closing(&close_control_root);
+                }
                 let captured_size = if !smoke && !native_test {
                     browser_dock::shell_window(&handle,"main").map(|window| {
                         window_state::capture(&window, last_maximized.load(Ordering::Acquire))
@@ -901,12 +838,6 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 } else {
                     None
                 };
-                if !smoke && !native_test {
-                    if let Some(guard) = &close_single_instance {
-                        guard.mark_closing();
-                    }
-                    closing_handoff::mark_closing(&close_control_root);
-                }
                 if let Some(viewer) = browser_dock::shell_window(&handle,"browser-dock") {
                     let _ = viewer.eval("window.__crossnodeClosing=true;window.dispatchEvent(new Event('crossnode:closing'));");
                     let _ = viewer.hide();
@@ -937,7 +868,178 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 });
             }
         });
-        updater::watch_host_output(app.handle().clone(), host_output);
+        let show = {
+            let window = window.clone();
+            let handle = app.handle().clone();
+            move || -> tauri::Result<u64> {
+                // Showing the normal bounds first lets Windows retain the restored
+                // size; maximizing a hidden window keeps its original builder size.
+                window.show()?;
+                if saved_size.is_some_and(|size| size.maximized) { window.maximize()?; }
+                window.set_focus()?;
+                win_frame::ensure_owner_focus(&handle, "main");
+                if wake_pending.swap(false, Ordering::AcqRel) {
+                    win_frame::restore_and_focus(&handle, "main");
+                }
+                Ok(launch_started.elapsed().as_millis() as u64)
+            }
+        };
+        let host_wait_started = Instant::now();
+        let shown_early_ms = if early {
+            let _ = window.eval(starting_script);
+            Some(show()?)
+        } else {
+            None
+        };
+        let handle = app.handle().clone();
+        let fail_state = setup_state.clone();
+        let cancel = launch_closing.clone();
+        let complete = move |result: HostLaunch| {
+            if launch_closing.load(Ordering::Acquire) { return; }
+            let app = &handle;
+            let attach = || -> Result<(), Box<dyn std::error::Error>> {
+                let (launch, host_output, host_ready_ms) = result?;
+                let host_wait_ms = host_wait_started.elapsed().as_millis() as u64;
+                let origin = launch.origin().ascii_serialization();
+                app.manage(browser_dock::BrowserDock::new(launch.clone(), data_directory.clone(), smoke));
+                app.manage(updater::Updates::new(origin.clone(),setup_state.clone(),input,control_root.clone()));
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-updates").local(false).webview("main")
+                    .remote(format!("{origin}/*")).permission("allow-update-status").permission("allow-update-check")
+                    .permission("allow-update-download").permission("allow-update-install").permission("allow-update-cancel").permission("allow-update-restart")
+                    .permission("core:event:allow-listen").permission("core:event:allow-unlisten"))?;
+                // Only the generated local Owner origin and main window can use the shell's
+                // theme and resize corner. No filesystem, process or shell access is granted.
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-theme")
+                    .local(false).webview("main").webview("browser-dock")
+                    .remote(format!("{origin}/*"))
+                    .permission("core:window:allow-set-theme"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-notification")
+                    .local(false).webview("main")
+                    .remote(format!("{origin}/*"))
+                    .permission("allow-startup-phase")
+                    .permission("notification:default")
+                    .permission("core:window:allow-request-user-attention")
+                    .permission("core:window:allow-set-title"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-resize")
+                    .local(false).webview("main")
+                    .remote(format!("{origin}/*"))
+                    .permission("core:window:allow-is-maximized")
+                    .permission("core:window:allow-is-fullscreen")
+                    .permission("core:window:allow-is-resizable")
+                    .permission("core:window:allow-start-resize-dragging")
+                    .permission("core:window:allow-minimize")
+                    .permission("core:window:allow-toggle-maximize")
+                    .permission("core:window:allow-close")
+                    .permission("core:window:allow-start-dragging"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-embedded-browser")
+                    .local(false).webview("main").remote(format!("{origin}/*"))
+                    .permission("allow-embedded-browser-ensure")
+                    .permission("allow-embedded-browser-set-bounds")
+                    .permission("allow-embedded-browser-set-visible")
+                    .permission("allow-embedded-browser-navigate")
+                    .permission("allow-embedded-browser-go-back")
+                    .permission("allow-embedded-browser-go-forward")
+                    .permission("allow-embedded-browser-reload")
+                    .permission("allow-embedded-browser-stop")
+                    .permission("allow-embedded-browser-close-popup")
+                    .permission("allow-embedded-browser-close"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-dock")
+                    .local(false).webview("main")
+                    .remote(format!("{origin}/*"))
+                    .permission("allow-set-browser-dock")
+                    .permission("allow-get-browser-dock")
+                    .permission("allow-desktop-snap-left-for-edge"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-edge-host")
+                    .local(false).webview("main")
+                    .remote(format!("{origin}/*"))
+                    .permission("allow-edge-host-attach")
+                    .permission("allow-edge-host-set-bounds")
+                    .permission("allow-edge-host-set-visible")
+                    .permission("allow-edge-host-focus")
+                    .permission("allow-edge-host-detach")
+                    .permission("allow-edge-host-close"))?;
+                app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-viewer")
+                    .local(false).webview("browser-dock")
+                    .remote(format!("{origin}/*"))
+                    .permission("allow-close-browser-viewer"))?;
+                if smoke {
+                    app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-smoke")
+                        .local(false).webview("main")
+                        .remote(format!("{origin}/*"))
+                        .permission("allow-ack-browser-dock-smoke"))?;
+                }
+                // Dropped folders in the composer become path references; WebView2 knows their paths.
+                folder_drop::install(&window, origin.clone());
+                let _ = allowed_origin.set(origin);
+                browser_dock::watch_main(&window);
+                embedded_browser::watch_main(&window);
+                edge_host::watch_main(&window);
+                if !smoke {
+                    win_frame::install_process_failed_recovery(
+                        &window,
+                        launch.clone(),
+                        setup_state.log.clone(),
+                    );
+                }
+                window.navigate(launch.clone())?;
+                let navigation_ms = launch_started.elapsed().as_millis() as u64;
+                let window_shown_ms = match shown_early_ms {
+                    Some(ms) => ms, // Do not restore focus or size after user interaction.
+                    None if !smoke => show()?,
+                    None => navigation_ms,
+                };
+                let geometry = window_geometry(&window).ok().map(|g| g.to_string());
+                let diag_control_root = control_root.clone();
+                let diag_log = setup_state.log.clone();
+                std::thread::spawn(move || {
+                    if let Some(body) = geometry {
+                        let _ = std::fs::write(diag_control_root.join("desktop-window.json"), body);
+                    }
+                    if !smoke {
+                        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&diag_log) {
+                            let _ = writeln!(
+                                file,
+                                "{}",
+                                serde_json::json!({
+                                    "lifecycle": "desktop_startup",
+                                    "startup_id": startup_id,
+                                    "isolated": isolated,
+                                    "shortcut_offset_ms": shortcut_ms,
+                                    "shortcut_to_window_ms": shortcut_ms.map(|offset| offset + window_shown_ms),
+                                    "wait_closing_ms": wait_closing_ms,
+                                    "host_spawn_ms": host_spawn_ms,
+                                    "webview_built_ms": webview_built_ms,
+                                    "host_ready_ms": host_ready_ms,
+                                    "host_wait_ms": host_wait_ms,
+                                    "window_shown_ms": window_shown_ms,
+                                    "shown_before_host": early,
+                                    "navigation_ms": navigation_ms,
+                                })
+                            );
+                        }
+                    }
+                });
+                updater::watch_host_output(app.clone(), host_output);
+                Ok(())
+            };
+            if let Err(error) = attach() {
+                fail_pending_launch(handle, fail_state, launch_closing, host_log_offset, error.to_string());
+            }
+        };
+        if let Some(result) = ready {
+            complete(result);
+        } else {
+            // Returning from setup starts the UI message loop. Only the reader
+            // thread waits for Host startup. The actual handoff is UI-thread only.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let result = host_rx.recv_timeout(Duration::from_secs(60))
+                    .unwrap_or_else(|_| Err(format!("Host startup timed out; inspect {log_hint}")));
+                if !cancel.load(Ordering::Acquire) {
+                    let _ = handle.run_on_main_thread(move || complete(result));
+                }
+            });
+        }
         Ok(())
     }).build(tauri::generate_context!())?;
     app.run(move |_, event| {

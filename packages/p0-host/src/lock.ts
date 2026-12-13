@@ -1,12 +1,30 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fail } from '../../contracts/src/index.ts';
+import { CrossnodeError, fail } from '../../contracts/src/index.ts';
 import { windowsExecutorPath } from './windows-executor.ts';
 export interface HostLock {
   close: () => Promise<void>;
   lost?: Promise<void>;
 }
+/** After an unclean window exit, the old Host can still be draining its
+ * resources on stdin EOF. Retry only Windows sharing violations. Every attempt
+ * must acquire the same exclusive OS handle. Never unlink a live owner's lock. */
+export async function acquireDesktopLock(directory: string): Promise<HostLock> {
+  if (process.platform !== 'win32') return acquireHostLock(directory);
+  const deadline = performance.now() + 1800;
+  let delay = 40;
+  for (;;) {
+    try {
+      return await acquireHostLock(directory);
+    } catch (error) {
+      if (!(error instanceof CrossnodeError) || error.code !== 'BUSY' || performance.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, Math.min(delay, deadline - performance.now())));
+      delay = Math.min(delay * 2, 300);
+    }
+  }
+}
+
 export async function acquireHostLock(directory: string): Promise<HostLock> {
   const filename = path.join(directory, 'host.lock');
   if (process.platform !== 'win32') {

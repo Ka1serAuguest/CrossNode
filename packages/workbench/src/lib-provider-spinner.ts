@@ -37,8 +37,8 @@ export function resolveProviderSpinnerText(
 ): string {
   const phase = activity?.phase?.trim() ?? '';
   const english = resolveEnglishSpinnerLabel(activity);
-  // A silent runtime keeps its own wording: a verb would read as progress that is not there.
-  if (english && (!PLAYFUL_PHASES.has(phase) || english === 'Waiting for activity')) return english;
+  // Transport waits and inactivity notices are not evidence of reasoning.
+  if (english && (activity?.transport || !PLAYFUL_PHASES.has(phase) || english === 'Waiting for activity')) return english;
   let hash = 2166136261;
   for (let i = 0; i < seed.length; i++) {
     hash ^= seed.charCodeAt(i);

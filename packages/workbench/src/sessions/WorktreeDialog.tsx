@@ -1,3 +1,4 @@
+import { WrapRegion } from '../ui-word-wrap.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { t as tr, useLocale } from '../lib-i18n.ts';
 import { mutate, newId, read, toApiError, type Data } from '../lib-api.ts';
@@ -14,8 +15,8 @@ function DiffPreview({ text }: { text: string }) {
   useLocale();
   const rows = text.split('\n');
   return (
-    <pre
-      className="mono"
+    <WrapRegion><pre tabIndex={0}
+      className="mono worktree-diff-pre"
       style={{
         margin: 0,
         padding: 10,
@@ -23,7 +24,6 @@ function DiffPreview({ text }: { text: string }) {
         border: '1px solid var(--line)',
         background: 'var(--paper-2)',
         fontSize: 12,
-        overflowX: 'auto',
         maxHeight: 280,
       }}
     >
@@ -42,7 +42,7 @@ function DiffPreview({ text }: { text: string }) {
           </div>
         );
       })}
-    </pre>
+    </pre></WrapRegion>
   );
 }
 

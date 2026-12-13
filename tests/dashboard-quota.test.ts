@@ -19,6 +19,38 @@ const base=():DashboardSnapshot=>({schema_version:1,project_id:'p',conversation_
   quota:{status:'unavailable',windows:[],reason:'not_reported',observed_at:null,stale:false,shared:false}});
 const result=(now:number,percent=12):QuotaReaderResult=>({update:{version:1,provider:'dsh',observed_at:new Date(now).toISOString(),quota:{status:'available',provider_label:'Fixture',windows:[{id:'5h',unit:'percent',used_percent:percent,window_minutes:300}]}},source:'fixture',model_called:false});
 
+test('M Plan refresh retains failures but clears obsolete windows and removed plan credentials', async t => {
+  const db = new DatabaseSync(':memory:');
+  let now = Date.now();
+  const agent = catalogProfileSchema.parse({ id:'mini', name:'Mini', provider:'minimax', node_id:'local' });
+  const view = { ...base(), provider: 'minimax' as const, agent_profile_id: 'mini' };
+  let quota: QuotaReaderResult['update']['quota'] = {
+    status:'available', account_key: 'a', windows: [
+      {id:'five_hour', unit:'percent', used_percent:25, window_minutes:300},
+      {id:'weekly', unit:'percent', used_percent:80, window_minutes:10080},
+    ],
+  };
+  const service = new DashboardQuotas(db, {} as Nodes, async () => ({
+    source:'minimax_plan', model_called:false,
+    update:{version:1, provider:'minimax', observed_at:new Date(now).toISOString(), quota},
+  }), () => now);
+  t.after(async () => { await service.close(); db.close(); });
+  const read = () => { now += 6000; return service.get(agent,view,true); };
+  assert.equal((await read()).quota.windows.length, 2);
+  quota = {status:'error',account_key:'a',reason:'read_failed',windows:[]};
+  const retained = await read();
+  assert.equal(retained.quota.stale, true);
+  assert.equal(retained.quota.windows.length, 2);
+  quota = {status:'available',account_key:'a',windows:[{id:'weekly',unit:'percent',used_percent:81,window_minutes:10080}]};
+  assert.deepEqual((await read()).quota.windows.map(w=>w.id), ['weekly']);
+  quota = {status:'error',account_key:'b',reason:'read_failed',windows:[]};
+  assert.equal((await read()).quota.windows.length, 0);
+  quota = {status:'available',account_key:'b',windows:[{id:'weekly',unit:'percent',used_percent:8,window_minutes:10080}]};
+  assert.equal((await read()).quota.windows.length, 1);
+  quota = {status:'unavailable',reason:'unsupported_provider',windows:[]};
+  assert.equal((await read()).quota.windows.length, 0);
+});
+
 function nativeBase(db: DatabaseSync, source = profile, now = Date.now()) {
   db.exec('CREATE TABLE IF NOT EXISTS agent_sessions(id TEXT PRIMARY KEY,provider TEXT,node_id TEXT,agent_profile_json TEXT)');
   const { provider, node_id, executable, executable_args, native_config, model_provider, environment_keys, dsh } = source;

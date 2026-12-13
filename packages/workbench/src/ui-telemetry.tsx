@@ -1,7 +1,7 @@
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useEffect, useRef, useState } from 'react';
 import { read, toApiError, type ApiError, type Data } from './lib-api.ts';
-import { useFeature } from './lib-caps.ts';
+import { reloadCapabilities, useFeature } from './lib-caps.ts';
 import { capacity, clockSeconds, duration, percent } from './lib-format.ts';
 import { useNow } from './lib-hooks.ts';
 import { FIXTURE_DENIED, errorHint, telemetryReason, telemetryWarning, type Tone } from './lib-labels.ts';
@@ -188,7 +188,9 @@ export function NodeTelemetryPanel({ node, onConnect }: { node: NodeRecord; onCo
           <Pill tone="muted">{agentT("不可用", "Unavailable")}</Pill>
         </div>
         <span className="tele-note">
-          {feature.flag === false
+          {feature.error
+            ? <Button small icon="refresh" onClick={() => void reloadCapabilities()}>{agentT("重新读取后端能力", "Retry capability check")}</Button>
+            : feature.flag === false
             ? agentT("后端声明不支持节点硬件监控。", "The backend does not support node hardware monitoring.")
             : agentT("运行中的后端没有声明 node_hardware_telemetry：源码已同步但旧进程未载入，需要重启 Owner 后端。", "Restart the backend to enable hardware telemetry.")}
         </span>

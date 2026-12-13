@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { acpSelectChoices, acpSelectIncludes } from './acp-config-options.ts';
+import { isDeepStrictEqual } from 'node:util';
 import { StringDecoder } from 'node:string_decoder';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -17,6 +19,7 @@ import {
 } from './native-interjection.ts';
 import { normalizeNativeQuestions, nativeAnswerValues, type NativeUserInputHandler } from './native-user-input.ts';
 import { classifyAntigravityText, readAntigravityServerLog } from './antigravity-diagnostics.ts';
+import { antigravityStartupMessages, AntigravityToolPolicyError } from './runtime-failure.ts';
 import { hasExplicitProxy, resolveAntigravityProxy, type ProxyDependencies } from './antigravity-proxy.ts';
 import { AntigravityDashboardCollector } from './dashboard-antigravity.ts';
 import { OutputImageCollector } from './output-images.ts';
@@ -26,10 +29,11 @@ import {
   normalizeAntigravitySubagentPolicy,
   prepareAntigravityCrossnodeHook,
   prepareAntigravityPrewarmHook,
+  createAntigravityToolObserver,
   writeAntigravitySubagentPolicy,
   type AntigravitySubagentWaitOutcome,
 } from './antigravity-subagents.ts';
-import type { AntigravitySubagentPolicy } from './profile.ts';
+import { defaultAntigravityAppDataDir, type AntigravitySubagentPolicy } from './profile.ts';
 import type { SeededSubagent } from '../../contracts/src/native-subagents.ts';
 import {
   ANTIGRAVITY_ALLOWED_INTERACTIVE_WORKFLOW_COMMANDS,
@@ -59,12 +63,47 @@ const COMPACT_COMMAND_WAIT_MS = 1500;
 /** Bounded, control-free diagnostic label. Never used for rawInput, which can carry file contents or secrets. */
 const label = (value: unknown) => typeof value === 'string' && value ? value.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200) : null;
 type Approval = (request: NativeApprovalRequest, signal: AbortSignal) => Promise<NativeApprovalDecision>;
-/** ACP server lines whose wire behaviour Crossnode has verified (1.4.x, 1.5.x). */
-export const isVerifiedAntigravityAcpVersion = (value: unknown): value is string =>
-  typeof value === 'string' && /^1\.[45]\.\d{1,4}$/.test(value);
-/** ACP 1.5.x natively steers an active turn when a concurrent `session/prompt` arrives. */
-export const isAntigravitySteeringVersion = (value: unknown): value is string =>
-  typeof value === 'string' && /^1\.5\.\d{1,4}$/.test(value);
+export type AntigravityVersionStatus = 'verified' | 'unverified_newer' | 'too_old';
+
+/** SemVer build metadata has no precedence. A prerelease precedes its exact release. */
+function antigravityRelease(value: unknown) {
+  if (typeof value !== 'string') return;
+  const parts = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*))?(?:\+[\da-zA-Z-]+(?:\.[\da-zA-Z-]+)*)?$/.exec(value);
+  if (!parts || parts[4]?.split('.').some(part => /^0\d+$/.test(part))) return;
+  const [major, minor, patch] = parts.slice(1, 4).map(Number);
+  const atLeast = (requiredMinor: number) => major > 1 ||
+    (major === 1 && (minor > requiredMinor || (minor === requiredMinor && (patch > 0 || !parts[4]))));
+  if (!atLeast(4)) return;
+  return {
+    version: value,
+    status: major === 1 && minor <= 5 ? 'verified' : 'unverified_newer',
+    supportsSteering: atLeast(5),
+  } as const;
+}
+
+export function classifyAntigravityAcpVersion(value: unknown): AntigravityVersionStatus {
+  return antigravityRelease(value)?.status ?? 'too_old';
+}
+
+export function inspectAntigravityAgent(info: unknown) {
+  if (!record(info) || info.name !== 'Antigravity ACP Server')
+    return { error: 'ANTIGRAVITY_AGENT_MISMATCH' } as const;
+  const release = antigravityRelease(info.version);
+  if (!release) return { error: 'ANTIGRAVITY_VERSION_TOO_OLD' } as const;
+  return release;
+}
+
+/** Try concurrent session/prompt from 1.5.0 onward. A live -32601 takes precedence. */
+export function isAntigravitySteeringVersion(value: unknown): value is string {
+  return antigravityRelease(value)?.supportsSteering === true;
+}
+/** A missing semantic category can be identified by the native selector ID. */
+export function antigravitySelectOption(configOptions: unknown, category: string): ObjectValue | undefined {
+  if (!Array.isArray(configOptions)) return undefined;
+  return configOptions.find(row => record(row) && row.type === 'select' &&
+    (row.category === category || (row.category == null && row.id === category)));
+}
+
 export interface AntigravityMcpServer {
   name: string; command: string; args: string[]; env: Array<{ name: string; value: string }>;
 }
@@ -154,25 +193,10 @@ export const MIGRATABLE_LEGACY_POLICIES = [
   },
 ] as const;
 
-function canonicalPolicyJson(value: unknown): string {
-  if (Array.isArray(value)) return '[' + value.map(canonicalPolicyJson).join(',') + ']';
-  if (record(value)) {
-    return (
-      '{' +
-      Object.keys(value)
-        .sort()
-        .map(key => JSON.stringify(key) + ':' + canonicalPolicyJson(value[key]))
-        .join(',') +
-      '}'
-    );
-  }
-  return JSON.stringify(value);
-}
-
 /** Crossnode owns only this app namespace. Existing unrelated settings are never replaced. */
 export async function prepareAntigravityCrossnodePolicy(options: Pick<AntigravityRuntimeOptions, 'nativeConfig' | 'env'>) {
   const native = options.nativeConfig;
-  const app = native?.app_data_dir ?? 'crossnode';
+  const app = native?.app_data_dir ?? defaultAntigravityAppDataDir;
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(app) || app === '.' || app === '..')
     throw error('INVALID_CONFIG', 'Antigravity requires a single app namespace.');
   const home = process.platform === 'win32'
@@ -190,8 +214,6 @@ export async function prepareAntigravityCrossnodePolicy(options: Pick<Antigravit
   // isolation is enforced fail-closed by Crossnode's PreToolUse hook (<cwd>/.agents/hooks.json).
   const policy = { toolPermission: 'always-proceed', allowNonWorkspaceAccess: true,
     permissions: { deny: ['write_file(*)', 'command(*)', 'unsandboxed(*)'] } };
-  const targetCanonical = canonicalPolicyJson(policy);
-  const migratableCanonical = new Set(MIGRATABLE_LEGACY_POLICIES.map(canonicalPolicyJson));
   try { await fs.writeFile(file, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600, flag: 'wx' }); }
   catch (cause) {
     if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause;
@@ -200,16 +222,30 @@ export async function prepareAntigravityCrossnodePolicy(options: Pick<Antigravit
       throw error('INVALID_CONFIG', 'Antigravity app settings are not an owned regular file.');
     let existing: unknown;
     try { existing = JSON.parse(await fs.readFile(file, 'utf8')); } catch { throw error('INVALID_CONFIG', 'Antigravity app settings are invalid.'); }
-    const serialized = canonicalPolicyJson(existing);
-    if (migratableCanonical.has(serialized)) {
+    if (MIGRATABLE_LEGACY_POLICIES.some(legacy => isDeepStrictEqual(existing, legacy))) {
       // Seamless migration of Crossnode's own prior policies only; foreign configs still conflict.
       await fs.writeFile(file, JSON.stringify(policy, null, 2) + '\n', { mode: 0o600 });
-    } else if (serialized !== targetCanonical) {
+    } else if (!isDeepStrictEqual(existing, policy)) {
       throw error('ANTIGRAVITY_POLICY_CONFLICT', 'Existing Antigravity app settings differ from the Crossnode tool policy; they were not changed.');
     }
   }
   return { geminiDir: gemini, appDataDir: app, settingsFile: file };
 }
+
+function hookOptions(options: AntigravityRuntimeOptions, policy: NonNullable<AntigravityRuntimeOptions['preparedPolicy']>,
+  subagentPolicy = options.subagentPolicy) {
+  return {
+    webSearch: options.webSearch ?? 'disabled',
+    subagentPolicy: options.swarm?.role === 'worker' ? 'off' as const : subagentPolicy,
+    mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
+    brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
+    stagedMediaDir: antigravityStagedMediaDir(options.cwd),
+    // A reused workspace cannot authorize the prior session before ACP returns the new ID.
+    allowedSessionIds: [],
+    swarm: options.swarm,
+  };
+}
+
 export interface AntigravityRuntime {
   readonly alive: boolean;
   readonly sessionId: string | undefined;
@@ -717,6 +753,7 @@ async function startAntigravityProcess(
   let wakeCommandWait: (() => void) | undefined;
   let replaying = false;
   let initializing = true;
+  let unverifiedVersion: string | undefined;
   let supportsSteering = false;
   let steeringUnsupported = false;
   const interjections = new Map<string, { text: string; result: Promise<NativeInterjectionResult> }>();
@@ -736,6 +773,8 @@ async function startAntigravityProcess(
   };
   type Turn = { options: AntigravityRuntimePrompt; abort: AbortController; done: Promise<AntigravityRuntimeResult>;
     kind: 'prompt' | 'compact';
+    toolBypassed?: ReturnType<typeof createAntigravityToolObserver>;
+    policyError?: AntigravityToolPolicyError;
     cancelling: boolean; nativeInputId: string; flight?: PromptFlight; steeredIds: string[]; steerChain: Promise<void>;
     blockedTools: string[]; toolNames: Map<string, string | null>;
     askInputs: Map<string, unknown>; pendingQuestion?: PendingQuestion; stopQuestionWait?: () => void;
@@ -844,7 +883,7 @@ async function startAntigravityProcess(
     }
   };
   const currentModel = () => {
-    const option = Array.isArray(session.configOptions) ? session.configOptions.find(row => record(row) && row.category === 'model') : undefined;
+    const option = antigravitySelectOption(session.configOptions, 'model');
     return record(option) && id(option.currentValue) ? option.currentValue : options.model;
   };
   let dashboard = options.dashboard ? new AntigravityDashboardCollector(options.dashboard, currentModel) : undefined;
@@ -882,6 +921,13 @@ async function startAntigravityProcess(
     });
   };
   // Owned bridge servers as ACP exposes their tools: mcp_<server>_<tool>.
+  let ownedServers: string[] = [];
+  const observeTools = () => unverifiedVersion
+    ? createAntigravityToolObserver(ownedServers, {
+        ...hookOptions(options, policy, activeSubagentPolicy),
+        get allowedSessionIds() { return subagents?.getAllowedSessionIds() ?? (sessionId ? [sessionId] : []); },
+      })
+    : undefined;
   let bridgePrefixes = (precomputed.mcpServers ?? []).map(server => 'mcp_' + server.name.replace(/[^A-Za-z0-9_]/g, '_') + '_');
   const bridgeToolName = (value: unknown): value is string => typeof value === 'string' &&
     bridgePrefixes.some(prefix => value.startsWith(prefix) && /^[A-Za-z0-9_-]{1,128}$/.test(value.slice(prefix.length)));
@@ -969,14 +1015,22 @@ async function startAntigravityProcess(
       if (value.method === 'session/update') {
         if (!record(value.params) || !id(value.params.sessionId) || !record(value.params.update))
           throw error('ACP_PROTOCOL_ERROR', 'Invalid ACP session update.');
-        if (sessionId && value.params.sessionId !== sessionId) {
-          if (subagents?.isKnownChildSession(value.params.sessionId)) {
-            if (active && !replaying) subagents.observeAcpChildUpdate(value.params.sessionId, value.params.update);
-            return;
-          }
-          throw error('NATIVE_SESSION_MISMATCH', 'Antigravity update belongs to another native context.');
-        }
         const update = value.params.update;
+        const childUpdate = sessionId && value.params.sessionId !== sessionId;
+        if (childUpdate && !subagents?.isKnownChildSession(value.params.sessionId))
+          throw error('NATIVE_SESSION_MISMATCH', 'Antigravity update belongs to another native context.');
+        if (active && !replaying && unverifiedVersion && active.toolBypassed?.(value.params.sessionId, update)) {
+          // Cancel before closing stdin. Reject even if the server ignores cancel or already sent end_turn.
+          active.policyError = new AntigravityToolPolicyError(unverifiedVersion);
+          notifyCancel();
+          finishPending(active.policyError);
+          void close().catch(() => {});
+          return;
+        }
+        if (childUpdate) {
+          if (active && !replaying) subagents?.observeAcpChildUpdate(value.params.sessionId, update);
+          return;
+        }
         if (active && !replaying && update.sessionUpdate === 'subagent_update') {
           subagents?.observeAcpSubagentUpdate(update);
           return;
@@ -1147,6 +1201,7 @@ async function startAntigravityProcess(
         if (end < 0) break;
         const line = fragments.join('').trim(); fragments = []; fragmentBytes = 0;
         if (line) receive(JSON.parse(line));
+        if (active?.policyError) return;
         start = end + 1;
       }
     } catch (cause) {
@@ -1211,6 +1266,24 @@ async function startAntigravityProcess(
     signal.addEventListener('abort', finish, { once: true });
   });
 
+  const applyConfigOption = async (option: ObjectValue, value: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const result = await request('session/set_config_option', { sessionId, configId: option.id, value });
+    if (record(result) && Array.isArray(result.configOptions)) session.configOptions = result.configOptions;
+    else option.currentValue = value;
+    signal.throwIfAborted();
+  };
+
+  // Keep the verified legacy wire path. Newer ACP servers can expose only a mode selector.
+  const modeControl = (wanted: 'default' | 'plan') => {
+    const modes = session.modes;
+    const option = antigravitySelectOption(session.configOptions, 'mode');
+    if (record(modes) && Array.isArray(modes.availableModes) && (!option || !unverifiedVersion)) {
+      return modes.availableModes.some(mode => record(mode) && mode.id === wanted) ? { modes } : undefined;
+    }
+    return option && id(option.id) && acpSelectIncludes(option, wanted) ? { option } : undefined;
+  };
+
   const configure = async (
     settings: { model?: string; reasoningEffort?: string; subagentPolicy?: AntigravitySubagentPolicy },
     signal: AbortSignal,
@@ -1219,22 +1292,12 @@ async function startAntigravityProcess(
     if (active || preparingPrompt || configuring || poisoned || closed) return false;
     configuring = true;
     try {
-      const selectCategory = (category: string) =>
-        Array.isArray(session.configOptions)
-          ? session.configOptions.find(row => record(row) && row.category === category && row.type === 'select')
-          : undefined;
+      const selectCategory = (category: string) => antigravitySelectOption(session.configOptions, category);
       const advertised = (category: string, value: string) => {
         const option = selectCategory(category);
-        return record(option) && id(option.id) && Array.isArray(option.options) &&
-          option.options.some(row => record(row) && row.value === value) ? option : undefined;
+        return option && id(option.id) && acpSelectIncludes(option, value) ? option : undefined;
       };
-      const applyOption = async (option: ObjectValue, value: string) => {
-        signal.throwIfAborted();
-        const result = await request('session/set_config_option', { sessionId, configId: option.id, value });
-        if (record(result) && Array.isArray(result.configOptions)) session.configOptions = result.configOptions;
-        else option.currentValue = value;
-        signal.throwIfAborted();
-      };
+      const applyOption = (option: ObjectValue, value: string) => applyConfigOption(option, value, signal);
       // Thought levels are model-specific (e.g. `xhigh` exists only for some
       // models), so the level is checked against the options ACP reports after
       // the model switch, never against the previous model's list.
@@ -1302,10 +1365,11 @@ async function startAntigravityProcess(
     options.progress?.('initializing_agent');
     const init = await request('initialize', { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'crossnode', version: '0.1.0' } });
     if (!record(init) || init.protocolVersion !== 1 || !record(init.agentCapabilities)) throw error('ACP_PROTOCOL_UNSUPPORTED', 'Antigravity did not negotiate ACP v1.');
-    if (!record(init.agentInfo) || init.agentInfo.name !== 'Antigravity ACP Server' || !isVerifiedAntigravityAcpVersion(init.agentInfo.version))
-      throw error('ANTIGRAVITY_VERSION_UNVERIFIED', 'Crossnode has verified Antigravity ACP 1.4.x and 1.5.x only; the selected executable was not changed or upgraded.');
+    const agent = inspectAntigravityAgent(init.agentInfo);
+    if ('error' in agent) throw error(agent.error, antigravityStartupMessages[agent.error]);
     initialized = init;
-    supportsSteering = isAntigravitySteeringVersion(init.agentInfo.version);
+    supportsSteering = agent.supportsSteering;
+    if (agent.status === 'unverified_newer') unverifiedVersion = agent.version;
     options.signal?.throwIfAborted();
   } catch (cause) {
     initializing = false;
@@ -1354,7 +1418,7 @@ async function startAntigravityProcess(
     get capabilities() {
       return {
         compact: hasCompact(),
-        plan: record(session.modes) && Array.isArray(session.modes.availableModes) && session.modes.availableModes.some(mode => record(mode) && mode.id === 'plan'),
+        plan: !!modeControl('plan'),
       };
     },
     get interjectionCapability(): NativeInterjectionCapability {
@@ -1588,12 +1652,18 @@ async function startAntigravityProcess(
       if (!['default', 'plan', 'read_only', 'full_access'].includes(selectedPermission))
         throw error('SESSION_CONTROL_UNSUPPORTED', 'Antigravity native auto-approval modes are not enabled in Crossnode.');
       const wantedMode = input.mode === 'plan' || selectedPermission === 'plan' ? 'plan' : 'default';
-      if (!record(session.modes) || !Array.isArray(session.modes.availableModes) ||
-        !session.modes.availableModes.some(mode => record(mode) && mode.id === wantedMode))
+      const control = modeControl(wantedMode);
+      if (!control)
         throw error('SESSION_CONTROL_UNSUPPORTED', 'Antigravity did not advertise the selected permission mode.');
-      if (session.modes.currentModeId !== wantedMode) {
+      if (control.option) {
+        if (control.option.currentValue !== wantedMode) {
+          await applyConfigOption(control.option, wantedMode, input.signal);
+          if (antigravitySelectOption(session.configOptions, 'mode')?.currentValue !== wantedMode)
+            throw error('SESSION_CONTROL_UNSUPPORTED', 'Antigravity did not confirm the selected mode.');
+        }
+      } else if (control.modes.currentModeId !== wantedMode) {
         await request('session/set_mode', { sessionId, modeId: wantedMode });
-        session.modes.currentModeId = wantedMode;
+        control.modes.currentModeId = wantedMode;
       }
       input.signal.throwIfAborted();
       const prompt: unknown[] = splitAntigravitySlashPrompt(input.prompt);
@@ -1617,7 +1687,7 @@ async function startAntigravityProcess(
       const turnNow = Date.now();
       const turn: Turn = { options: input, abort: new AbortController(), done, kind: 'prompt', cancelling: false,
         nativeInputId: '', steeredIds: [], steerChain: Promise.resolve(), blockedTools: [],
-        toolNames: new Map(), askInputs: new Map(), imageCalls: [], outputImages, startedAt: turnNow,
+        toolBypassed: observeTools(), toolNames: new Map(), askInputs: new Map(), imageCalls: [], outputImages, startedAt: turnNow,
         subagentPolicy: activeSubagentPolicy, toolCallIds: new Set(), inFlightToolCallIds: new Set(),
         maxConcurrentTools: 0, invokeSubagentCallIds: new Set(),
         openToolCallIds: new Set(), responseChunksSinceWork: 0, streamedHead: '', streamedTail: '',
@@ -1735,7 +1805,7 @@ async function startAntigravityProcess(
         }, options.interruptTimeoutMs ?? 5000);
       };
       input.signal.addEventListener('abort', abort, { once: true });
-      lifecycle('session_started');
+      lifecycle('session_started', unverifiedVersion ? { version: unverifiedVersion, version_verified: false } : {});
       if (pendingCommandsEmit) { lifecycle('available_commands', { commands: pendingCommandsEmit }); pendingCommandsEmit = undefined; }
       if (lateSessionInfo) { emit({ ...lateSessionInfo, crossnode: { provider: 'antigravity', replay: false } }); lateSessionInfo = undefined; }
       dashboard?.beginTurn(sessionId);
@@ -1765,6 +1835,7 @@ async function startAntigravityProcess(
           try {
             for (;;) {
               const flightResponse = await awaitFlightWithStallWatchdog(currentFlight);
+              if (turn.policyError) throw turn.policyError;
               currentFlight.settled = true;
               if (currentFlight.pendingSteer) {
                 const nextFlight = currentFlight.pendingSteer;
@@ -1883,6 +1954,7 @@ async function startAntigravityProcess(
           subagentWaitOutcome,
         );
         await outputImages.finish(status === 'unverified' ? 'failed' : status);
+        if (turn.policyError) throw turn.policyError;
         lifecycle('turn_finished', {
           status,
           stopReason: result.stopReason,
@@ -1943,7 +2015,7 @@ async function startAntigravityProcess(
         const turn: Turn = {
           options: { prompt: commandText, signal: input.signal, emit: input.emit, onSubmissionStarted: input.onSubmissionStarted },
           abort: new AbortController(), done, kind: 'compact', cancelling: false, nativeInputId: '', steeredIds: [], steerChain: Promise.resolve(), blockedTools: [],
-          toolNames: new Map(), askInputs: new Map(), imageCalls: [], outputImages, startedAt: compactNow,
+          toolBypassed: observeTools(), toolNames: new Map(), askInputs: new Map(), imageCalls: [], outputImages, startedAt: compactNow,
           subagentPolicy: activeSubagentPolicy, toolCallIds: new Set(), inFlightToolCallIds: new Set(),
           maxConcurrentTools: 0, invokeSubagentCallIds: new Set(),
           openToolCallIds: new Set(), responseChunksSinceWork: 0, streamedHead: '', streamedTail: '',
@@ -1960,7 +2032,7 @@ async function startAntigravityProcess(
           }, options.interruptTimeoutMs ?? 5000);
         };
         input.signal.addEventListener('abort', abort, { once: true });
-        lifecycle('session_started');
+        lifecycle('session_started', unverifiedVersion ? { version: unverifiedVersion, version_verified: false } : {});
         if (pendingCommandsEmit) { lifecycle('available_commands', { commands: pendingCommandsEmit }); pendingCommandsEmit = undefined; }
         dashboard?.beginTurn(sessionId);
         try {
@@ -1970,6 +2042,7 @@ async function startAntigravityProcess(
             input.onSubmissionStarted?.();
             lifecycle('turn_started', { nativeInputId: turn.nativeInputId, control: 'compact' });
           });
+          if (turn.policyError) throw turn.policyError;
           if (!record(response) || !id(response.stopReason))
             throw error('ACP_PROTOCOL_ERROR', 'Antigravity omitted the prompt stop reason.');
           const status = response.stopReason === 'end_turn' ? 'completed' : response.stopReason === 'cancelled' ? 'cancelled' : 'unverified';
@@ -2038,16 +2111,10 @@ async function startAntigravityProcess(
           cwd: options.cwd,
           ownedServerNames,
         });
-        await prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, {
-          webSearch: options.webSearch ?? 'disabled',
-          subagentPolicy: options.swarm?.role === 'worker' ? 'off' : options.subagentPolicy,
-          mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
-          brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
-          stagedMediaDir: antigravityStagedMediaDir(options.cwd),
-          ...(options.swarm ? { swarm: options.swarm } : {}),
-        });
+        await prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy));
       }
-      bridgePrefixes = activeMcpServers.map(server => 'mcp_' + server.name.replace(/[^A-Za-z0-9_]/g, '_') + '_');
+      ownedServers = activeMcpServers.map(server => server.name);
+      bridgePrefixes = ownedServers.map(name => 'mcp_' + name.replace(/[^A-Za-z0-9_]/g, '_') + '_');
       options.signal?.throwIfAborted();
 
       const agentCapabilities = initialized.agentCapabilities as ObjectValue;
@@ -2099,13 +2166,9 @@ async function startAntigravityProcess(
       } else if (Array.isArray(session.availableCommands)) {
         availableCommands = extractAntigravityAvailableCommands(session.availableCommands);
       }
-      const startupModelRow = Array.isArray(session.configOptions)
-        ? session.configOptions.find(row => record(row) && row.category === 'model' && row.type === 'select')
-        : undefined;
-      initialDefaultModel = record(startupModelRow) && id(startupModelRow.currentValue) ? startupModelRow.currentValue : undefined;
-      const startupThoughtRow = Array.isArray(session.configOptions)
-        ? session.configOptions.find(row => record(row) && row.category === 'thought_level' && row.type === 'select')
-        : undefined;
+      const startupModelRow = antigravitySelectOption(session.configOptions, 'model');
+      initialDefaultModel = startupModelRow && id(startupModelRow.currentValue) ? startupModelRow.currentValue : undefined;
+      const startupThoughtRow = antigravitySelectOption(session.configOptions, 'thought_level');
       initialDefaultThoughtLevel = record(startupThoughtRow) && id(startupThoughtRow.currentValue) ? startupThoughtRow.currentValue : undefined;
       // When Google is unreachable (e.g. proxy/TLS EOF), agy still returns a
       // degraded session with mode only and no model/thought_level options.
@@ -2113,8 +2176,7 @@ async function startAntigravityProcess(
       // down, so close cleanly and re-read the flushed log before reporting
       // SESSION_CONTROL_UNSUPPORTED.
       const configOptions = Array.isArray(session.configOptions) ? session.configOptions : undefined;
-      hasModelOption = Boolean(configOptions &&
-        configOptions.some(row => record(row) && row.category === 'model' && row.type === 'select' && Array.isArray(row.options) && row.options.length > 0));
+      hasModelOption = acpSelectChoices(startupModelRow?.options).length > 0;
       if (!hasModelOption) {
         const diagnosed = await diagnoseStartupLog();
         if (diagnosed) throw diagnosed;
@@ -2212,14 +2274,7 @@ export async function createAntigravityRuntime(options: AntigravityRuntimeOption
   });
   const [environment] = await Promise.all([
     prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy }),
-    prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, {
-      webSearch: options.webSearch ?? 'disabled',
-      subagentPolicy: options.swarm?.role === 'worker' ? 'off' : options.subagentPolicy,
-      mcpSchemaRoot: path.join(policy.geminiDir, policy.appDataDir, 'mcp'),
-      brainRoot: path.join(policy.geminiDir, policy.appDataDir, 'brain'),
-      stagedMediaDir: antigravityStagedMediaDir(options.cwd),
-      ...(options.swarm ? { swarm: options.swarm } : {}),
-    }),
+    prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy)),
   ]);
   assertValidAntigravityExecutableArgs(options.executableArgs);
   options.signal?.throwIfAborted();

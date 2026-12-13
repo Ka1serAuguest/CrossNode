@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { client, read, toApiError } from './lib-api.ts';
-import { takeBootstrap } from './lib-bootstrap.ts';
+import { client, openProjectOnce, read, toApiError, type ApiError } from './lib-api.ts';
+import { startupChatPreview, takeBootstrap } from './lib-bootstrap.ts';
 import { conversationRoute, href, useResource, type Route } from './lib-hooks.ts';
 import { toast } from './lib-store.ts';
 import { t } from './lib-i18n.ts';
@@ -53,15 +53,23 @@ export function navigationAfterRemoval(route: Route, projects: readonly Pick<Pro
   return { project: project?.id ?? null, view: project ? 'sessions' : 'projects', item: null };
 }
 
+export type ProjectRestore = { projectId: string; previewId: string | null; error?: ApiError };
+
 /** The catalogue survives desktop origin/port changes; localStorage is only a legacy fallback. */
-export function useNavigationMemory(route: Route, projects: Project[] | undefined, reloadProjects: () => void) {
+export function useNavigationMemory(
+  route: Route, projects: Project[] | undefined, reloadProjects: () => void,
+  onOpened?: (projectId: string) => void,
+) {
   const preferences = useResource(
     'navigation-preferences',
     signal => read('system.preferences.get', {}, signal),
     takeBootstrap('preferences', 'navigation-memory'),
   );
-  const start = useRef({ hash: location.hash, resolved: false, restoring: false });
-  const [ready, setReady] = useState(false);
+  const start = useRef({ hash: location.hash, resolved: false });
+  const [restore, setRestore] = useState<ProjectRestore | null>(null);
+  const [ready, setReady] = useState(() =>
+    !!preferences.data && !!route.project && !!projects?.some(project => project.id === route.project && project.open),
+  );
   const lastQueued = useRef<string | null>(null);
   const writes = useRef(Promise.resolve());
   const blocked = useRef(new Set<string>());
@@ -117,41 +125,51 @@ export function useNavigationMemory(route: Route, projects: Project[] | undefine
 
   useEffect(() => {
     if (start.current.resolved || !projects || (!preferences.data && !preferences.error)) return;
-    if (start.current.restoring) {
-      if (location.hash !== start.current.hash) { start.current.resolved = true; setReady(true); }
-      return;
-    }
+
     let localProject: string | null = null;
     try { localProject = localStorage.getItem(lastProjectKey); } catch { /* Backend preferences remain authoritative. */ }
     const remembered = preferences.data?.last_route ?? null;
     const moved = location.hash !== start.current.hash;
     const explicit = moved || explicitNavigation(route);
-    let next = startupNavigation(route, projects.filter(project => !blocked.current.has(project.id)), remembered, localProject, explicit);
+    const next = startupNavigation(route, projects.filter(project => !blocked.current.has(project.id)), remembered, localProject, explicit);
     const target = projects.find(project => project.id === next.project);
-    start.current.restoring = true;
+    start.current.resolved = true;
     lastQueued.current = JSON.stringify(remembered);
-    const hashBeforeRestore = location.hash;
-    void (async () => {
-      if (!explicit && remembered?.project_id === target?.id && target && !target.open) {
-        try { await client.call('projects.open', { project_id: target.id }); }
-        catch (error) {
-          if (toApiError(error).code === 'NOT_FOUND') {
-            blocked.current.add(target.id);
-            setRemoved(previous => new Set(previous).add(target.id));
-            forgetLocal(target.id);
-            next = navigationAfterRemoval(next, latest.current.projects ?? [], target.id);
-          } else toast(t('上次项目暂时无法打开，可在项目页重试', 'The last project could not be opened. Retry from its project page.'), 'bad');
+    if (!moved && href(next) !== location.hash) location.replace(href(next));
+    setReady(true);
+
+    if (explicit || !target || target.open || remembered?.project_id !== target.id) return;
+    const previewId = startupChatPreview(target.id, next.item);
+    setRestore({ projectId: target.id, previewId });
+    void openProjectOnce(target.id, { previewId }).then(
+      () => {
+        if (!blocked.current.has(target.id)) onOpened?.(target.id);
+        setRestore(null);
+        reloadProjects();
+      },
+      (caught) => {
+        const error = toApiError(caught);
+        if (error.code === 'NOT_FOUND') {
+          blocked.current.add(target.id);
+          setRemoved(previous => new Set(previous).add(target.id));
+          forgetLocal(target.id);
+          setRestore(null);
+          // A user who has already moved on keeps their new selection.
+          if (location.hash === href(next)) {
+            location.replace(href(navigationAfterRemoval(next, latest.current.projects ?? [], target.id)));
+          }
+        } else {
+          setRestore({ projectId: target.id, previewId: null, error });
         }
         reloadProjects();
-      }
-      // User navigation while preferences/project opening were pending wins.
-      if (next.project && blocked.current.has(next.project)) next = navigationAfterRemoval(next, latest.current.projects ?? [], next.project);
-      if (location.hash === hashBeforeRestore && href(next) !== location.hash)
-        location.replace(href(next));
-      start.current.resolved = true;
-      setReady(true);
-    })();
-  }, [projects, preferences.data, preferences.error, route, reloadProjects]);
+      },
+    );
+  }, [projects, preferences.data, preferences.error, route, reloadProjects, onOpened]);
+
+  useEffect(() => {
+    if (restore?.error && (route.project !== restore.projectId ||
+        projects?.some(item => item.id === restore.projectId && item.open))) setRestore(null);
+  }, [restore, route.project, projects]);
 
   useEffect(() => {
     // Never let the initial empty/default route overwrite a saved chat while reads are pending.
@@ -177,5 +195,5 @@ export function useNavigationMemory(route: Route, projects: Project[] | undefine
   }, [ready, preferences.data, projects, route.project, route.view, route.item, removalTick, removed]);
 
   const project = visibleProjects?.find(project => project.id === route.project) ?? null;
-  return { project, projects: visibleProjects ?? [], ready, lifecycle };
+  return { project, projects: visibleProjects ?? [], ready, lifecycle, restore };
 }

@@ -126,6 +126,12 @@ const sessionPayload = {
   ],
 };
 
+if (scenario === 'grouped') {
+  delete sessionPayload.models;
+  for (const row of sessionPayload.configOptions)
+    row.options = [{ group: 'family', name: 'Family', options: row.options }];
+}
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   if (!line.trim()) return;
@@ -206,6 +212,8 @@ rl.on('line', (line) => {
   }
 
   if (f.method === 'session/set_config_option' || f.method === 'session/set_model' || f.method === 'session/set_mode') {
+    if (scenario === 'grouped' && f.method === 'session/set_config_option')
+      sessionPayload.configOptions.find(row => row.id === f.params.configId).currentValue = f.params.value;
     send({ id: f.id, result: { configOptions: sessionPayload.configOptions } });
     return;
   }
@@ -358,6 +366,28 @@ async function setupFixture(
         .map((row) => JSON.parse(row)),
   };
 }
+
+test('MiniMax reads and switches grouped model and effort values without changing permission options', async t => {
+  const f = await setupFixture(t, 'grouped', {
+    model: 'minimax/MiniMax-M3.1-Flash', reasoningEffort: 'high',
+    nativeControls: { provider: 'minimax', permission_mode: 'full_access' },
+  });
+  const runtime = await f.create();
+  const catalog = buildMinimaxResidentCatalog(runtime.nativeSession);
+  assert.equal(catalog?.current_model, 'minimax/MiniMax-M3.1-Flash');
+  assert.equal(catalog?.current_reasoning_effort, 'high');
+  const signal = new AbortController().signal;
+  assert.equal(await runtime.configureTurn({ model: 'family' }, signal), false);
+  assert.equal(await runtime.configureTurn({ reasoningEffort: 'family' }, signal), false);
+  assert.equal(await runtime.configureTurn({ model: 'minimax/MiniMax-M4', reasoningEffort: 'low' }, signal), true);
+  const wire = await f.wire();
+  assert.deepEqual(wire.filter(f => f.rx?.method === 'session/set_config_option')
+    .map(f => [f.rx.params.configId, f.rx.params.value]), [
+      ['model', 'minimax/MiniMax-M3.1-Flash'], ['thinkingEffort', 'high'],
+      ['model', 'minimax/MiniMax-M4'], ['thinkingEffort', 'low'],
+    ]);
+  assert.ok(!wire.some(f => f.rx?.method === 'session/prompt'));
+});
 
 test('MiniMax ACP runtime streams chunks, usage, prompt anchor, resident catalog, and strips MAVIS_LOCAL_RUNTIME_DISABLE_TOOLS', async (t) => {
   const dashboards: DashboardUpdate[] = [];

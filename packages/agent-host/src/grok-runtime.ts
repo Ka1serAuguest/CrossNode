@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { acpSelectIncludes } from './acp-config-options.ts';
 import { randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
@@ -6,6 +7,7 @@ import { resumeAcpSession } from './acp-session-resume.ts';
 import { StringDecoder } from 'node:string_decoder';
 import type { DashboardUpdate } from '../../contracts/src/dashboard.ts';
 import { CrossnodeError } from '../../contracts/src/index.ts';
+import { modelIdentifier } from '../../contracts/src/model-identifier.ts';
 import type { GrokNativeMetadata } from './native-metadata.ts';
 import {
   grokHomeDirectory,
@@ -921,11 +923,6 @@ async function startGrokProcess(
     findConfigOption('thought_level') ??
     findConfigOption('thinking_effort');
 
-  const optionAdvertises = (option: ObjectValue | undefined, value: string): boolean =>
-    !!option &&
-    Array.isArray(option.options) &&
-    option.options.some((item) => record(item) && item.value === value);
-
   // Verified against real grok 2.0.15: `value` MUST be a plain string (wrapping as `{ value }` returns -32602).
   const applyConfigOption = async (option: ObjectValue, value: string, signal?: AbortSignal) => {
     if (!sessionId || typeof option.id !== 'string') return;
@@ -1123,6 +1120,14 @@ async function startGrokProcess(
     parked = true;
   }
 
+  const acceptsUnlisted =
+    record(initMeta.modelState) &&
+    record(initMeta.modelState._meta) &&
+    initMeta.modelState._meta.acceptsUnlistedModelIds === true;
+  const canSelectModel = (option: ObjectValue, model: string) =>
+    typeof option.id === 'string' && option.id.length > 0 && modelIdentifier.test(model) &&
+    (acceptsUnlisted || acpSelectIncludes(option, model));
+
   const configureTurn = async (
     settings: {
       model?: string;
@@ -1142,7 +1147,7 @@ async function startGrokProcess(
     try {
       if (settings.model !== undefined && settings.model !== currentModel()) {
         const modelOption = findConfigOption('model');
-        if (modelOption && optionAdvertises(modelOption, settings.model)) {
+        if (modelOption && canSelectModel(modelOption, settings.model)) {
           await applyConfigOption(modelOption, settings.model, signal);
         } else {
           return false;
@@ -1151,7 +1156,7 @@ async function startGrokProcess(
       signal.throwIfAborted();
       if (settings.reasoningEffort !== undefined) {
         const effortOption = findEffortOption();
-        if (!effortOption || !optionAdvertises(effortOption, settings.reasoningEffort)) {
+        if (!effortOption || !acpSelectIncludes(effortOption, settings.reasoningEffort)) {
           return false;
         }
         if (effortOption.currentValue !== settings.reasoningEffort) {
@@ -1609,12 +1614,8 @@ async function startGrokProcess(
 
       if (options.model) {
         const modelOption = findConfigOption('model');
-        const acceptsUnlisted =
-          record(initMeta.modelState) &&
-          record(initMeta.modelState._meta) &&
-          initMeta.modelState._meta.acceptsUnlistedModelIds === true;
         if (modelOption && modelOption.currentValue !== options.model) {
-          if (optionAdvertises(modelOption, options.model) || acceptsUnlisted) {
+          if (canSelectModel(modelOption, options.model)) {
             await applyConfigOption(modelOption, options.model, activateSignal);
           } else {
             throw makeError(
@@ -1637,7 +1638,7 @@ async function startGrokProcess(
       }
       if (options.reasoningEffort) {
         const effortOption = findEffortOption();
-        if (effortOption && effortOption.currentValue !== options.reasoningEffort && optionAdvertises(effortOption, options.reasoningEffort)) {
+        if (effortOption && effortOption.currentValue !== options.reasoningEffort && acpSelectIncludes(effortOption, options.reasoningEffort)) {
           await applyConfigOption(effortOption, options.reasoningEffort, activateSignal);
         }
       }

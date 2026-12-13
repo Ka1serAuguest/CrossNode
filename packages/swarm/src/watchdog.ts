@@ -65,6 +65,9 @@ export interface SwarmWatchdogMemberProbe {
   running_commands_count: number;
   scheduler?: SwarmWatchdogSchedulerInfo;
   local_process_alive?: boolean | null;
+  activity_phase?: string | null;
+  activity_source?: string | null;
+  waiting_for?: 'tool' | 'command' | 'user' | null;
 }
 
 export interface SwarmWatchdogTickInput {
@@ -206,10 +209,12 @@ function formatSilentHangBody(
   severity: 'soft' | 'hard',
   silentMs: number,
   deadLocalProcess: boolean,
+  waiting: boolean,
 ): string {
   const processNote = deadLocalProcess
     ? 'local OS process probe reports process is dead'
-    : 'no running host commands and no streaming activity';
+    : waiting ? 'still waiting for a tool or command without observable progress'
+      : 'no running host commands and no streaming activity';
   return (
     `Host watchdog detected SILENT_WORKING_HANG (${severity}) for @${memberName} ` +
     `(silent ${formatSeconds(silentMs)}; ${processNote}). ` +
@@ -320,6 +325,13 @@ export function evaluateSwarmWatchdogTick(
     }
   };
 
+  // A long-running tool can be legitimate. Give it a separate warning window,
+  // never an unbounded exemption or an automatic stop.
+  const waitingOnTool = (p: SwarmWatchdogMemberProbe) =>
+    p.running_commands_count > 0 || p.waiting_for === 'tool';
+  const waitSoftMs = 2 * silentHardMs;
+  const waitHardMs = 2 * waitSoftMs;
+
   // Step 3: Healthy-state exclusions.
   for (const probe of activeProbes) {
     const { member, scheduler } = probe;
@@ -330,8 +342,14 @@ export function evaluateSwarmWatchdogTick(
       continue;
     }
 
-    if (member.member_state === 'working' && probe.running_commands_count > 0) {
-      addHealthyReason('running_host_commands');
+    if (member.member_state === 'working' && probe.waiting_for === 'user') {
+      addHealthyReason('waiting_for_user');
+      continue;
+    }
+    if (member.member_state === 'working' && waitingOnTool(probe) &&
+        nowMs - probe.last_activity_ms < waitSoftMs) {
+      addHealthyReason(probe.running_commands_count ? 'running_host_commands' : 'waiting_for_tool');
+      continue;
     }
 
     if (
@@ -410,13 +428,14 @@ export function evaluateSwarmWatchdogTick(
     if (member.name === SWARM_COORDINATOR_NAME) continue;
     if (member.member_state !== 'working') continue;
     if (member.runtime_state === 'reconnecting') continue;
-    if (probe.running_commands_count > 0) continue;
+    if (probe.waiting_for === 'user') continue;
+    const waiting = waitingOnTool(probe);
     if (scheduler?.state === 'queued') continue;
 
     const silentMs = Math.max(0, nowMs - probe.last_activity_ms);
-    if (silentMs < silentSoftMs) continue;
+    if (silentMs < (waiting ? waitSoftMs : silentSoftMs)) continue;
 
-    const severity: 'soft' | 'hard' = silentMs >= silentHardMs ? 'hard' : 'soft';
+    const severity: 'soft' | 'hard' = silentMs >= (waiting ? waitHardMs : silentHardMs) ? 'hard' : 'soft';
     const deadLocalProcess = probe.local_process_alive === false;
     const fingerprint = sha256Canonical({
       kind: 'SILENT_WORKING_HANG',
@@ -439,7 +458,7 @@ export function evaluateSwarmWatchdogTick(
       silent_ms: silentMs,
       dead_local_process: deadLocalProcess,
       fingerprint,
-      body: formatSilentHangBody(member.name, severity, silentMs, deadLocalProcess),
+      body: formatSilentHangBody(member.name, severity, silentMs, deadLocalProcess, waiting),
     });
   }
 

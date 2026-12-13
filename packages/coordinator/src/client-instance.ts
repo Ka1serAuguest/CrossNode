@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { sysHelperMachineGuidSync } from '../../platform/src/windows-syshelper.ts';
 
 export const CLIENT_INSTANCE_FILENAME = 'client-instance-id.json';
 
@@ -38,30 +39,28 @@ function fallbackHostIdentity(): string {
   return `${os.hostname()}\0${username}\0${os.homedir()}`;
 }
 
+function queryRegistryMachineGuid(): string | undefined {
+  try {
+    const output = execFileSync(
+      'reg',
+      ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
+      { encoding: 'utf8', timeout: 3000, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+    return output.match(/MachineGuid\s+REG_SZ\s+(\S+)/i)?.[1];
+  } catch {
+    return undefined;
+  }
+}
+
 function readRawHostIdentity(): string {
   if (cachedRawHostIdentity !== undefined) return cachedRawHostIdentity;
 
   let resolved: string | undefined;
 
   if (process.platform === 'win32') {
-    try {
-      const output = execFileSync(
-        'reg',
-        ['query', 'HKLM\\SOFTWARE\\Microsoft\\Cryptography', '/v', 'MachineGuid'],
-        {
-          encoding: 'utf8',
-          timeout: 3000,
-          windowsHide: true,
-          stdio: ['ignore', 'pipe', 'ignore'],
-        },
-      );
-      const match = output.match(/MachineGuid\s+REG_SZ\s+(\S+)/i);
-      if (match?.[1]) {
-        resolved = `win32:machine-guid:${match[1].trim().toLowerCase()}`;
-      }
-    } catch {
-      // Fall back to host/user/home identity below.
-    }
+    // Keep the exact same identity on upgrades, including machines without the helper.
+    const machine = sysHelperMachineGuidSync() ?? queryRegistryMachineGuid();
+    if (machine) resolved = `win32:machine-guid:${machine.trim().toLowerCase()}`;
   } else if (process.platform === 'darwin') {
     try {
       const output = execFileSync('ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], {

@@ -166,7 +166,7 @@ mod platform {
         Some(String::from_utf8_lossy(&buf[..end]).trim().to_string())
     }
 
-    fn send_activate(pipe: &str, timeout: Duration) -> AcquireOutcome {
+    fn send_activate(mutex: &[u16], pipe: &str, timeout: Duration) -> AcquireOutcome {
         let wide_pipe = to_wide(pipe);
         let deadline = Instant::now() + timeout;
         loop {
@@ -230,6 +230,11 @@ mod platform {
                             std::thread::sleep(Duration::from_millis(30));
                         }
                     } else if err.code() == ERROR_FILE_NOT_FOUND.into() {
+                        // The previous listener can disappear just before its
+                        // mutex. Do not waste the whole wake timeout after exit.
+                        if let Ok(Some(guard)) = claim(mutex, pipe) {
+                            return AcquireOutcome::Primary(guard);
+                        }
                         std::thread::sleep(Duration::from_millis(30));
                     } else {
                         return AcquireOutcome::LockUnavailable;
@@ -389,23 +394,34 @@ mod platform {
         }
     }
 
+    fn claim(mutex: &[u16], pipe: &str) -> Result<Option<SingleInstanceGuard>, ()> {
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(mutex.as_ptr())) }.map_err(|_| ())?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { let _ = CloseHandle(handle); }
+            Ok(None)
+        } else {
+            Ok(Some(SingleInstanceGuard::new(handle, pipe.to_owned())))
+        }
+    }
+
     pub fn acquire_or_activate(scope: &Path) -> AcquireOutcome {
-        let mutex = mutex_name(scope);
+        let mutex = to_wide(&mutex_name(scope));
         let pipe = pipe_name(scope);
-        let wide_mutex = to_wide(&mutex);
-        match unsafe { CreateMutexW(None, false, PCWSTR(wide_mutex.as_ptr())) } {
-            Ok(handle) => {
-                let last_error = unsafe { GetLastError() };
-                if last_error == ERROR_ALREADY_EXISTS {
-                    unsafe {
-                        let _ = CloseHandle(handle);
+        match claim(&mutex, &pipe) {
+            Ok(Some(guard)) => AcquireOutcome::Primary(guard),
+            Ok(None) => {
+                let result = send_activate(&mutex, &pipe, Duration::from_millis(1500));
+                // A crash or a final shutdown can remove the listener between
+                // observing the mutex and connecting. Keep single-instance
+                // ownership on recovery instead of starting without a guard.
+                if matches!(result, AcquireOutcome::LockUnavailable) {
+                    if let Ok(Some(guard)) = claim(&mutex, &pipe) {
+                        return AcquireOutcome::Primary(guard);
                     }
-                    send_activate(&pipe, Duration::from_millis(1500))
-                } else {
-                    AcquireOutcome::Primary(SingleInstanceGuard::new(handle, pipe))
                 }
+                result
             }
-            Err(_) => AcquireOutcome::LockUnavailable,
+            Err(()) => AcquireOutcome::LockUnavailable,
         }
     }
 }
@@ -434,6 +450,24 @@ mod platform {
 }
 
 pub use platform::{SingleInstanceGuard, acquire_or_activate};
+
+/// The listener can report CLOSING before its marker is written or after the
+/// marker is cleared. Reacquire the scoped mutex until the old owner lets go.
+#[cfg(windows)]
+pub fn acquire_for_launch(scope: &Path, budget: std::time::Duration) -> AcquireOutcome {
+    let deadline = std::time::Instant::now() + budget;
+    let mut closing = false;
+    loop {
+        match acquire_or_activate(scope) {
+            AcquireOutcome::ExistingClosing => closing = true,
+            AcquireOutcome::LockUnavailable if closing => (),
+            outcome => return outcome,
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() { return AcquireOutcome::ExistingClosing; }
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(60)));
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -512,6 +546,22 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn owner_exiting_before_listener_starts_does_not_lose_the_guard() {
+        let scope = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let AcquireOutcome::Primary(old) = acquire_or_activate(&scope) else { panic!("primary"); };
+        let exit = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(old);
+        });
+        let started = std::time::Instant::now();
+        let recovered = acquire_or_activate(&scope);
+        exit.join().unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(1200));
+        assert!(matches!(recovered, AcquireOutcome::Primary(_)), "{recovered:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn closing_primary_reports_existing_closing() {
         let scope = std::env::temp_dir().join(format!(
             "crossnode-single-instance-closing-{}",
@@ -531,5 +581,23 @@ mod tests {
         );
 
         drop(guard);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_handoff_reacquires_without_a_marker_and_never_bypasses_a_live_owner() {
+        use std::time::Duration;
+        let scope = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let AcquireOutcome::Primary(guard) = acquire_or_activate(&scope) else { panic!("primary"); };
+        guard.start_listener(|| {});
+        guard.mark_closing();
+        assert!(matches!(acquire_for_launch(&scope, Duration::from_millis(100)), AcquireOutcome::ExistingClosing));
+        let closer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(140));
+            drop(guard);
+        });
+        let result = acquire_for_launch(&scope, Duration::from_secs(4));
+        closer.join().unwrap();
+        assert!(matches!(result, AcquireOutcome::Primary(_)), "{result:?}");
     }
 }

@@ -111,6 +111,44 @@ test('Claude and DSH catalogs preserve returned per-model effort choices without
   modelCatalogSchema.parse(dsh);
 });
 
+test('DSH only walks the selected provider without leaking defaults or nested routes from its siblings', () => {
+  const input = {
+    defaults: { provider: 'mine', model: 'chosen', reasoningEffort: 'low' },
+    providers: {
+      mine: { models: [{ id: 'chosen' }] },
+      other: {
+        provider: 'other', model: 'foreign', reasoningEffort: 'max',
+        providers: { mine: { models: [{ id: 'injected' }] } },
+      },
+    },
+  };
+  const result = dshModels(input, 'mine');
+  assert.equal(result.reason, null);
+  assert.deepEqual(result.models.map(m => [m.id, m.is_default]), [['chosen', true]]);
+  assert.equal(result.current_model_provider, 'mine');
+  assert.equal(result.current_reasoning_effort, 'low');
+  const foreignDefault = dshModels({ ...input, defaults: input.providers.other }, 'mine');
+  assert.equal(foreignDefault.current_model, null);
+  assert.equal(foreignDefault.current_reasoning_effort, null);
+  assert.equal(dshModels(input, 'absent').reason, 'MODEL_CATALOG_EMPTY');
+});
+
+test('DSH budgets count selected provider data and still protect unscoped reads', () => {
+  const deep = Array.from({ length: 20 }).reduce<object>(child => ({ child }), {});
+  for (const large of [
+    { extra: deep }, { extra: Array.from({ length: 20001 }, () => ({})) },
+    { models: Array.from({ length: 257 }, (_, i) => ({ id: 'm' + i })) },
+  ]) {
+    const input = { providers: { other: large, mine: { models: [{ id: 'ok' }] } } };
+    assert.deepEqual(dshModels(input, 'mine').models.map(m => m.id), ['ok']);
+    for (const route of ['other', undefined]) {
+      const result = dshModels(input, route);
+      assert.equal(result.reason, 'MODEL_CATALOG_LIMIT');
+      assert.deepEqual(result.models, []);
+    }
+  }
+});
+
 test('DSH catalog limits are explicit and never return a truncated list as complete', () => {
   const providers = Object.fromEntries(
     [0, 1, 2].map((i) => [

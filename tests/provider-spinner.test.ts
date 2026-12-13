@@ -25,6 +25,8 @@ test('Codex and DeepSeek status lines draw recorded work and keep one verb while
   const verb = resolveProviderSpinnerText(CODEX_SPINNER_VERBS, 'session-1', { phase: 'thinking', label: '思考中' });
   assert.ok(CODEX_SPINNER_VERBS.includes(verb));
   assert.equal(resolveProviderSpinnerText(CODEX_SPINNER_VERBS, 'session-1', { phase: 'waiting_model' }), verb);
+  assert.equal(resolveProviderSpinnerText(CODEX_SPINNER_VERBS, 's', { phase: 'waiting_model', transport: 'https' }), 'Waiting for model');
+  assert.equal(resolveProviderSpinnerText(CODEX_SPINNER_VERBS, 's', { phase: 'waiting_model', transport: 'retry', label: 'Codex 正在重连' }), 'Codex reconnecting');
   assert.ok(DSH_SPINNER_VERBS.includes(resolveProviderSpinnerText(DSH_SPINNER_VERBS, 'session-1', null)));
   assert.equal(resolveProviderSpinnerText(DSH_SPINNER_VERBS, 's', { phase: 'running_command', label: '执行命令' }), 'Running command');
   assert.equal(resolveProviderSpinnerText(DSH_SPINNER_VERBS, 's', { phase: 'responding', label: '正在回答' }), 'Responding');

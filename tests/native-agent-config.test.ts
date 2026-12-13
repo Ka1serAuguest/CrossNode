@@ -234,6 +234,72 @@ test('Codex accepts native bookkeeping and inference defaults but keeps launch i
   }
 });
 
+test('Store notification upgrades preserve v1, v2 and stable pins without accepting other edits',
+  { skip: process.platform !== 'win32' }, async t => {
+    const f = await fixture(t);
+    const originalRoot = process.env.ProgramFiles;
+    const root = path.join(f.directory, 'Program Files');
+    process.env.ProgramFiles = root;
+    t.after(() => {
+      if (originalRoot === undefined) delete process.env.ProgramFiles;
+      else process.env.ProgramFiles = originalRoot;
+    });
+    const pkg = (v: string) => path.join(root, 'WindowsApps', 'OpenAI.Codex_' + v + '_x64__2p2nqsd0c76g0');
+    const helper = (v: string) => path.join(pkg(v), 'app', 'resources', 'cua_node', 'bin',
+      'node_modules', '@oai', 'sky', 'bin', 'windows', 'codex-computer-use.exe');
+    const prior = '26.1209.4107.0';
+    const next = '26.1209.5187.0';
+    const config = path.join(f.home, 'config.toml');
+    const source = { LOCALAPPDATA: f.directory };
+    const native = { kind: 'codex' as const, home: f.home };
+    const check = (pin?: string) => inspectNativeConfiguration('codex',
+      { ...native, config_sha256: pin }, source, !!pin);
+    const input = (exe: string, arg = 'notify') => 'notify=' + JSON.stringify([exe, arg]) + '\n';
+    const sibling = '\n[mcp_servers.node_repl]\ncommand=' + JSON.stringify(path.join(pkg(prior), 'node_repl.exe'));
+    const install = async (exe: string) => {
+      await fs.mkdir(path.dirname(exe), { recursive: true });
+      await fs.writeFile(exe, 'fixture');
+    };
+    await fs.writeFile(config, input(helper(prior)) + sibling);
+    // Before the helper exists we still get the original v2 digest.
+    const oldV2 = (await check()).content_hash!;
+    const oldV1 = nativeContentHash(JSON.stringify({
+      format: 'codex-native-config-v1', base: nativeContentHash(await fs.readFile(config)),
+      profile: null, overlay: null,
+    }));
+    await fs.writeFile(config, input(helper(prior)));
+    const withoutSibling = (await check()).content_hash!;
+    await install(helper(prior));
+    const stable = (await check(withoutSibling)).content_hash!;
+    assert.notEqual(stable, withoutSibling);
+    await fs.unlink(helper(prior));
+    await install(helper(next));
+    await fs.writeFile(config, input(helper(next)));
+    assert.equal((await check(stable)).content_hash, stable);
+    assert.equal((await check(withoutSibling)).binding_status, 'pinned');
+    const hint = path.join(f.directory, 'Crossnode', 'cache', 'codex-store-versions', withoutSibling.slice(7) + '.txt');
+    assert.equal(await fs.readFile(hint, 'utf8'), prior);
+    await fs.writeFile(hint, '1.2.3.4');
+    await assert.rejects(check(withoutSibling), { code: 'NATIVE_CONFIG_CHANGED' });
+    await fs.writeFile(config, input(helper(next)) + sibling);
+    for (const old of [oldV1, oldV2]) assert.equal((await check(old)).binding_status, 'pinned');
+    for (const changed of [
+      input(helper(next), 'other'), input(helper(next)) + 'approval_policy="never"\n',
+      input(helper(next).replace('WindowsApps', 'Other')),
+      input(helper(next).replace('2p2nqsd0c76g0', 'otherpublisher')),
+      input(helper(next).replace('computer-use', 'different')),
+      input(helper(next).replace('_x64__', '_arm64__')),
+      input(helper(next).replace(next, '')), input('custom.exe'), '',
+    ]) {
+      await fs.writeFile(config, changed);
+      await assert.rejects(check(stable), { code: 'NATIVE_CONFIG_CHANGED' });
+      await fs.writeFile(config, changed + sibling);
+      await assert.rejects(check(oldV2), { code: 'NATIVE_CONFIG_CHANGED' });
+    }
+    await fs.writeFile(config, input(helper(next)) + sibling + 'args=["changed"]\n');
+    await assert.rejects(check(oldV2), { code: 'NATIVE_CONFIG_CHANGED' });
+  });
+
 test('Codex v1 pins accept only proven predecessors and issue a stable new digest on reload', async (t) => {
   const f = await fixture(t);
   const config = path.join(f.home, 'config.toml');

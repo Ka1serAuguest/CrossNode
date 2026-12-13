@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { isChromiumRestrictedPort } from '../packages/coordinator/src/browser-edge-bridge.ts';
 import { build } from 'esbuild';
 import { chromium, type Page } from 'playwright-core';
 import type { DashboardSnapshot } from '../packages/contracts/src/dashboard.ts';
@@ -71,7 +72,13 @@ async function fixture(
       #fixture-composer{position:fixed;bottom:24px;right:16px;width:min(760px,calc(100vw - 32px))}.fixture-input{padding:18px;border:1px solid var(--line);border-radius:16px;color:var(--ink-2)}.chat-composer-bar{padding:6px 0}
     </style></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>`); }
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  // Windows can allocate a loopback port (e.g. 2049) that Edge refuses to navigate to.
+  for (;;) {
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (address && typeof address !== 'string' && !isChromiumRestrictedPort(address.port)) break;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
   const browser = await chromium.launch({ executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe', headless: true });
   const page = await browser.newPage({ viewport: { width: 1000, height: 760 }, timezoneId: 'Asia/Shanghai' });
   page.setDefaultTimeout(5000);
@@ -115,6 +122,24 @@ async function fits(page: Page) {
   assert.equal(await page.locator('.dashboard-popover').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true, 'popover content does not overflow horizontally');
 }
 
+test('MiniMax M4 puts weekly remaining first in the bar and shows both reset times in the panel', async t => {
+  const data = snapshot();
+  data.provider = 'minimax';
+  data.model = 'MiniMax-M4';
+  data.quota.provider_label = 'M Plan';
+  const { page } = await fixture(t, data);
+  const bar = page.locator('.dashboard-usage-quota');
+  assert.equal(await bar.count(), 2);
+  assert.match(await bar.first().textContent() ?? '', /周.*60%/);
+  assert.match(await bar.last().textContent() ?? '', /5.*20%/);
+  await open(page);
+  const rows = page.locator('.dashboard-quota-row');
+  assert.equal(await rows.first().getAttribute('data-quota-id'), 'weekly');
+  assert.deepEqual(await rows.locator('.dashboard-usage-row-value').allTextContents(), ['60%', '20%']);
+  assert.equal(await rows.locator('.dashboard-quota-reset[title]').count(), 2);
+  await fits(page);
+});
+
 test('Fable aliases render once while paid usage remains a separate monthly spending row', { timeout: 30000 }, async t => {
   const initial=snapshot();
   const weekly={unit:'percent' as const,used_percent:9,window_minutes:10080,resets_at:iso(86400000)};
@@ -153,8 +178,11 @@ test('disabled or unconfirmed extra usage stays hidden across hover refresh with
     ...initial.quota.windows,
     { id: 'extra_usage', unit: 'percent', used_percent: 0 },
   ];
-  const { page, shot } = await fixture(t, initial);
+  const { page, shot, update, calls } = await fixture(t, initial);
+  // The Host schedules a rate-limit-safe probe on popover_open and reports it through polling.
+  await page.evaluate(() => { (window as any).snapshot.quota.refreshing = true; });
   await open(page);
+  assert.equal((await calls()).filter(c => c.method === 'dashboard.get' && c.params.trigger === 'popover_open').length, 1);
   const quota = section(page, '账号额度');
   await page.waitForSelector('.dashboard-quota-status[data-busy="true"]');
   assert.equal(await quota.locator('[data-quota-id="extra_usage"]').count(), 0, 'unconfirmed extra usage never flashes before refresh');
@@ -164,7 +192,7 @@ test('disabled or unconfirmed extra usage stays hidden across hover refresh with
   const barColsBefore = await page.evaluate(() => [...document.querySelectorAll('.dashboard-track')].map(el => Math.round(el.getBoundingClientRect().left)));
   assert.equal(new Set(barColsBefore).size, 1, 'quota bars align with the context bar inside SmoothHeight');
 
-  await page.evaluate(data => (window as any).answer(data), {
+  await update({
     ...initial,
     quota: {
       ...initial.quota,
@@ -228,16 +256,21 @@ test('dashboard browser keeps metric provenance independent and auto-refreshes q
   await open(page);
   assert.equal(await page.locator('.dashboard-usage-panel time').count(), 0, 'no provenance/age footers');
   assert.equal(await page.locator('.dashboard-usage-panel h3').count(), 0, 'no panel title');
-  assert.equal(await contextPanel.getByRole('button').count(), 0);
+  assert.equal(await contextPanel.getByRole('button').count(), 1);
+  assert.equal(await contextPanel.getByRole('button').getAttribute('aria-expanded'), 'true');
   assert.match(await contextPanel.innerText(), /184K \/ 1M/);
   assert.doesNotMatch(await section(page, '账号额度').innerText(), /Claude 账号 · 测试节点/);
   assert.equal(await section(page, '上次输出速度').getByRole('button').count(), 0);
-  assert.equal(await section(page, '账号额度').getByRole('button').count(), 0, 'manual refresh button is removed');
+  const refresh = section(page, '账号额度').getByRole('button', { name: '刷新账号额度', exact: true });
+  assert.equal(await refresh.count(), 1);
+  assert.equal((await calls()).filter(c => c.method === 'dashboard.get' && c.params.trigger === 'popover_open').length, 1);
+  assert.equal((await calls()).filter(c => c.method === 'dashboard.quota.refresh').length, 0);
   assert.deepEqual(await section(page, '账号额度').locator('.dashboard-track i').evaluateAll(els => els.map(el => (el as HTMLElement).style.width)), ['80%', '40%'], 'allowance bars encode used percentage');
   assert.match(await page.locator('.dashboard-usage').innerText(), /5h\s*80%[\s\S]*周\s*40%/);
   await shot('01-independent-light');
 
-  // Opening the popover automatically triggered dashboard.quota.refresh and shows busy status in the fixed-height header
+  // Only the explicit refresh may issue dashboard.quota.refresh. Race its reply with a newer poll.
+  await refresh.click();
   await page.waitForSelector('.dashboard-quota-status[data-busy="true"]');
   const busyBox = await page.locator('.dashboard-popover').boundingBox();
   assert.ok(busyBox);
@@ -259,7 +292,8 @@ test('dashboard browser keeps metric provenance independent and auto-refreshes q
   // not become a new 0% sample or reset the previous speed/observation timestamps.
   await update({ ...newer, session_id: 'failed-turn', context: { ...old.context, quality: 'unavailable', used_tokens: 0, used_percent: 0, reason: 'not_reported', observed_at: iso(3000) },
     speed: { ...old.speed, quality: 'unavailable', tokens_per_second: null, phase: 'idle', observed_at: iso(3000) } });
-  assert.match(await contextPanel.innerText(), /22\.2%[\s\S]*等待新用量/);
+  assert.equal(await contextPanel.locator('.overview-context-pct').innerText(), '22.2%');
+  assert.equal(await contextPanel.locator('.overview-context-meter').getAttribute('data-stale'), 'true');
   assert.match(await section(page, '上次输出速度').innerText(), /92 tok\/s/);
   // Closing and re-opening via hover after the 5s cooldown automatically triggers another refresh
   await page.keyboard.press('Escape');
@@ -267,6 +301,8 @@ test('dashboard browser keeps metric provenance independent and auto-refreshes q
   await page.clock.runFor(5100);
   await page.locator('.dashboard-usage').hover();
   await page.waitForSelector('.dashboard-usage-panel');
+  assert.equal((await calls()).filter(c => c.method === 'dashboard.get' && c.params.trigger === 'popover_open').length, 2);
+  await refresh.click();
   await page.waitForSelector('.dashboard-quota-status[data-busy="true"]');
   await page.evaluate(() => (window as any).fail());
   await page.waitForFunction(() => document.querySelector('.dashboard-quota-status[data-busy="true"]') === null);
@@ -315,7 +351,8 @@ test('dashboard browser separates exhausted allowance from query 429 and advance
   assert.doesNotMatch(await page.locator('.dashboard-usage').innerText(), /已用尽|已限流/);
   assert.equal(await section(page, '账号额度').locator('.dashboard-badge').count(), 0);
   assert.match(await section(page, '账号额度').innerText(), /显示.*读数/);
-  assert.doesNotMatch(await section(page, '当前上下文').innerText(), /查询受限|过期|上次读数/);
+  assert.equal(await page.locator('.dashboard-context-percent').innerText(), '18.4%');
+  assert.doesNotMatch(await page.locator('.dashboard-compact-context').getAttribute('title') ?? '', /查询受限|过期|上次读数/);
   assert.doesNotMatch(await section(page, '上次输出速度').innerText(), /查询受限/);
   await shot('04-query-429');
 
@@ -328,10 +365,12 @@ test('dashboard browser separates exhausted allowance from query 429 and advance
     await page.clock.runFor(2000);
     await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   }
-  await page.waitForFunction(() => document.querySelector('.dashboard-usage-quota')?.textContent?.includes('待更新'));
-  assert.equal(await page.locator('.dashboard-compact-reset').count(), 0, 'elapsed reset countdown is replaced by awaiting update');
+  await page.waitForFunction(() => document.querySelector('.dashboard-usage-quota')?.textContent === '5h 0%');
+  assert.equal(await page.locator('.dashboard-compact-reset').count(), 0, 'elapsed reset countdown is replaced by projected usage');
   assert.equal(await section(page, '账号额度').locator('.dashboard-badge').count(), 0, 'expired reset is not asserted to be exhausted or replenished');
-  assert.match(await section(page, '账号额度').innerText(), /上次[\s\S]*100%/);
+  assert.equal(await section(page, '账号额度').locator('.dashboard-usage-row-value').first().innerText(), '0%');
+  assert.equal(await page.evaluate(() => (window as any).snapshot.quota.windows[0].used_percent), 100,
+    'the reset projection never overwrites the last reported sample');
   const after = (await calls()).slice(start);
   assert.equal(after.filter(c => c.method === 'dashboard.quota.refresh').length, 0, 'UI clock never requests account quota');
   const polls = after.filter(c => c.method === 'dashboard.get');
@@ -358,6 +397,8 @@ test('dashboard browser supports unknown, balances, Codex API and team scope wit
   await page.waitForSelector('.dashboard-usage-panel');
   assert.equal(await page.getByRole('button', { name: 'Hide usage', exact: true }).count(), 0);
   assert.equal(await page.getByRole('button', { name: 'Refresh quota', exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Refresh account quota', exact: true }).click();
+  await page.waitForSelector('.dashboard-quota-status[data-busy="true"]');
   await page.evaluate(data => (window as any).answer(data), snapshot());
   await page.waitForFunction(() => document.querySelector('.dashboard-quota-status[data-busy="true"]') === null);
   await page.setViewportSize({ width: 1000, height: 760 });
@@ -379,7 +420,7 @@ test('dashboard browser supports unknown, balances, Codex API and team scope wit
   await shot('09-balance');
   await update({ ...old, provider: 'codex', agent_profile_id: 'api-profile', quota: { ...old.quota, status: 'unavailable', source_identity: 'api', account_identity: 'api', windows: [], reason: 'unsupported_auth', unsupported_confirmed: true } });
   assert.equal(await section(page, '账号额度').count(), 0);
-  assert.match(await section(page, '当前上下文').innerText(), /18\.4%/);
+  assert.equal(await page.locator('.dashboard-context-percent').innerText(), '18.4%');
   assert.match(await section(page, '上次输出速度').innerText(), /81\.8 tok\/s/);
   await shot('10-codex-api');
 
@@ -395,7 +436,7 @@ test('dashboard browser supports unknown, balances, Codex API and team scope wit
   await page.getByRole('button', { name: '成员乙', exact: true }).click();
   await page.waitForFunction(() => document.querySelector('.dashboard-usage-speed')?.textContent === '22 tok/s');
   await open(page);
-  assert.match(await section(page, '当前上下文').innerText(), /7%/);
+  assert.equal(await page.locator('.dashboard-context-percent').innerText(), '7%');
   assert.match(await section(page, '账号额度').innerText(), /90%/);
   await page.keyboard.press('Escape');
   await page.locator('.dashboard-member').click();
@@ -505,11 +546,14 @@ test('dashboard allowance computed colors recover after reset while failed queri
     assert.match(await section(page, '账号额度').innerText(), /额度查询暂时受限.*显示.*读数/);
 
     await page.clock.runFor(13000);
-    await page.waitForFunction(() => document.querySelector('.dashboard-usage-quota')?.textContent?.includes('待更新'));
+    await page.waitForFunction(() => document.querySelector('.dashboard-usage-quota')?.textContent === '5h 0%');
     const pending = await inspect(theme, 'reset-awaiting-reading', true);
     expectNormal(pending);
-    assert.match(pending.detail.text!, /上次100%/);
-    assert.equal(pending.bar.width, '100%', 'elapsed time alone never fabricates replenished allowance');
+    assert.equal(pending.detail.text, '0%');
+    assert.equal(pending.bar.width, '0%', 'the projected reset agrees with the compact reading');
+    assert.equal(pending.bar.stale, 'true');
+    assert.equal(await page.evaluate(() => (window as any).snapshot.quota.windows.length), 0,
+      'a failed query still has no newly reported samples');
     assert.equal(pending.compact.stale, 'true');
     assert.equal(pending.bar.opacity, '0.5');
     assert.equal(await section(page, '账号额度').locator('.dashboard-badge').count(), 0);

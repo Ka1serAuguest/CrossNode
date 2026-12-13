@@ -98,6 +98,9 @@ impl Geometry {
     }
     fn css_width(&self) -> f64 { f64::from(self.inner_width) / self.scale }
     fn apply(&self, window: &WebviewWindow) -> Result<(), String> {
+        if crate::window_state::apply_outer_bounds(window, self.x, self.y, self.outer_width, self.outer_height) {
+            return Ok(());
+        }
         window.set_size(tauri::PhysicalSize::new(self.inner_width, self.inner_height)).map_err(error)?;
         window.set_position(tauri::PhysicalPosition::new(self.x, self.y)).map_err(error)
     }
@@ -450,7 +453,7 @@ pub fn watch_main(window: &WebviewWindow) {
     });
 }
 pub fn close_for_main(app: &tauri::AppHandle) {
-    let dock=app.state::<BrowserDock>();
+    let Some(dock) = app.try_state::<BrowserDock>() else { return; };
     if let Ok(mut state)=dock.state.lock() { state.open=None; }
     destroy_viewer(app);
 }
@@ -468,7 +471,7 @@ fn preferred_size(expansion: Option<(Geometry, Geometry)>, normal: crate::window
     ))
 }
 pub fn size_before_expansion(app: &tauri::AppHandle, normal: crate::window_state::SavedSize) -> Option<(f64, f64)> {
-    let dock = app.state::<BrowserDock>();
+    let dock = app.try_state::<BrowserDock>()?;
     // Win32's normal size remains available after maximize/minimize, even when
     // the browser has detached. A real resize does not match the temporary size.
     preferred_size(dock.current_size_expansion(), normal)
@@ -524,7 +527,8 @@ pub fn smoke(app: &tauri::AppHandle) -> Result<Value,String> {
         if !until(||main.is_maximized().unwrap_or(false)) { return Err("SMOKE_MAXIMIZE_TIMEOUT".into()); }
         let detached=dock.set(app,&main,json!({"open":true,"width":480,"target":target_a}))?;
         let viewer=shell_window(app,VIEWER).ok_or("SMOKE_VIEWER_MISSING")?;
-        let viewer_same_origin=viewer.url().map_err(error)?.origin()==dock.owner_url.origin();
+        // Creation can return while the viewer is still on about:blank.
+        let viewer_same_origin=until(|| viewer.url().is_ok_and(|url| url.origin()==dock.owner_url.origin()));
         let maximize_preserved=main.is_maximized().map_err(error)?;
         dock.set(app,&main,json!({"open":true,"width":480,"target":target_b}))?;
         let viewer_target_switched=until(||viewer.url().ok().and_then(|u|u.fragment().map(str::to_owned)).is_some_and(|v|v.ends_with("/smoke-b")));

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { acpSelectIncludes } from './acp-config-options.ts';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -808,7 +809,7 @@ async function startMinimaxProcess(
     return record(found) ? found : undefined;
   };
 
-  const optionAdvertises = (option: ObjectValue | undefined, value: string): boolean =>
+  const permissionOptionAdvertises = (option: ObjectValue | undefined, value: string): boolean =>
     !!option &&
     Array.isArray(option.options) &&
     option.options.some((entry) => record(entry) && entry.value === value);
@@ -1368,7 +1369,7 @@ async function startMinimaxProcess(
   const applyPermissionMode = async (crossnodePermissionMode: string): Promise<void> => {
     const target = desiredMcodePermissionMode(crossnodePermissionMode);
     const permOption = findConfigOption('permissionMode');
-    if (permOption && optionAdvertises(permOption, target) && permOption.currentValue !== target) {
+    if (permOption && permissionOptionAdvertises(permOption, target) && permOption.currentValue !== target) {
       await applyConfigOption(permOption, target);
     }
   };
@@ -1420,7 +1421,7 @@ async function startMinimaxProcess(
     try {
       if (settings.model !== undefined && settings.model !== currentModel()) {
         const modelOption = findConfigOption('model');
-        if (modelOption && optionAdvertises(modelOption, settings.model)) {
+        if (modelOption && acpSelectIncludes(modelOption, settings.model)) {
           await applyConfigOption(modelOption, settings.model);
         } else if (
           record(session.models) &&
@@ -1445,7 +1446,7 @@ async function startMinimaxProcess(
       if (settings.reasoningEffort !== undefined) {
         const thoughtOption =
           findConfigOption('thinkingEffort') ?? findConfigOption('thought_level');
-        if (!thoughtOption || !optionAdvertises(thoughtOption, settings.reasoningEffort)) {
+        if (!thoughtOption || !acpSelectIncludes(thoughtOption, settings.reasoningEffort)) {
           return false;
         }
         if (thoughtOption.currentValue !== settings.reasoningEffort) {
@@ -2272,7 +2273,7 @@ async function startMinimaxProcess(
       }
       if (options.model && options.model !== currentModel()) {
         const modelOption = findConfigOption('model');
-        if (modelOption && optionAdvertises(modelOption, options.model)) {
+        if (modelOption && acpSelectIncludes(modelOption, options.model)) {
           await applyConfigOption(modelOption, options.model);
         } else if (
           record(session.models) &&
@@ -2293,7 +2294,7 @@ async function startMinimaxProcess(
           findConfigOption('thinkingEffort') ?? findConfigOption('thought_level');
         if (
           thoughtOption &&
-          optionAdvertises(thoughtOption, options.reasoningEffort) &&
+          acpSelectIncludes(thoughtOption, options.reasoningEffort) &&
           thoughtOption.currentValue !== options.reasoningEffort
         ) {
           await applyConfigOption(thoughtOption, options.reasoningEffort);

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { antigravityAccount, antigravityModels, applyAntigravityAvailableModels, readAntigravityModelCatalog } from '../packages/agent-host/src/antigravity-model-catalog.ts';
+import { readAntigravityAccount } from '../packages/agent-host/src/antigravity-account.ts';
 import { modelCatalogSchema, readLocalModelCatalog, type CatalogProfile } from '../packages/agent-host/src/model-catalog.ts';
 
 const option = (id: string, category: string, current: string, values: Array<[string, string]>) =>
@@ -77,14 +78,14 @@ const rl=createInterface({input:process.stdin});
 rl.on('close',()=>{if(scenario==='degraded-buffered'){const a=process.argv,g=a[a.indexOf('--gemini-dir')+1],n=a[a.indexOf('--app-data-dir')+1],d=g+'/'+n+'/log';fs.mkdirSync(d,{recursive:true});
 fs.writeFileSync(d+'/acp-server-20261122_235721-'+process.pid+'.log','E1122 23:57:21.628 202 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\\n');}});
 rl.on('line',line=>{const f=JSON.parse(line);fs.appendFileSync(process.env.AGY_LOG,JSON.stringify({method:f.method,args:process.argv.slice(2)})+'\\n');
-if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:scenario==='future'?'1.6.0':'1.4.12'},agentCapabilities:{loadSession:true,sessionCapabilities:{close:{}}}}});return;}
+if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:scenario==='bad-protocol'?2:1,agentInfo:{name:scenario==='wrong-agent'?'Other':'Antigravity ACP Server',version:scenario==='future'?'1.6.0':scenario==='build'?'1.6.0+build.42':scenario==='rc'?'2.0.0-rc.1':scenario==='old'?'1.3.2':'1.4.12'},agentCapabilities:{loadSession:true,sessionCapabilities:{close:{}}}}});return;}
 if(f.method==='session/new'){if(scenario==='hang'||scenario==='hang-unreachable')return;
 if(scenario==='degraded'||scenario==='degraded-buffered'){if(scenario==='degraded'){const a=process.argv,g=a[a.indexOf('--gemini-dir')+1],n=a[a.indexOf('--app-data-dir')+1],d=g+'/'+n+'/log';fs.mkdirSync(d,{recursive:true});
 fs.writeFileSync(d+'/acp-server-20261117_000000-'+process.pid+'.log','E1117 server.go:743] failed to get model config: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": proxyconnect tcp: dial tcp 127.0.0.1:9: connectex: No connection could be made\\n');}
 send({id:f.id,result:{sessionId:'catalog-probe',configOptions:[{id:'mode',category:'mode',type:'select',currentValue:'default',options:[{value:'default',name:'Default'}]}]}});return;}
 if(scenario==='hang-netlog'||scenario==='hang-authlog'){const a=process.argv,g=a[a.indexOf('--gemini-dir')+1],n=a[a.indexOf('--app-data-dir')+1],d=g+'/'+n+'/log';fs.mkdirSync(d,{recursive:true});
 fs.writeFileSync(d+'/acp-server-20261116_000000-'+process.pid+'.log',scenario==='hang-netlog'?'E1116 errorreport.go:307] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": dial tcp 172.217.117.4:443: i/o timeout\\n':'W1116 cache.go:157] refresh failed: oauth2: "invalid_grant" "Token has been expired or revoked."\\n');return;}if(scenario==='auth'){send({id:f.id,error:{code:-32000,message:'Authentication required'}});return;}
-send({id:f.id,result:{sessionId:'catalog-probe',configOptions}});return;}
+send({id:f.id,result:{sessionId:'catalog-probe',configOptions,...(['future','build','rc'].includes(scenario)?{_meta:{antigravity:{tier:{name:'Fixture',id:'fixture-tier'}}}}:{})}});return;}
 if(f.method==='session/set_config_option'){if(scenario==='no-set'){send({id:f.id,error:{code:-32601,message:'unsupported'}});return;}
 const m=f.params.value,levels=m==='gemini-4-hydrogen'?['low','medium','high','xhigh']:m==='gemini-3.8-flash'?[]:['low','medium','high'];
 const next=[{...configOptions[0],currentValue:m},...(levels.length?[{...configOptions[1],currentValue:levels.includes('high')&&m==='gemini-4-hydrogen'?'high':'medium',options:levels.map(value=>({value,name:value.toUpperCase()}))}]:[])];
@@ -151,7 +152,30 @@ test('Antigravity catalog keeps the session-wide thought levels when model switc
   assert.ok(catalog.models.every(m => m.reasoning_efforts.map(e => e.id).join() === 'low,medium,high'));
 });
 
-for (const [scenario, reason] of [['auth', 'AUTHENTICATION_REQUIRED'], ['future', 'ANTIGRAVITY_VERSION_UNVERIFIED']] as const)
+for (const scenario of ['future', 'build', 'rc']) test('Antigravity newer CLI returns models and account without prompting: ' + scenario, async t => {
+  const f = await fixture(t, scenario);
+  const catalog = await readAntigravityModelCatalog(f.profile, 5000, undefined, reachable);
+  assert.equal(catalog.reason, null);
+  assert.deepEqual(catalog.models.map(model => model.id), observed[0].options.map(option => option.value));
+  const account = await readAntigravityAccount(f.profile, undefined, reachable);
+  assert.equal(account.status, 'available');
+  assert.equal(account.subscription, 'Fixture');
+  assert.equal(account.tier_id, 'fixture-tier');
+  assert.ok(!(await f.wire()).some(row => row.method === 'session/prompt'));
+});
+
+const rejected = [['old', 'ANTIGRAVITY_VERSION_TOO_OLD'], ['bad-protocol', 'ACP_PROTOCOL_UNSUPPORTED'],
+  ['wrong-agent', 'ANTIGRAVITY_AGENT_MISMATCH']] as const;
+for (const [scenario, reason] of rejected)
+  test('Antigravity account reports ' + reason, async t => {
+    const f = await fixture(t, scenario);
+    const account = await readAntigravityAccount(f.profile, undefined, reachable);
+    assert.equal(account.status, 'unavailable');
+    assert.equal(account.reason, reason);
+    assert.deepEqual((await f.wire()).map(row => row.method), ['initialize']);
+  });
+
+for (const [scenario, reason] of [['auth', 'AUTHENTICATION_REQUIRED'], ...rejected] as const)
   test('Antigravity catalog reports ' + reason, async t => {
     const f = await fixture(t, scenario);
     const catalog = await readAntigravityModelCatalog(f.profile, 5000);

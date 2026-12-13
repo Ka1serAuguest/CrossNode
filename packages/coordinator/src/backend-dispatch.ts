@@ -409,6 +409,7 @@ export async function dispatchManagementProcedure(
         : undefined,
       p.swarm_auto_bootstrap,
       p.interleaved_progress_commentary,
+      p.word_wrap,
     );
     if (
       p.usage_limit_auto_continue !== undefined &&
@@ -937,7 +938,7 @@ export async function dispatchManagementProcedure(
     return backend.projections.unreadSummary();
   }
   if (method === 'conversations.unread_counts') {
-    return backend.projections.unreadSummary().items;
+    return backend.conversations.unreadCountsInBatches();
   }
   if (method === 'conversations.mark_read') return backend.conversations.markRead(p);
   if (method === 'conversations.changes_summary') return backend.conversations.changesSummary(p);

@@ -2,7 +2,6 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { WorkbenchLocale } from '../coordinator/src/preferences.ts';
-import { toTraditionalZh } from './src/lib-zh-tw.ts';
 import type { BetaPackPolicy } from '../platform/src/protected-pack.ts';
 import {
   computeMachineFingerprint,
@@ -317,9 +316,9 @@ export class BetaActivationGate {
     }
   }
 
-  renderActivationPageHtml(styleNonce: string, locale: WorkbenchLocale = 'zh-CN'): string {
+  async renderActivationPageHtml(styleNonce: string, locale: WorkbenchLocale = 'zh-CN'): Promise<string> {
     const isZhTw = locale === 'zh-TW';
-    const zh = (text: string) => (isZhTw ? toTraditionalZh(text) : text);
+    const zh = isZhTw ? (await import('./src/lib-zh-tw.ts')).toTraditionalZh : (text: string) => text;
     const escapedReason = zh(this.lockReason)
       .replaceAll('&', '&amp;')
       .replaceAll('<', '&lt;')
@@ -393,8 +392,8 @@ textarea{margin-top:10px;min-height:92px;font-size:12px;resize:vertical}
 </html>`;
   }
 
-  activationPageScript(locale: WorkbenchLocale = 'zh-CN'): string {
-    const zh = (text: string) => (locale === 'zh-TW' ? toTraditionalZh(text) : text);
+  async activationPageScript(locale: WorkbenchLocale = 'zh-CN'): Promise<string> {
+    const zh = locale === 'zh-TW' ? (await import('./src/lib-zh-tw.ts')).toTraditionalZh : (text: string) => text;
     return `'use strict';
 (function(){
   var form = document.getElementById('activate-form');

@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises';
+import { lstatSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import type { AntigravitySubagentPolicy } from './profile.ts';
 import { buildEmbeddedRedirectReasonMap } from './native-tool-redirects.ts';
@@ -304,48 +306,30 @@ export async function prepareAntigravityPrewarmHook(
   return { hookScript, hooksFile };
 }
 
-/**
- * Install a fail-closed workspace PreToolUse hook inside Crossnode's owned runtime directory.
- * agy 1.5.x does not forward subagent session/request_permission over ACP, so settings.json
- * uses toolPermission: "always-proceed" while this hook enforces the strict crossnode_only
- * allowlist uniformly for both the root session and every nested subagent.
- */
-export async function prepareAntigravityCrossnodeHook(
-  cwd: string,
-  allowedMcpServers: readonly string[],
-  options: {
-    webSearch?: 'live' | 'disabled';
-    subagentPolicy?: AntigravitySubagentPolicy;
-    mcpSchemaRoot?: string;
-    brainRoot?: string;
-    stagedMediaDir?: string;
-    allowedSessionIds?: readonly string[];
-    swarm?: SwarmRuntimeControls;
-  } = {},
-): Promise<{ hookScript: string; hooksFile: string; policyFile: string }> {
-  if (!path.isAbsolute(cwd)) {
-    throw makeError('INVALID_CONFIG', 'Antigravity hook requires an absolute owned runtime directory.');
-  }
-  if (options.mcpSchemaRoot !== undefined && !path.isAbsolute(options.mcpSchemaRoot)) {
-    throw makeError('INVALID_CONFIG', 'Antigravity hook MCP schema root must be an absolute path.');
-  }
-  if (options.brainRoot !== undefined && !path.isAbsolute(options.brainRoot)) {
-    throw makeError('INVALID_CONFIG', 'Antigravity hook brain root must be an absolute path.');
-  }
-  if (options.stagedMediaDir !== undefined && !path.isAbsolute(options.stagedMediaDir)) {
-    throw makeError('INVALID_CONFIG', 'Antigravity hook staged media directory must be an absolute path.');
-  }
-  const cwdStat = await fs.lstat(cwd).catch(() => null);
-  if (!cwdStat?.isDirectory() || cwdStat.isSymbolicLink()) {
-    throw makeError('INVALID_CONFIG', 'Antigravity runtime directory must be an ordinary directory.');
-  }
+type HookOptions = {
+  webSearch?: 'live' | 'disabled';
+  subagentPolicy?: AntigravitySubagentPolicy;
+  mcpSchemaRoot?: string;
+  brainRoot?: string;
+  stagedMediaDir?: string;
+  allowedSessionIds?: readonly string[];
+  swarm?: SwarmRuntimeControls;
+};
+
+const mcpDispatchers = ['call_mcp_tool', 'list_resources', 'read_resource'];
+const mcpToolSuffix = /^[A-Za-z0-9_-]{1,128}$/;
+const schemaExtensions = ['.json', '.md'];
+const spillFile = /^([A-Za-z0-9_-]{8,128})[/\\]\.system_generated[/\\]steps[/\\][0-9]{1,8}[/\\](?:output\.txt|media_[0-9]{1,4}\.(?:png|jpg|jpeg|webp|gif|pdf|mp4|mov|webm|mp3|wav|ogg|m4a|flac|txt|json))$/i;
+const stagedMediaFile = /^[a-f0-9]{64}\.(?:mp4|mov|webm|mp3|wav|ogg|m4a|flac|pdf|png|jpg|jpeg|webp|gif)$/i;
+
+/** One allowlist for the installed PreToolUse hook and the ACP completion observer. */
+function hookAllowlist(allowedMcpServers: readonly string[], options: HookOptions) {
   const servers = [...new Set(allowedMcpServers.filter(name => validId(name)))];
   const prefixes = servers.map(name => 'mcp_' + name.replace(/[^A-Za-z0-9_]/g, '_') + '_');
   const mcpSchemaDirs = options.mcpSchemaRoot
     ? servers.map(name => path.resolve(options.mcpSchemaRoot!, name))
     : [];
   const brainRoot = options.brainRoot ? path.resolve(options.brainRoot) : null;
-  const stagedMediaDir = path.resolve(options.stagedMediaDir ?? path.join(cwd, '.cns-agy-home', 'staged-media'));
   const swarmEnforced = options.swarm !== undefined;
   const swarmWorker = options.swarm?.role === 'worker';
   const swarmUnattended = options.swarm?.unattended === true;
@@ -364,6 +348,120 @@ export async function prepareAntigravityCrossnodeHook(
     }),
     ...(options.webSearch === 'disabled' ? [] : ['search_web']),
   ];
+  return {
+    servers, prefixes, mcpSchemaDirs, brainRoot, swarmEnforced, swarmWorker, swarmUnattended, builtins,
+    stagedMediaDir: options.stagedMediaDir,
+    get allowedSessionIds() { return options.allowedSessionIds; },
+  };
+}
+
+type Allowlist = ReturnType<typeof hookAllowlist>;
+
+function ownedRead(allowed: Allowlist, raw: string): boolean {
+  try {
+    const target = raw.startsWith('file://') ? fileURLToPath(raw) : raw;
+    if (!path.isAbsolute(target) || /[\x00-\x1f\x7f]/.test(target) || !lstatSync(target).isFile()) return false;
+    const file = realpathSync(target);
+    if (schemaExtensions.includes(path.extname(file).toLowerCase())) {
+      for (const dir of allowed.mcpSchemaDirs) {
+        try {
+          const rel = path.relative(realpathSync(dir), file);
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !/[\\/]/.test(rel)) return true;
+        } catch { /* An unused server may have no local schema directory. */ }
+      }
+    }
+    if (allowed.stagedMediaDir) {
+      try {
+        if (lstatSync(allowed.stagedMediaDir).isDirectory() &&
+            stagedMediaFile.test(path.relative(realpathSync(allowed.stagedMediaDir), file))) return true;
+      } catch { /* The staging directory is created only when media is requested. */ }
+    }
+    if (!allowed.brainRoot) return false;
+    const match = spillFile.exec(path.relative(realpathSync(allowed.brainRoot), file));
+    return !!match && (allowed.allowedSessionIds?.includes(match[1]!) ?? true);
+  } catch { return false; }
+}
+
+/** Terminal ACP updates can omit both name and input. Keep only policy-relevant fields per turn. */
+export function createAntigravityToolObserver(servers: readonly string[], options: HookOptions) {
+  const allowed = hookAllowlist(servers, options);
+  const calls = new Map<string, { name?: string; server?: string; file?: string; type?: string; workspace?: string; completed?: boolean }>();
+  return (session: string, update: ObjectValue): boolean => {
+    if ((update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') ||
+        typeof update.toolCallId !== 'string') return false;
+    const key = JSON.stringify([session, update.toolCallId]);
+    // A repeated terminal update may carry only the ID. Retain the original identity
+    // for this turn, without trusting a later rename or hiding a new tool_call.
+    const previous = calls.get(key);
+    const call = previous?.completed && update.sessionUpdate === 'tool_call' ? {} : previous ?? {};
+    if (typeof update.name === 'string' && update.name) {
+      call.name = call.name === undefined || call.name === update.name ? update.name : '';
+    }
+    // Some ACP frames provide structured args alongside an empty or partial rawInput.
+    // Fill individual fields from args first, keeping explicit rawInput values authoritative.
+    for (const args of [update.args, update.rawInput]) {
+      if (!record(args)) continue;
+      if (typeof args.ServerName === 'string') call.server = args.ServerName;
+      if (typeof args.Path === 'string') call.file = args.Path;
+      else if (typeof args.path === 'string') call.file = args.path;
+      call.type = readArgString(args, ['TypeName', 'typeName', 'type_name']) || call.type;
+      call.workspace = readArgString(args, ['Workspace', 'workspace']) || call.workspace;
+    }
+    if (update.status !== 'completed') {
+      if (update.status === 'pending' || update.status === 'in_progress' || !update.status) {
+        call.completed = false;
+        calls.set(key, call);
+      } else calls.delete(key);
+      return false;
+    }
+    if (call.completed && !update.name && !record(update.args) && !record(update.rawInput)) return false;
+    call.completed = true;
+    calls.set(key, call);
+    const name = call.name ?? '';
+    if (update.isError === true) return false;
+    if (allowed.prefixes.some(prefix => name.startsWith(prefix) && mcpToolSuffix.test(name.slice(prefix.length)))) return false;
+    if (mcpDispatchers.includes(name)) return !allowed.servers.includes(call.server ?? '');
+    if (name === 'read_file') return !ownedRead(allowed, call.file ?? '');
+    if (name === 'invoke_subagent') {
+      if (isImageGeneratorType(call.type) || isInvokeSubagentHookDenial(update)) return false;
+      const type = (call.type ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+      if (options.subagentPolicy === 'off' || MCP_LESS_ANTIGRAVITY_SUBAGENTS.some(t => t === type) ||
+          (call.workspace && call.workspace.toLowerCase() !== 'inherit')) return true;
+    }
+    return !allowed.builtins.includes(name);
+  };
+}
+
+/**
+ * Install a fail-closed workspace PreToolUse hook inside Crossnode's owned runtime directory.
+ * agy 1.5.x does not forward subagent session/request_permission over ACP, so settings.json
+ * uses toolPermission: "always-proceed" while this hook enforces the strict crossnode_only
+ * allowlist uniformly for both the root session and every nested subagent.
+ */
+export async function prepareAntigravityCrossnodeHook(
+  cwd: string,
+  allowedMcpServers: readonly string[],
+  options: HookOptions = {},
+): Promise<{ hookScript: string; hooksFile: string; policyFile: string }> {
+  if (!path.isAbsolute(cwd)) {
+    throw makeError('INVALID_CONFIG', 'Antigravity hook requires an absolute owned runtime directory.');
+  }
+  if (options.mcpSchemaRoot !== undefined && !path.isAbsolute(options.mcpSchemaRoot)) {
+    throw makeError('INVALID_CONFIG', 'Antigravity hook MCP schema root must be an absolute path.');
+  }
+  if (options.brainRoot !== undefined && !path.isAbsolute(options.brainRoot)) {
+    throw makeError('INVALID_CONFIG', 'Antigravity hook brain root must be an absolute path.');
+  }
+  const cwdStat = await fs.lstat(cwd).catch(() => null);
+  if (!cwdStat?.isDirectory() || cwdStat.isSymbolicLink()) {
+    throw makeError('INVALID_CONFIG', 'Antigravity runtime directory must be an ordinary directory.');
+  }
+  if (options.stagedMediaDir !== undefined && !path.isAbsolute(options.stagedMediaDir)) {
+    throw makeError('INVALID_CONFIG', 'Antigravity hook staged media directory must be an absolute path.');
+  }
+  const stagedMediaDir = path.resolve(options.stagedMediaDir ?? path.join(cwd, '.cns-agy-home', 'staged-media'));
+  const { servers, prefixes, mcpSchemaDirs, brainRoot, swarmEnforced, swarmWorker, swarmUnattended, builtins } =
+    hookAllowlist(allowedMcpServers, options);
 
   const homeRoot = path.join(cwd, '.cns-agy-home');
   const agentsDir = path.join(cwd, '.agents');
@@ -435,7 +533,8 @@ export async function prepareAntigravityCrossnodeHook(
     `const readSubagentPolicy = () => SWARM_WORKER ? 'off' : readPolicyData().policy;`,
     `const isAllowedBrainSession = (realBrain, targetSessionId) => {`,
     `  const { allowedSessionIds } = readPolicyData();`,
-    `  if (!allowedSessionIds || allowedSessionIds.length === 0) return true;`,
+    // Legacy stand-alone hooks can omit the scope. A scoped runtime must never fail open.
+    `  if (!allowedSessionIds) return ${options.allowedSessionIds === undefined};`,
     `  if (allowedSessionIds.includes(targetSessionId)) return true;`,
     `  const visited = new Set(allowedSessionIds);`,
     `  const queue = allowedSessionIds.map(ownerId => ({ ownerId, depth: 0 }));`,
@@ -488,7 +587,7 @@ export async function prepareAntigravityCrossnodeHook(
     `  let realTarget;`,
     `  try { realTarget = fs.realpathSync(rawPath); } catch { return false; }`,
     `  const ext = path.extname(realTarget).toLowerCase();`,
-    `  if (ext !== '.json' && ext !== '.md') return false;`,
+    `  if (!${JSON.stringify(schemaExtensions)}.includes(ext)) return false;`,
     `  for (const dir of ALLOWED_MCP_SCHEMA_DIRS) {`,
     `    let realDir;`,
     `    try { realDir = fs.realpathSync(dir); } catch { continue; }`,
@@ -508,8 +607,8 @@ export async function prepareAntigravityCrossnodeHook(
     `  try { realBrain = fs.realpathSync(ALLOWED_BRAIN_ROOT); realTarget = fs.realpathSync(rawPath); } catch { return false; }`,
     `  const rel = path.relative(realBrain, realTarget);`,
     `  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;`,
-    `  const parts = rel.split(/[\\\\/]+/);`,
-    `  return parts.length === 5 && /^[A-Za-z0-9_-]{8,128}$/.test(parts[0]) && parts[1] === '.system_generated' && parts[2] === 'steps' && /^[0-9]{1,8}$/.test(parts[3]) && /^(?:output\\.txt|media_[0-9]{1,4}\\.(?:png|jpg|jpeg|webp|gif|pdf|mp4|mov|webm|mp3|wav|ogg|m4a|flac|txt|json))$/i.test(parts[4]) && isAllowedBrainSession(realBrain, parts[0]);`,
+    `  const match = ${spillFile}.exec(rel);`,
+    `  return !!match && isAllowedBrainSession(realBrain, match[1]);`,
     `};`,
     `const isOwnedStagedMediaRead = () => {`,
     `  if (name !== 'read_file' || !ALLOWED_STAGED_MEDIA_DIR) return false;`,
@@ -522,11 +621,11 @@ export async function prepareAntigravityCrossnodeHook(
     `  try { realDir = fs.realpathSync(ALLOWED_STAGED_MEDIA_DIR); realTarget = fs.realpathSync(rawPath); } catch { return false; }`,
     `  const rel = path.relative(realDir, realTarget);`,
     `  if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes('/') || rel.includes('\\\\')) return false;`,
-    `  return /^[a-f0-9]{64}\\.(?:mp4|mov|webm|mp3|wav|ogg|m4a|flac|pdf|png|jpg|jpeg|webp|gif)$/i.test(rel);`,
+    `  return ${stagedMediaFile}.test(rel);`,
     `};`,
     `const isOwnedMcp =`,
-    `  ALLOWED_MCP_PREFIXES.some(prefix => name.startsWith(prefix) && /^[A-Za-z0-9_-]{1,128}$/.test(name.slice(prefix.length))) ||`,
-    `  ((name === 'call_mcp_tool' || name === 'list_resources' || name === 'read_resource') &&`,
+    `  ALLOWED_MCP_PREFIXES.some(prefix => name.startsWith(prefix) && ${mcpToolSuffix}.test(name.slice(prefix.length))) ||`,
+    `  (${JSON.stringify(mcpDispatchers)}.includes(name) &&`,
     `    typeof args.ServerName === 'string' && ALLOWED_SERVERS.has(args.ServerName));`,
     `let out = denyWithRedirect(name);`,
     `if (isOwnedMcp) {`,

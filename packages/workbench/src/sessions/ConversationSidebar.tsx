@@ -19,7 +19,8 @@ import { Avatar } from '../ui-avatar.tsx';
 import { ProviderMark } from '../ui-provider-mark.tsx';
 import { Button, Empty, ErrorNote, Loading, useAction } from '../ui-kit.tsx';
 import { useApp } from '../view-shell.tsx';
-import { takeBootstrapSessionList } from '../lib-bootstrap.ts';
+import { useBootstrapSessionList } from '../lib-bootstrap.ts';
+import { useStartupPhase } from '../lib-startup.ts';
 import {
   closePane,
   ensurePrimaryPane,
@@ -118,7 +119,7 @@ export function ConversationsView({
   onNewInProject?: (target: Project) => void;
 }) {
   useChatLocale();
-  const { projectTick: appProjectTick, systemTick: appSystemTick, go, projects, unreadByProject, onProjectAction, projectActionsBusy, ensureProjectOpen } = useApp();
+  const { projectTick: appProjectTick, systemTick: appSystemTick, go, projects, unreadByProject, onProjectAction, projectActionsBusy, ensureProjectOpen, projectRestore } = useApp();
   const projectTick = useProjectTick(project.id, appProjectTick);
   const systemTick = useSystemTick(appSystemTick);
   const folders = useFolderPreferences(project.id);
@@ -222,14 +223,11 @@ export function ConversationsView({
     () => new Map<string, ConversationLifecycleChange>(),
   );
   // Cached per project and shared with the sidebar folders, so switching projects shows the list at once.
-  const [bootstrapLists] = useState(() => ({
-    projectId: project.id,
-    conversations: takeBootstrapSessionList(project.id, 'conversations'),
-  }));
+  const bootstrapList = useBootstrapSessionList(project.id);
   const list = useCachedList(
     'conversations:' + project.id,
     (signal) => read('conversations.list', { project_id: project.id, limit: PAGE }, signal),
-    bootstrapLists.projectId === project.id ? bootstrapLists.conversations : undefined,
+    bootstrapList,
   );
   const pagingEpoch = useRef(0);
   const pageScope = useRef('');
@@ -349,6 +347,7 @@ export function ConversationsView({
     if (currentId) return ensurePrimaryPane(restored, project.id, currentId);
     return restored;
   });
+  useStartupPhase('empty_workspace', !!list.data && !currentId && !splitState.panes.length && project.open);
   const splitStateRef = useRef(splitState);
   splitStateRef.current = splitState;
 
@@ -520,7 +519,7 @@ export function ConversationsView({
   useEffect(() => {
     for (const entry of entries)
       if (!entry.value.unread) readInFlight.current.delete(entry.id);
-    if (!currentId || !windowActive) return;
+    if (!project.open || !currentId || !windowActive) return;
     const entry = entries.find((item) => item.id === currentId);
     if (!entry?.value.unread || readInFlight.current.has(entry.id)) return;
     readInFlight.current.add(entry.id);
@@ -531,7 +530,7 @@ export function ConversationsView({
         reload();
       })
       .catch(() => readInFlight.current.delete(entry.id));
-  }, [currentId, windowActive, entries, reload]);
+  }, [project.open, currentId, windowActive, entries, reload]);
   const openConversationMenu = (
     targetProject: Project,
     entry: ConversationEntry | FolderConversationEntry,
@@ -1065,6 +1064,7 @@ export function ConversationsView({
                   : splitState
             }
             activeProject={project}
+            previewId={projectRestore?.projectId === project.id ? projectRestore.previewId : null}
             projects={projects}
             profiles={profiles}
             entriesByConversationId={entriesByConversationId}

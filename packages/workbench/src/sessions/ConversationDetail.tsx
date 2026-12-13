@@ -25,7 +25,8 @@ import { getCachedPlan, samePlan, type Plan } from '../lib-plan.ts';
 import { sessionExtensionChanges, type TurnExtensionChanges } from '../lib-extension-changes.ts';
 import { lazyOptional } from '../ui-lazy-optional.tsx';
 import { lazyView } from '../ui-lazy-view.tsx';
-import { takeBootstrapConversationField } from '../lib-bootstrap.ts';
+import { takeHistoryPrefix, useBootstrapConversation } from '../lib-bootstrap.ts';
+import { useStartupPhase } from '../lib-startup.ts';
 import { StartupStage } from '../ui-boot-stage.tsx';
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -287,14 +288,15 @@ function rememberConversationCache<T>(cache: Map<string, T>, key: string, value:
   if (cache.size > CONVERSATION_CACHE_LIMIT) cache.delete(cache.keys().next().value!);
 }
 
-/** Avoid flashing loading chrome for fast local SQLite reads (<150ms). */
-function DelayedMessagesLoading({ label }: { label: string }) {
+/** Avoid flashing loading chrome for fast local reads and project opens. */
+function DelayedMessagesLoading({ label, notice = false }: { label: string; notice?: boolean }) {
   const [shown, setShown] = useState(false);
   useEffect(() => {
     const timer = window.setTimeout(() => setShown(true), 150);
     return () => window.clearTimeout(timer);
   }, []);
   if (!shown) return null;
+  if (notice) return <Notice tone="wait" title={label} />;
   return (
     <div className="chat-log-loading" role="status" aria-live="polite">
       <span className="steps-spin" aria-hidden="true" />
@@ -364,15 +366,7 @@ export function ConversationDetail({
   const hostedInTitlebar = Boolean(titlebarSlots?.centerEl) && isFocused;
   const projectTick = useProjectTick(project.id, appProjectTick);
   const systemTick = useSystemTick(appSystemTick);
-  const [bootstrapData] = useState(() => ({
-    conversationId,
-    conversation: takeBootstrapConversationField(conversationId, 'conversation'),
-    messages: takeBootstrapConversationField(conversationId, 'messages'),
-    interjections: takeBootstrapConversationField(conversationId, 'interjections'),
-    calls: takeBootstrapConversationField(conversationId, 'calls'),
-    feedback: takeBootstrapConversationField(conversationId, 'feedback'),
-  }));
-  const matchingBootstrap = bootstrapData.conversationId === conversationId ? bootstrapData : null;
+  const matchingBootstrap = useBootstrapConversation(project.id, conversationId);
   const cachedConversation = conversationDetailCache.get(conversationId);
   const seedConversation =
     matchingBootstrap?.conversation ??
@@ -384,7 +378,7 @@ export function ConversationDetail({
     'conversation:' + conversationId,
     (signal) => read('conversations.get', { conversation_id: conversationId }, signal),
     seedConversation,
-    { skipInitialFetch: matchingBootstrap?.conversation !== undefined },
+    { skipInitialFetch: matchingBootstrap?.conversation !== undefined && matchingBootstrap.preview_messages === undefined },
   );
   useEffect(() => {
     if (conversation.data) rememberConversationCache(conversationDetailCache, conversationId, conversation.data);
@@ -646,7 +640,7 @@ export function ConversationDetail({
       nativeControls.reload();
     }
   }, [currentConversation?.last_session_id, currentConversation?.status]);
-  const onComposerActivity = useSelectedConversationPreparation(conversationId, currentConversation, isFocused && !hiddenByMaximize);
+  const onComposerActivity = useSelectedConversationPreparation(conversationId, currentConversation, project.open && isFocused && !hiddenByMaximize);
   // Background continuations are announced on the management stream, after the
   // preceding turn's SSE has ended. Refresh this detail, not only its sidebar row.
   useOnChange(() => conversation.reload(), [managementTick, projectTick, systemTick]);
@@ -656,9 +650,13 @@ export function ConversationDetail({
   const messageScope = messagesCacheKey + ':' + messageEpoch;
   const messageScopeRef = useRef(messageScope);
   messageScopeRef.current = messageScope;
-  const bootstrapMessages = messageEpoch === 0 ? matchingBootstrap?.messages : undefined;
+  const initialPage = messageEpoch === 0 && (matchingBootstrap?.conversation?.branch_id ?? 'root') === branchKey
+    ? matchingBootstrap : undefined;
+  const bootstrapMessages = initialPage?.messages;
+  const preview = initialPage?.preview_messages;
   const seedMessages =
     bootstrapMessages ??
+    (preview?.length ? preview : undefined) ??
     (messageEpoch === 0 ? conversationMessagesCache.get(messagesCacheKey) : undefined);
   // Streaming events only change the newest turn. Re-reading the whole page per event
   // re-projected every turn on the server and replaced every row object, so the whole
@@ -668,7 +666,8 @@ export function ConversationDetail({
   const messagesLast = useRef<{ scope: string; rows: ConversationTurn[] } | null>(
     seedMessages ? { scope: messageScope, rows: seedMessages } : null,
   );
-  const messagesFull = useRef(bootstrapMessages===undefined);
+  const messagesFull = useRef(bootstrapMessages === undefined);
+  const previewBefore = useRef(initialPage?.preview_before);
   // Only the owner-confirmed, contiguous new turn can extend the existing
   // page. Never seed a fork, older scope, Swarm delivery or uncertain receipt.
   const submittedTail = useRef<{scope:string; id:string} | null>(null);
@@ -680,8 +679,24 @@ export function ConversationDetail({
       const full = messagesFull.current || !last?.length;
       messagesFull.current = false;
       let rows: ConversationTurn[] | null = null;
-      if (!full && last) {
+      const before = previewBefore.current;
+      previewBefore.current = undefined;
+      if (before && preview?.length && last === preview && preview[0].id === before &&
+          !currentConversation?.active_session_id && currentConversation?.revision === initialPage?.conversation?.revision) {
+        // A complete, settled tail from an open project only needs its prefix.
+        // A changed branch can invalidate the cursor. Read the new full page then.
+        try {
+          const olderRows = await takeHistoryPrefix(initialPage) ?? await read('conversations.messages', {
+            conversation_id: conversationId, before, limit: PAGE - preview.length,
+          }, signal);
+          rows = [...olderRows, ...preview];
+        } catch (error) {
+          if (toApiError(error).code !== 'SCOPE_DENIED') throw error;
+        }
+      }
+      if (!rows && !full && last) {
         const latest = (await read('conversations.messages', { conversation_id: conversationId, limit: 1 }, signal)).at(-1);
+        if (signal.aborted || messageScopeRef.current !== scope) return last;
         if (latest && last.at(-1)?.id === latest.id) {
           syncLiveStreamOverlayFromTurns([latest]);
           if (sameSnapshot(last.at(-1), latest)) return last;
@@ -689,6 +704,16 @@ export function ConversationDetail({
         }
       }
       rows ??= await read('conversations.messages', { conversation_id: conversationId, limit: PAGE }, signal);
+      if (signal.aborted || messageScopeRef.current !== scope) return last ?? [];
+      // Filling in the prefix is not a new reply. Keep a reader's position if
+      // they have already scrolled away from the bottom of the preview.
+      if (last?.length && rows.length > last.length && last.at(-1)?.id === rows.at(-1)?.id) {
+        const log = messageLog.current;
+        if (log && !stayAtBottom.current) {
+          restoreScroll.current = { height: log.scrollHeight, top: log.scrollTop };
+          lastTurnCount.current = rows.length;
+        }
+      }
       syncLiveStreamOverlayFromTurns(rows);
       if (last && sameSnapshot(last, rows)) {
         return last;
@@ -711,6 +736,8 @@ export function ConversationDetail({
     reloadMessagesTail(immediate);
   }, [reloadMessagesTail]);
   const messages = { ...messagesResource, reload: reloadMessages };
+  const fillingPreview = !!preview?.length && messages.data === preview && !messages.error &&
+    (currentConversation?.turn_count ?? 0) > preview.length;
   // A refreshed summary can discover an entire turn that started and finished
   // while no session subscription existed. Its body needs a separate read.
   const reloadCurrentMessages = (immediate=false) => {
@@ -1379,6 +1406,7 @@ export function ConversationDetail({
     () => mergeTurns(messages.data ?? [], olderScope === messageScope ? older : []),
     [messages.data, older, olderScope, messageScope],
   );
+  useStartupPhase('latest_turn', isFocused && !hiddenByMaximize && turns.length > 0, messageLog);
   latestTurnIdsRef.current = turns.map((turn) => turn.id);
   useEffect(() => {
     if (pendingSend?.turnId && turns.some((turn) => turn.id === pendingSend.turnId))
@@ -2214,6 +2242,7 @@ export function ConversationDetail({
       clearAction();
   }, [currentConversation, messages.data, optimisticActive, unresolved, actionError, clearAction]);
   const loadMore = () => {
+    if (fillingPreview) return;
     const first = turns[0];
     if (!first) return;
     const scope = messageScopeRef.current;
@@ -2247,7 +2276,7 @@ export function ConversationDetail({
       consumeHistoryJump(pendingHistoryJump.nonce);
       return;
     }
-    if (!messages.data) return;
+    if (!messages.data || fillingPreview) return;
     const safeTurnId = targetTurnId.replace(/["\\]/g, '\\$&');
     const el = messageLog.current?.querySelector<HTMLElement>(`[data-turn-id="${safeTurnId}"]`);
     if (el) {
@@ -2268,7 +2297,7 @@ export function ConversationDetail({
     if (end || historyJumpAttemptsRef.current.count >= 12) {
       consumeHistoryJump(pendingHistoryJump.nonce);
     }
-  }, [pendingHistoryJump, conversationId, openSwarmPanel, messages.data, turns, end, more.busy, loadMoreStable]);
+  }, [pendingHistoryJump, conversationId, openSwarmPanel, messages.data, fillingPreview, turns, end, more.busy, loadMoreStable]);
   // Placeholder states keep the pane's frame so the narrow-screen list toggle stays reachable.
   const placeholder = (body: ReactNode) => (
     <section
@@ -2402,7 +2431,7 @@ export function ConversationDetail({
   }, [conversationId]);
   const canToggleWorktree =
     !boundCheckoutId &&
-    turns.length === 0 &&
+    turns.length === 0 && !currentConversation?.turn_count &&
     !active &&
     !currentConversation?.archived &&
     !currentConversation?.deleted;
@@ -2644,6 +2673,21 @@ export function ConversationDetail({
   useEffect(() => {
     setQueuedEditRequest(null);
   }, [conversationId]);
+  const currentQueueLabel = queueWaitLabel(
+    latestTurn?.session?.scheduling,
+    tr('等待资源', 'Waiting for resources'),
+  );
+  const recordedActivity = currentTurn
+    ? conversationActivity(currentTurn, currentQueueLabel, preparationEvents)
+    : null;
+  // The elapsed timer lives in a child. Recompute the status once even if the stream stays silent.
+  const expiresAt = recordedActivity?.noticeExpiresAt;
+  const [, refreshActivity] = useState(0);
+  useEffect(() => {
+    if (expiresAt === undefined) return;
+    const timer = window.setTimeout(() => refreshActivity(n => n + 1), Math.max(0, expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [expiresAt]);
   if (!currentConversation)
     return placeholder(
       conversation.error ? (
@@ -2707,13 +2751,6 @@ export function ConversationDetail({
         return true;
       }
     : undefined;
-  const currentQueueLabel = queueWaitLabel(
-    latestTurn?.session?.scheduling,
-    tr('等待资源', 'Waiting for resources'),
-  );
-  const recordedActivity = currentTurn
-    ? conversationActivity(currentTurn, currentQueueLabel, preparationEvents)
-    : null;
   const stripActivity =
     currentTurn && recordedActivity
       ? currentTurn.timing?.response_completed_at &&
@@ -3998,7 +4035,7 @@ export function ConversationDetail({
         <ReplyActionsContext.Provider value={replyActions}>
         <div className="chat-column stack">
           <ErrorNote error={conversation.error ?? messages.error} onRetry={refresh} />
-          {!end && (older.length > 0 || (messages.data?.length ?? 0) >= PAGE) ? (
+          {hasEarlierTurns && !fillingPreview && turns.length > 0 ? (
             <Button small variant="quiet" busy={more.busy === 'more'} onClick={loadMore}>
               {tr('更早的消息', 'Earlier messages')}
             </Button>
@@ -4013,7 +4050,12 @@ export function ConversationDetail({
           >
             {!messages.data && messages.loading ? null : renderCallBatches(placedCalls.after.get(null))}
             {!messages.data && messages.loading ? (
-              <DelayedMessagesLoading label={tr('读取消息', 'Loading messages')} />
+              initialPage?.preview_excerpt ? (
+                <div className="stack">
+                  <span className="muted text-sm" role="status">{tr('最近回复节选，正在载入全文', 'Latest reply excerpt, loading full text')}</span>
+                  <div className="msg-text">{initialPage.preview_excerpt}</div>
+                </div>
+              ) : <DelayedMessagesLoading label={tr('读取消息', 'Loading messages')} />
             ) : !visibleTurns.length && editIndex >= 0 ? null : !turns.length && !(calls.data?.calls.length) && !showPendingSend && !visiblePendingSwarmSends.length ? (
               <Empty
                 title={tr('准备好了，发出第一条消息', 'Ready for your first message')}
@@ -4038,7 +4080,9 @@ export function ConversationDetail({
                   turn.session?.scheduling,
                   'Waiting for resources',
                 );
-                const activity = conversationActivity(turn, queueLabel, preparationEvents);
+                const activity = turn === currentTurn && recordedActivity
+                  ? recordedActivity
+                  : conversationActivity(turn, queueLabel, preparationEvents);
                 const spinnerActivityLabel = queued
                   ? queueLabelEn
                   : (resolveEnglishSpinnerLabel(activity) ?? 'Responding');
@@ -4356,7 +4400,7 @@ export function ConversationDetail({
                             turn.status === 'unknown' ||
                             !!turn.error),
                         startedAt: turn.timing?.started_at ?? turn.created_at,
-                        activity: { phase: activity.phase, label: spinnerActivityLabel, stage: activity.stage },
+                        activity: { phase: activity.phase, label: spinnerActivityLabel, stage: activity.stage, transport: activity.transport },
                         dockPlan: !!turn.session && turn.session.id === dockedPlanSessionId,
                         initialPlan: turn.assistant_output?.plan ?? null,
                         onPlanChange: handleLivePlanChange,
@@ -4547,7 +4591,7 @@ export function ConversationDetail({
         activeId={activeTurnNavId}
         onSelect={jumpToTurn}
         hasEarlier={hasEarlierTurns}
-        loadingEarlier={more.busy === 'more'}
+        loadingEarlier={fillingPreview || more.busy === 'more'}
         onLoadEarlier={loadMoreStable}
       />
       {jumpVisible ? (
@@ -5049,6 +5093,7 @@ export function ConversationDetail({
                   }
                   provider={c.agent_profile?.provider}
                   onEditorActivity={onComposerActivity}
+                  startupTarget={!editing && !hiddenByMaximize}
                   isFocused={isFocused}
                   unfocusedHidden={isSplit && !isFocused}
                   draftKey={editing ? conversationEditDraftKey(c.id, editing.id) : 'conversation:' + c.id}
@@ -5104,7 +5149,7 @@ export function ConversationDetail({
                     ) : null
                   }
                   externalSendBlocked={
-                    worktreeRemoved || settingsSaving || !!unresolved || !!sendCheck.busy ||
+                    !project.open || worktreeRemoved || settingsSaving || !!unresolved || !!sendCheck.busy ||
                     !!callAction.busy || callSeats.some((seat) => seat.attachmentsPending)
                   }
                   targets={
@@ -5148,6 +5193,9 @@ export function ConversationDetail({
                   slashCommands={controls.slashCommands}
                   topBanner={
                     <>
+                      {!project.open && (
+                        <DelayedMessagesLoading notice label={tr('正在打开项目，可先写草稿', 'Opening project. You can draft a message.')} />
+                      )}
                       {c.agent_profile?.provider === 'antigravity' &&
                       !c.deleted &&
                       !c.archived ? (
@@ -5266,6 +5314,7 @@ export function ConversationDetail({
                 stopping={action.busy === 'cancel'}
                 onStop={stopCurrentTurn}
                 onSend={async (text, attachmentIds, mentions, sentAttachments, deliveryMode, submittedAt) => {
+                  if (!project.open) return false;
                   if (editing) return (await editController.current?.send(text, attachmentIds)) ?? false;
                   const hasMainContent = !!(text.trim() || attachmentIds.length);
                   // Each capsule carries its own text to its agent; empty capsules stay for later.

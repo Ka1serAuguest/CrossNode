@@ -9,7 +9,7 @@ import {
 import { dshNativeResolutionOptions } from './dsh-native.ts';
 
 interface QuotaTarget {
-  kind: 'deepseek_api' | 'opencode_go';
+  kind: 'deepseek_api' | 'opencode_go' | 'command_code';
   url: string;
   label: string;
 }
@@ -58,6 +58,13 @@ export function dshQuotaTarget(baseURL: string): QuotaTarget | undefined {
       label: 'DeepSeek API',
     };
   }
+  if (url.hostname === 'api.commandcode.ai' && /^\/(?:inference\/v1\/?|v1\/?)?$/.test(url.pathname)) {
+    return {
+      kind: 'command_code',
+      url: 'https://api.commandcode.ai/alpha/billing/credits',
+      label: 'Command Code',
+    };
+  }
   // Public OpenCode implementation: packages/core/src/usage-limits.ts::readGo.
   // https://github.com/anomalyco/opencode/blob/dev/packages/core/src/usage-limits.ts
   // The same allowance applies to Go's OpenAI, Anthropic and Gemini API families.
@@ -76,6 +83,26 @@ export function dshQuotaTarget(baseURL: string): QuotaTarget | undefined {
 }
 export function officialDeepSeekBalanceRoute(baseURL: string) {
   return dshQuotaTarget(baseURL)?.kind === 'deepseek_api';
+}
+
+/** Rolling credits only. Top-ups are separate and a full window does not imply a blocked account. */
+export function parseCommandCodeQuota(value: unknown): DashboardQuota | undefined {
+  if (!object(value) || value.success === false || !object(value.windowLimits)) return;
+  const windows: DashboardQuota['windows'] = [];
+  for (const [name, minutes] of [['fiveHour', 300], ['weekly', 10080]] as const) {
+    const row = value.windowLimits[name];
+    if (!object(row)) continue;
+    const numeric = (n: unknown) => typeof n === 'string' && n.trim() ? Number(n) : n;
+    const used = numeric(row.used), cap = numeric(row.cap), reset = numeric(row.resetAt);
+    if (!count(used) || !count(cap) || cap === 0) continue;
+    const ms = count(reset) && reset > 0 ? (reset < 1e11 ? reset * 1000 : reset) : NaN;
+    windows.push({
+      id: 'command-code-' + name, unit: 'percent', window_minutes: minutes,
+      used_percent: Math.min(100, used / cap * 100),
+      resets_at: Number.isFinite(new Date(ms).getTime()) ? new Date(ms).toISOString() : null,
+    });
+  }
+  return windows.length ? { status: 'available', provider_label: 'Command Code', windows } : undefined;
 }
 
 export function parseOpenCodeGoQuota(value: unknown): DashboardQuota | undefined {
@@ -245,7 +272,8 @@ async function readProviderQuota(
     if (controller.signal.aborted) return unavailable('read_failed', target, true);
     const value: unknown = JSON.parse(Buffer.concat(parts).toString('utf8'));
     const quota =
-      target.kind === 'opencode_go' ? parseOpenCodeGoQuota(value) : parseDeepSeekBalance(value);
+      target.kind === 'opencode_go' ? parseOpenCodeGoQuota(value)
+        : target.kind === 'command_code' ? parseCommandCodeQuota(value) : parseDeepSeekBalance(value);
     if (!quota) return unavailable('read_failed', target, true);
     const update: DashboardUpdate = {
       version: 1,

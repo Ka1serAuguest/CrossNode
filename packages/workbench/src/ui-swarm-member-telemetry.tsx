@@ -764,7 +764,8 @@ export function SwarmMemberTelemetryPopover(
   );
   const worktreeBadge = worktreeBadgeInfo(member);
   const runtimeLabel = member.runtime_state ? runtimeStateLabel(member.runtime_state) : null;
-  const tightestQuota = tightestQuotaSegment(derived.quotaSegments);
+  const plan = derived.effectiveProvider === 'minimax';
+  const tightestQuota = plan ? derived.quotaSegments[0] : tightestQuotaSegment(derived.quotaSegments);
   const cache = derived.cacheSummary;
 
   return createPortal(
@@ -915,7 +916,7 @@ export function SwarmMemberTelemetryPopover(
           </span>
         </div>
         <div className="swarm-telemetry-kpi" data-level={tightestQuota?.level ?? 'unknown'}>
-          <span className="swarm-telemetry-kpi-label">{tr('额度 · 最紧', 'Tightest quota')}</span>
+          <span className="swarm-telemetry-kpi-label">{plan ? tr('M Plan 余量', 'M Plan left') : tr('额度 · 最紧', 'Tightest quota')}</span>
           <span className="swarm-telemetry-kpi-value">
             {derived.quotaCompactFallback ?? tightestQuota?.text ?? '—'}
           </span>

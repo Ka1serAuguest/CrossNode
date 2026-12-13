@@ -169,6 +169,19 @@ fn inner_dimensions(work: (u32, u32), frame: (u32, u32), scale: f64, saved: Opti
     )
 }
 
+/// Both startup and browser dock restoration have physical outer bounds. Asking
+/// Tao to convert a client size adds a native caption to our custom frame.
+#[cfg(windows)]
+pub fn apply_outer_bounds(window: &WebviewWindow, x: i32, y: i32, width: u32, height: u32) -> bool {
+    let Ok(hwnd) = window.hwnd() else { return false };
+    unsafe {
+        SetWindowPos(
+            hwnd, None, x, y, width as i32, height as i32,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }.is_ok()
+}
+
 pub fn place(window: &WebviewWindow, monitor: Option<&tauri::Monitor>, saved: Option<SavedSize>) -> tauri::Result<()> {
     let Some(monitor) = monitor else { return window.center(); };
     let work = monitor.work_area();
@@ -194,23 +207,8 @@ pub fn place(window: &WebviewWindow, monitor: Option<&tauri::Monitor>, saved: Op
         let target_outer_h = height.saturating_add(frame.1).min(work.size.height).max(1);
         let x = work.position.x + (work.size.width.saturating_sub(target_outer_w) / 2) as i32;
         let y = work.position.y + (work.size.height.saturating_sub(target_outer_h) / 2) as i32;
-        if let Ok(raw_hwnd) = window.hwnd() {
-            let hwnd = windows::Win32::Foundation::HWND(raw_hwnd.0);
-            if unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    x,
-                    y,
-                    target_outer_w as i32,
-                    target_outer_h as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            }
-            .is_ok()
-            {
-                return Ok(());
-            }
+        if apply_outer_bounds(window, x, y, target_outer_w, target_outer_h) {
+            return Ok(());
         }
     }
     window.set_size(tauri::PhysicalSize::new(width, height))?;

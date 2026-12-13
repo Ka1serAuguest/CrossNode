@@ -53,7 +53,11 @@ export async function readExtensionTools(call:(args:Record<string,unknown>)=>Pro
     }
     if(page.complete)break;
     if(page.next_offset<=offset||page.next_offset>page.total)fail('INVALID_RESPONSE','Invalid extension catalog cursor.');
-    offset=page.next_offset;
+    // Older hosts only provide next_offset. A skill-only tail needs no further alias discovery.
+    const nextMcp=page.next_mcp_offset;
+    if(nextMcp===page.total)break;
+    offset=Number.isSafeInteger(nextMcp)&&nextMcp>=page.next_offset&&nextMcp<page.total
+      ? nextMcp : page.next_offset;
   }
   if(new Set(result.map(item=>item.definition.name)).size!==result.length)
     fail('INVALID_RESPONSE','Ambiguous extension tool aliases.');

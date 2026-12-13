@@ -217,6 +217,7 @@ function panePlacementStyle(
 export interface SplitWorkspaceProps {
   state: SplitWorkspaceState;
   activeProject: Project;
+  previewId?: string | null;
   projects: readonly Project[];
   profiles: Profile[] | undefined;
   entriesByConversationId: ReadonlyMap<string, Conversation>;
@@ -247,6 +248,7 @@ export interface SplitWorkspaceProps {
 export function SplitWorkspace({
   state,
   activeProject,
+  previewId,
   projects,
   profiles,
   entriesByConversationId,
@@ -382,13 +384,14 @@ export function SplitWorkspace({
     for (const pane of panes) {
       const targetProject = projectsById.get(pane.projectId);
       if (!targetProject || targetProject.open) continue;
+      if (previewId && targetProject.id === activeProject.id) continue;
       if (openingProjectsRef.current.has(targetProject.id)) continue;
       openingProjectsRef.current.add(targetProject.id);
       void onEnsureProjectOpen(targetProject).finally(() => {
         openingProjectsRef.current.delete(targetProject.id);
       });
     }
-  }, [panes, projectsById, onEnsureProjectOpen]);
+  }, [panes, projectsById, onEnsureProjectOpen, previewId, activeProject.id]);
 
   // Ctrl+1..4 focuses panes directly; holding Ctrl reveals crisp shortcut badges on pane headers.
   useEffect(() => {
@@ -813,6 +816,7 @@ export function SplitWorkspace({
     const isMaximized = effectiveMaximizedPaneId === pane.id;
     const hiddenByMaximize = Boolean(effectiveMaximizedPaneId && effectiveMaximizedPaneId !== pane.id);
     const paneProject = projectsById.get(pane.projectId);
+    const preview = pane.projectId === activeProject.id && pane.conversationId === previewId;
     const initialConv = entriesByConversationId.get(pane.conversationId);
     const checkoutId = knownCheckouts.has(pane.conversationId)
       ? (knownCheckouts.get(pane.conversationId) ?? null)
@@ -901,7 +905,7 @@ export function SplitWorkspace({
           onFocusPane(pane.id);
         }}
       >
-        {!paneProject || !paneProject.open ? (
+        {!paneProject || (!paneProject.open && !preview) ? (
           <section className="panel chat-pane chat-pane-empty">
             <div className="split-pane-placeholder-head">
               <span className="split-pane-placeholder-title">

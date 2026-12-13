@@ -1,3 +1,4 @@
+import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
@@ -325,10 +326,13 @@ export function AgentLoaderEditor({
         ...(testEffort ? { reasoning_effort: testEffort } : {}),
       }
     : null;
+  const effectiveCatalog = loaded?.catalog.reason === 'MODEL_CATALOG_DEFERRED'
+    ? (backgroundCatalog ?? loaded.catalog)
+    : loaded?.catalog;
   const modelProblem =
     loaded?.profile.provider === "dsh" &&
     !testModel &&
-    !loaded.catalog.current_model
+    !effectiveCatalog?.current_model
       ? agentT("请选择本次测试使用的模型", "Choose a model for this test")
       : null;
   return (
@@ -500,10 +504,11 @@ export function AgentLoaderEditor({
           onClick={() => setAdvanced(true)}
         >{agentT("高级设置", "Advanced settings")}</Button>
       </div>
+      {provider === 'minimax' && <MinimaxPlanHelp />}
       {loading && <Notice tone="muted" title={agentT("正在加载 Agent…", "Loading Agent…")}
         action={<Button small onClick={stopLoading}>{agentT("停止加载", "Stop loading")}</Button>} />}
       {loadStopped && !loading && <Notice tone="muted" title={agentT("已停止加载，可重新加载或选择其他位置。", "Loading stopped. Reload or choose another location.")} />}
-      {loaded && (
+      {loaded && effectiveCatalog && (
         <section
           className="panel"
           style={{ padding: 16 }}
@@ -526,10 +531,6 @@ export function AgentLoaderEditor({
             </Pill>
           </div>
           {(() => {
-            const effectiveCatalog =
-              loaded.catalog.reason === 'MODEL_CATALOG_DEFERRED'
-                ? (backgroundCatalog ?? loaded.catalog)
-                : loaded.catalog;
             const catalogReason = effectiveCatalog.reason ?? effectiveCatalog.cache?.refresh_error;
             const configIssue =
               catalogReason === 'CODEX_CONFIG_UNREADABLE' ||
@@ -606,7 +607,7 @@ export function AgentLoaderEditor({
             profile={testProfile}
             provider={provider}
             node={node}
-            problem={modelProblem}
+            inferenceProblem={modelProblem}
             onResult={report}
             onActivityChange={setTesting}
             friendly

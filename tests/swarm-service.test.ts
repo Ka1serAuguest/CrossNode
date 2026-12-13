@@ -403,6 +403,9 @@ test('swarm_status exposes a sanitized last_error per member and null for health
   const status = await h.service.invoke(grant, 'swarm_status', {});
   const members = status.members as Array<{ name: string; last_error: unknown }>;
   const failed = members.find((m) => m.name === 'probe-1');
+  assert.ok(failed && 'last_activity_age_ms' in failed && Number(failed.last_activity_age_ms) >= 0);
+  assert.ok('local_process_alive' in failed && failed.local_process_alive === null);
+  assert.ok(!('active_grant_id' in failed) && !('pid' in failed));
   assert.deepEqual(failed?.last_error, {
     code: 'NATIVE_PROVIDER_UNAVAILABLE',
     message: 'spawn failed with Authorization: [redacted]',

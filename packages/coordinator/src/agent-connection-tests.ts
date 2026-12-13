@@ -30,6 +30,7 @@ import { agentTestTimeoutSchema } from '../../agent-host/src/agent-test-timeout.
 import { startSessionDeadline } from '../../agent-host/src/session-time-limit.ts';
 import { agentTestResponseDiagnosticsSchema } from '../../agent-host/src/agent-test-diagnostics.ts';
 import { readAntigravityModelCatalog } from '../../agent-host/src/antigravity-model-catalog.ts';
+import { classifyAntigravityAcpVersion } from '../../agent-host/src/antigravity-runtime.ts';
 import { readMinimaxModelCatalog } from '../../agent-host/src/minimax-model-catalog.ts';
 import { readZcodeModelCatalog } from '../../agent-host/src/zcode-model-catalog.ts';
 import { readGrokModelCatalog } from '../../agent-host/src/grok-model-catalog.ts';
@@ -104,7 +105,7 @@ export interface AgentConnectionTest {
   project_access: false;
   tools_enabled: false;
   test_overrides: { web_search: 'disabled'; requested_max_turns: 1; max_turns_enforced: boolean };
-  cli_check?: { available: boolean; version: string | null; reason: string | null };
+  cli_check?: { available: boolean; version: string | null; version_verified?: boolean; reason: string | null };
   exit_code?: number | null;
   tool_calls?: number;
   latency_ms?: number;
@@ -326,6 +327,8 @@ export class AgentConnectionTests {
       record.cli_check = {
         available: probe.available,
         version: probe.version,
+        ...(record.provider === 'antigravity' && classifyAntigravityAcpVersion(probe.version) === 'unverified_newer'
+          ? { version_verified: false } : {}),
         reason: probe.reason,
       };
       if (state.abort.signal.aborted) throw new Error('Stopped');

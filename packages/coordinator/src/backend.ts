@@ -13,7 +13,7 @@ import os from 'node:os';
 import { randomBytes, createHash } from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
 import type { DatabaseSync } from 'node:sqlite';
-import { openSqliteDatabase } from '../../platform/src/sqlite.ts';
+import { enableIdleCompaction, openSqliteDatabase } from '../../platform/src/sqlite.ts';
 import { readRemoteBundleBytes } from '../../platform/src/protected-runtime.ts';
 import { buildBackendCapabilities } from './backend-capabilities.ts';
 import { dispatchManagementProcedure } from './backend-dispatch.ts';
@@ -473,6 +473,7 @@ export class Backend {
   terminalPreviews: TerminalPreviews;
   backups: Backups;
   updates: UpdateCoordinator;
+  private readonly stopCompaction: () => Promise<void>;
   private updateRpcCount = 0;
   private updateToolCount = 0;
   private updateServiceLock?: HostLock;
@@ -1954,6 +1955,7 @@ export class Backend {
     this.sessions.onEvent = (id, kind, payload) => {
       if (
         kind === 'reasoning.delta' ||
+        kind === 'stream.event' ||
         kind === 'message.delta' ||
         kind === 'tool.requested' ||
         kind === 'host.tool_result' ||
@@ -2186,6 +2188,11 @@ export class Backend {
       this.streamPruneTimer.unref();
     };
     scheduleStreamPrune(10_000);
+    this.stopCompaction = enableIdleCompaction(this.db, () =>
+      !this.closing && !this.updates.gated && !this.updateRpcCount && !this.updateToolCount &&
+      !this.sessions.live.size && !this.opening.size &&
+      [...this.hosts.values()].every(project => !project.busy && !project.maintenance && !project.commands.running.size),
+    );
   }
   private isAntigravityAuthBlocked(profile: Pick<AgentProfile, 'provider' | 'node_id' | 'executable' | 'executable_args' | 'environment_keys' | 'native_config'>): boolean {
     if (profile.provider !== 'antigravity') return false;
@@ -2417,6 +2424,7 @@ export class Backend {
         'system.capabilities',
         'projections.thread_shells',
         'projections.unread_summary',
+        'conversations.unread_counts',
         'system.preferences.get',
         'system.preferences.set',
         'system.fonts.list',
@@ -3031,7 +3039,14 @@ export class Backend {
       reconciliation: number | null;
       error: string | null;
     }> = [];
+    let sliceStarted = performance.now();
     for (const row of this.db.prepare('SELECT id FROM projects WHERE id NOT IN (SELECT project_id FROM project_removals) ORDER BY id').all()) {
+      // Yield between project transactions only. A cached zero also takes this
+      // path and no SQLite read lock is held while servicing other requests.
+      if (performance.now() - sliceStarted >= 8) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStarted = performance.now();
+      }
       const id = String(row.id),
         host = this.hosts.get(id);
       let owned: DatabaseSync | undefined;
@@ -4470,6 +4485,7 @@ export class Backend {
   }
   private async closeOwnedWork() {
     this.closing = true;
+    const compacted = this.stopCompaction();
     this.codexNetwork.close();
     this.catalogRefresh?.stop();
     this.accountRefresh?.stop();
@@ -4548,7 +4564,7 @@ export class Backend {
       this.shutdownStage('history_search', () => this.historySearch?.close()),
     ]);
     const finalResults = await Promise.allSettled([
-      this.shutdownStage('database', () => this.db.close()),
+      this.shutdownStage('database', async () => { await compacted; this.db.close(); }),
     ]);
     const updateLock = this.updateServiceLock; this.updateServiceLock = undefined;
     finalResults.push(...await Promise.allSettled([Promise.resolve().then(() => updateLock?.close())]));

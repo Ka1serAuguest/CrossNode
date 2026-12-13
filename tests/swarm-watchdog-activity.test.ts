@@ -306,6 +306,8 @@ test('SwarmService.recordSessionActivity and agent_sessions.last_activity_at pre
     // and db-active-worker has fresh agent_sessions.last_activity_at; silent-worker stays silent.
     h.advanceMs(190_000);
     h.service.recordSessionActivity(activeDispatch.session_id);
+    // Roster writes such as a deferred mention are not output from the worker.
+    h.store.updateMemberState(swarmId, 'silent-worker', { pending_wake_seq: 1 });
     h.db
       .prepare('UPDATE agent_sessions SET last_activity_at = ? WHERE id = ?')
       .run(new Date(h.getNow()).toISOString(), dbActiveDispatch.session_id);

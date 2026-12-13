@@ -91,7 +91,7 @@ export default [
     rules: workbenchRules,
   },
   {
-    files: ['packages/*/src/**/*.ts', 'scripts/**/*.ts'],
+    files: ['packages/*/src/**/*.ts', 'packages/workbench/*.ts', 'scripts/**/*.ts'],
     ignores: ['packages/workbench/src/**'],
     languageOptions: makeLanguageOptions(false),
     rules: backendRules,

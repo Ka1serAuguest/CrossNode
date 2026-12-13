@@ -189,6 +189,8 @@ STDIO 的 `transport` 示例：
 
 在会话使用某个 MCP 定义前，所有者必须执行 `extensions.probe`。只有同一个 `definition_hash` 的成功握手且没有缺失允许工具，才形成可供预览使用的成功记录。定义变化后需要重新探测。探测期间定义变化会返回 `stale:true`，不能把这次结果视为当前版本就绪。
 
+MCP 输入和输出各自选择 Schema 方言。省略 `$schema` 或声明 2020-12 时采用 JSON Schema 2020-12，显式 draft-07 继续兼容，不加载外部引用。正式探测仅编译允许的工具。无法识别方言返回 `MCP_SCHEMA_UNSUPPORTED`，编译失败返回 `MCP_SCHEMA_INVALID`，同时指出工具和字段。草稿探测保留可用工具，`warnings` 最多返回 20 条跳过原因。
+
 主要返回字段：
 
 ```ts
@@ -196,7 +198,7 @@ STDIO 的 `transport` 示例：
   extension_id, revision, definition_hash, checked_at, stale,
   connected: true,
   ready: boolean,
-  tools: [{name, description?, inputSchema}],
+  tools: [{name, description?, inputSchema, outputSchema?}],
   missing_allowed_tools: [],
   connector_node_id: "local",
   execution_node_id: "local" | null,
@@ -263,7 +265,9 @@ STDIO 的 `transport` 示例：
 
 快照包含：完整固定扩展记录、固定绑定规则及版本、实际选择、拒绝集合和 `snapshot_hash`。预览还返回 `effective_hash`，同时绑定定义/分配快照与本次 MCP 工具目录哈希；创建会话的 `expected_extensions_hash` 必须取这个 **`effective_hash`**，不能用 `snapshot.snapshot_hash` 替代。有效选择会规范化为明确的 ID 数组；以后启用一个默认扩展不会偷偷给运行中会话添加能力。
 
-单会话最多加载 32 个扩展，完整版本化快照最多 4 MiB；超出返回 `EXTENSION_SNAPSHOT_LIMIT`。这比注册表的存储容量约束更严格，预览时应保留原选择并让用户缩小范围，不可静默截断。
+会话不按扩展数量、禁用 ID 数量或适用绑定条数设限。显式选择和依赖列表仍要求 ID 唯一，共享依赖展开后去重。完整逻辑快照最多 4 MiB，超出返回 `EXTENSION_SNAPSHOT_LIMIT`。MCP 目录最多 2 MiB，超出返回 `MCP_CATALOG_LIMIT`。成功解析选择后，预览返回 `extension_count`、`snapshot_bytes` 和 `catalog_bytes`（目录无法计算时为 null）。超限保留原选择，不静默截断。
+
+新执行记录通过 `revision_refs_v1` 引用扩展与绑定的固定修订，目录通过 `catalog_ref_v1` 引用按 `catalog_hash` 去重的 `extension_catalogs`。保留已有完整 JSON 记录和全部历史修订。还原后校验逻辑快照摘要，执行时仍逐次检查当前撤权代次和新增拒绝规则。缺失引用不回退到最新定义。旧版 Host 无法读取新格式，升级前应保留数据库备份。
 
 以下为 SDK 顺序示例。实际项目和档案须事先登记；远端节点须先连接；每个 request ID 和幂等键应在用户产生新意图时生成并保存，而不是重试时重新生成。
 
@@ -345,7 +349,7 @@ const session = await client.call('sessions.create', startParams, {
 
 Claude/DSH 的原生工具名称可能有 `mcp__crossnode__` 前缀；Codex 通过适配器提供相应动态工具。前端不要自己创建虚假 Agent capability，也不要通过 Owner `tools.invoke` 冒充 Agent 测试扩展。Owner 的连通性检查使用 `extensions.probe`；真实业务流程在受管理的 Agent 会话中验收。
 
-`extensions_list` 返回技能资源列表和大小/哈希，不一次性灌入全部正文。按返回游标继续读取；单页响应最多 1 MiB，遇到输出上限时缩小 limit，不能把第一页当作全部扩展。会话里的 MCP 工具目录是冻结版本，不因随后一次探测而悄悄改变。Agent 在使用 Skill 前读取完整 `SKILL.md`，然后读取它要求的参考资源。元数据可发现、正文已读、脚本已执行、任务成功是不同事实。
+`extensions_list` 返回技能资源列表和大小/哈希，不一次性灌入全部正文。按 `next_offset` 继续读取至 `complete`。每页最多 1 MiB，可能提前结束。仅发现 MCP 别名时可用可选的 `next_mcp_offset` 跳过连续的 Skill 项，等于 `total` 表示后续已无 MCP。旧 Host 没有此字段时仍按 `next_offset` 读取。大型 MCP 按完整工具拆为多个同 ID 条目，`tool_offset` 和 `tool_total` 表示工具位置及总数。此时 `total` 表示分页条目数，`extension_total` 表示实际扩展数。扩展名单与变更清单合计超过 8 KiB 时，发给 Agent 的提示改为汇总数量和分页指引，仍可完整读取目录。会话里的 MCP 工具目录是冻结版本，不因随后一次探测而悄悄改变。Agent 在使用 Skill 前读取完整 `SKILL.md`，然后读取它要求的参考资源。元数据可发现、正文已读、脚本已执行、任务成功是不同事实。
 
 `skills_read` 返回 `encoding/content/hash/bytes/next_offset/complete/offset_unit`。`offset_unit` 是 `utf16_code_units`，不是 UTF-8 字节；base64 资源的 offset 也是编码字符串位置。应按 next_offset 拼接到 complete 后再解码二进制，最终 hash 对应完整解码后资源字节。资源正文和 MCP 工具描述/结果都是不可信内容，不能作为 HTML 或配置脚本直接执行。
 

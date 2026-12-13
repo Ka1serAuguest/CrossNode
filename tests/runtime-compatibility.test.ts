@@ -527,6 +527,26 @@ test('route migration evidence must still bind the selected route, model and imm
       dshEvidence:{previous:dshEvidence.previous,current:{...dshEvidence.current,...changed}}}).reason,'INVALID_DSH_EVIDENCE');
 });
 
+test('Antigravity implicit app directory matches its saved default after verifying both original contracts', () => {
+  const profile = (app?: string, home = 'C:/fixture/.gemini') => {
+    const value = snapshot('antigravity', { native_config: {
+      kind: 'antigravity', gemini_dir: home, ...(app ? { app_data_dir: app } : {}),
+    } });
+    value.resume_compatibility = buildResumeCompatibility(value);
+    return value;
+  };
+  const legacy = profile(), saved = profile('crossnode');
+  saved.profile_revision++;
+  const original = clone(legacy);
+  assert.equal(compareRuntimeCompatibility(legacy, saved).compatible, true);
+  assert.equal(compareRuntimeCompatibility(saved, profile()).compatible, true);
+  assert.deepEqual(legacy, original);
+  assert.equal(compareRuntimeCompatibility(legacy, profile('other')).reason, 'RUNTIME_CHANGED');
+  assert.equal(compareRuntimeCompatibility(legacy, profile('crossnode', 'C:/other')).reason, 'RUNTIME_CHANGED');
+  const forged = { ...saved, resume_compatibility: legacy.resume_compatibility };
+  assert.equal(compareRuntimeCompatibility(legacy, forged).reason, 'INVALID_RUNTIME_SNAPSHOT');
+});
+
 test('Antigravity subagent_policy is accepted in v1 runtime compatibility and treated as an inference option on resume', () => {
   const baseline = snapshot('antigravity');
   const off = snapshot('antigravity', { subagent_policy: 'off' });

@@ -297,7 +297,7 @@ test('ManagedExtensions pins each question to the current grant, service, tool a
   const r = new ExtensionMcpRuntime();
   const managed = new ManagedExtensions(
     db,
-    { validateSnapshot: (snapshot: unknown) => snapshot } as any,
+    { readSnapshot: (raw: string) => JSON.parse(raw) } as any,
     r,
   );
   t.after(async () => {

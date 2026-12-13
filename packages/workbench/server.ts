@@ -87,6 +87,37 @@ function equal(a: string, b: string) {
     y = Buffer.from(b);
   return x.length === y.length && timingSafeEqual(x, y);
 }
+// Limit both the database work and the inline payload. Only whole, contiguous
+// turns can serve as a history cursor. A large single reply gets a read-only
+// excerpt while the regular history request loads its complete representation.
+const initialTurnLimit = 4;
+function initialTurns(
+  rows: ReturnType<Backend['conversations']['messages']>,
+  total: number,
+  open: boolean,
+) {
+  let remaining = 256 * 1024 - 2;
+  let first = rows.length;
+  while (first > 0) {
+    const length = JSON.stringify(rows[first - 1]).length + (first < rows.length ? 1 : 0);
+    if (length > remaining) break;
+    remaining -= length;
+    first--;
+  }
+  const tail = rows.slice(first);
+  if (open && total === tail.length) return { messages: tail };
+  const latest = rows.at(-1);
+  const excerpt = !tail.length && latest && !latest.goal && !latest.swarm
+    ? (latest.assistant_output?.messages.at(-1)?.text || latest.assistant_text).slice(0, 1600)
+    : '';
+  return {
+    preview_messages: tail,
+    ...(excerpt ? { preview_excerpt: excerpt } : {}),
+    ...(open && tail.length && tail.every(turn => turn.status === 'succeeded' && !turn.assistant_output?.rebuilding)
+      ? { preview_before: tail[0].id } : {}),
+  };
+}
+
 export class WorkbenchServer {
   private readonly initialProjectId: string;
   get control(): LocalControl {
@@ -164,16 +195,12 @@ export class WorkbenchServer {
     } catch {
       // Optional cursor seed falls back to client localStorage/0.
     }
-    const unread_counts = this.backend.projections.unreadSummary().items;
-    const projects = this.backend.db
-      .prepare(
-        'SELECT id FROM projects WHERE id NOT IN (SELECT project_id FROM project_removals) ORDER BY created_at',
-      )
-      .all()
-      .map((r) => this.backend.project(String(r.id)));
+    // Cross-project counts are fetched after the first useful paint. The system
+    // cursor above still covers changes committed while that first read runs.
+    const projects = this.backend.projectsList();
 
-    // Pre-populate the default/remembered open project's sidebar and active agent chat
-    // so the initial render paints without a post-mount RPC waterfall.
+    // A saved project can be closed at process start. Seed only its catalogue data.
+    // The client sees the URL fragment and decides whether to reopen the project.
     let sessions:
       | {
           project_id: string;
@@ -182,65 +209,70 @@ export class WorkbenchServer {
             conversation_id: string;
             conversation: ReturnType<Backend['conversations']['get']>;
             messages?: ReturnType<Backend['conversations']['messages']>;
-            interjections: ReturnType<Backend['conversations']['interjections']['list']>;
-            calls: ReturnType<Backend['conversationCalls']['list']>;
-            feedback: ReturnType<Backend['conversationFeedback']['list']>;
+            preview_messages?: ReturnType<Backend['conversations']['messages']>;
+            preview_before?: string;
+            preview_excerpt?: string;
+            interjections?: ReturnType<Backend['conversations']['interjections']['list']>;
+            calls?: ReturnType<Backend['conversationCalls']['list']>;
+            feedback?: ReturnType<Backend['conversationFeedback']['list']>;
           };
         }
       | undefined;
     try {
       const remembered = preferences.last_route;
-      const targetProjectId =
-        remembered?.project_id && this.backend.hosts.has(remembered.project_id)
-          ? remembered.project_id
-          : this.backend.hosts.has(this.initialProjectId)
-            ? this.initialProjectId
-            : projects.find((project) => project.open)?.id;
-      if (targetProjectId && (!remembered || remembered.view === 'sessions')) {
-        try {
-          stream_cursors['project:' + targetProjectId] = this.backend.eventState({
-            source: 'project',
-            project_id: targetProjectId,
-          });
-        } catch {
-          // Optional project cursor seed.
+      const target = remembered
+        ? projects.find((project) => project.id === remembered.project_id)
+        : projects.find((project) => project.id === this.initialProjectId && project.open)
+          ?? projects.find((project) => project.open);
+      if (target && (!remembered || remembered.view === 'sessions')) {
+        const targetProjectId = target.id;
+        if (target.open) {
+          try {
+            stream_cursors['project:' + targetProjectId] = this.backend.eventState({
+              source: 'project',
+              project_id: targetProjectId,
+            });
+          } catch {
+            // Optional project cursor seed.
+          }
         }
         const conversations = this.backend.conversations.list({
           project_id: targetProjectId,
           limit: 40,
         });
         let active: NonNullable<typeof sessions>['active'];
-        const requestedItem =
-          remembered?.project_id === targetProjectId && remembered.view === 'sessions'
-            ? remembered.item
-            : null;
+        const requestedItem = remembered?.item;
         const activeId = requestedItem && !/^(teamchat|teamrun)-/.test(requestedItem)
           ? requestedItem
-          : (conversations[0]?.id ?? null);
+          : conversations[0]?.id;
         if (activeId) {
           try {
-            const conversation =
-              conversations.find((item) => item.id === activeId) ??
-              this.backend.conversations.get(activeId);
-            if (!conversation.deleted && conversation.project_id === targetProjectId) {
-              const profile =
-                conversation.agent_profile ??
-                this.backend.agentProfiles.get(conversation.agent_profile_id);
-              this.backend.prewarmRuntime(profile.node_id);
-              const messages = this.backend.conversations.messages({
-                conversation_id: activeId,
-                limit: 40,
-              });
-              const includeMessages = JSON.stringify(messages).length <= 256 * 1024;
+            // The saved chat can be outside the first page. Verify its scope before
+            // loading any detail, including when a stale route points at a sidecar.
+            const conversation = conversations.find((item) => item.id === activeId) ??
+              (this.backend.db.prepare(
+                'SELECT 1 FROM conversations WHERE project_id=? AND id=? AND deleted_at IS NULL AND archived_at IS NULL AND sidecar_of IS NULL',
+              ).get(targetProjectId, activeId) ? this.backend.conversations.get(activeId) : undefined);
+            if (conversation && !conversation.deleted && !conversation.archived && conversation.project_id === targetProjectId) {
+              // Closed projects have no Host change scan or runtime prewarm.
+              // Keep their preview provisional until the project opens.
+              if (target.open) {
+                const profile = conversation.agent_profile ?? this.backend.agentProfiles.get(conversation.agent_profile_id);
+                this.backend.prewarmRuntime(profile.node_id);
+              }
+              const rows = this.backend.conversations.messages(
+                { conversation_id: activeId, limit: target.open ? initialTurnLimit : 1 },
+                { includeChanges: target.open },
+              );
               active = {
                 conversation_id: activeId,
                 conversation,
-                ...(includeMessages ? { messages } : {}),
-                interjections: this.backend.conversations.interjections.list({
-                  conversation_id: activeId,
-                }),
-                calls: this.backend.conversationCalls.list({ conversation_id: activeId }),
-                feedback: this.backend.conversationFeedback.list({ conversation_id: activeId }),
+                ...initialTurns(rows, conversation.turn_count, target.open),
+                ...(target.open ? {
+                  interjections: this.backend.conversations.interjections.list({ conversation_id: activeId }),
+                  calls: this.backend.conversationCalls.list({ conversation_id: activeId }),
+                  feedback: this.backend.conversationFeedback.list({ conversation_id: activeId }),
+                } : {}),
               };
             }
           } catch {
@@ -261,9 +293,7 @@ export class WorkbenchServer {
     return {
       projects,
       preferences,
-      unread_counts,
       agent_profiles_all: this.backend.agentProfiles.list(true),
-      pending: await this.backend.pendingSummary(),
       character_animations: this.backend.characterAnimations.catalogue(),
       ...(sessions ? { sessions } : {}),
       ...(Object.keys(stream_cursors).length ? { stream_cursors } : {}),
@@ -326,7 +356,7 @@ export class WorkbenchServer {
             if (url.pathname === '/' && req.method === 'GET') {
               const locale = this.backend.preferences.get().locale;
               const html = Buffer.from(
-                this.activationGate.renderActivationPageHtml(styleNonce, locale),
+                await this.activationGate.renderActivationPageHtml(styleNonce, locale),
                 'utf8',
               );
               res.writeHead(200, {
@@ -338,7 +368,7 @@ export class WorkbenchServer {
             }
             if (url.pathname === '/__beta_gate.js' && req.method === 'GET') {
               const locale = this.backend.preferences.get().locale;
-              const js = Buffer.from(this.activationGate.activationPageScript(locale), 'utf8');
+              const js = Buffer.from(await this.activationGate.activationPageScript(locale), 'utf8');
               res.writeHead(200, {
                 'Content-Type': 'text/javascript; charset=utf-8',
                 'Content-Length': js.length,

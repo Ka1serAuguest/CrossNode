@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useState, type ComponentType, type ReactNode } from 'react';
+import { Component, Suspense, lazy, useEffect, useState, type ComponentType, type ReactNode } from 'react';
 import { t } from './lib-i18n.ts';
 import { StartupStage } from './ui-boot-stage.tsx';
 
@@ -61,4 +61,50 @@ export function lazyView<P extends object>(
       </ViewLoadBoundary>
     );
   };
+}
+
+/** The first chat route is already modulepreloaded. Start evaluating it while
+ * restoring navigation, and commit on resolution without a Suspense retry.
+ * Other routes retain normal lazy loading and the same retry UI. */
+export function startupView<P extends object>(
+  load: () => Promise<{ default: ComponentType<P> }>,
+  options: { label: () => string },
+) {
+  let resolved: ComponentType<P> | undefined;
+  let pending: Promise<ComponentType<P>> | undefined;
+  function resolve() {
+    return pending ??= load().then(module => {
+      resolved = module.default;
+      return resolved;
+    }).catch(error => {
+      pending = undefined;
+      throw error;
+    });
+  }
+  function Content(props: P) {
+    const [View, setView] = useState(() => resolved);
+    const [failure, setFailure] = useState<unknown>();
+    useEffect(() => {
+      if (View) return;
+      let mounted = true;
+      void resolve().then(
+        component => { if (mounted) setView(() => component); },
+        error => { if (mounted) setFailure(() => error); },
+      );
+      return () => { mounted = false; };
+    }, [View]);
+    if (failure) throw failure;
+    return View ? <View {...props} /> : <StartupStage label={options.label()} />;
+  }
+  function Route(props: P) {
+    const [revision, retry] = useState(0);
+    return (
+      <ViewLoadBoundary retry={() => retry(value => value + 1)}>
+        <Suspense fallback={<StartupStage label={options.label()} />}>
+          <Content key={revision} {...props} />
+        </Suspense>
+      </ViewLoadBoundary>
+    );
+  }
+  return Object.assign(Route, { preload: () => { void resolve().catch(() => {}); } });
 }

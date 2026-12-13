@@ -74,10 +74,16 @@ test('initial shell excludes routes, terminal and animation editor JavaScript', 
   assert.ok(
     Object.values(outputs).some((output) => output.entryPoint?.endsWith('ui-terminal.tsx')),
   );
+  const sessions = Object.keys(outputs).find(key => outputs[key].entryPoint?.endsWith('view-sessions-entry.tsx'));
+  assert.ok(sessions);
+  visit(sessions);
+  const preloaded = [...visited].flatMap(key => Object.keys(outputs[key].inputs));
+  assert.ok(!preloaded.some(input => /opencc-js|lib-zh-tw\.ts/.test(input)), 'the default sessions route must not preload dictionaries');
+  assert.ok(Object.values(outputs).some(output => output.entryPoint?.endsWith('lib-zh-tw.ts')));
 });
 
-test(
-  'split feature HTTP failure retries the actual chunk without resetting sibling state',
+for (const loader of ['lazyView', 'startupView']) test(
+  loader + ' split feature HTTP failure retries the actual chunk without resetting sibling state',
   { timeout: 30000 },
   async (t) => {
     const bundle = await build({
@@ -86,8 +92,8 @@ test(
         loader: 'tsx',
         contents: `
     import {useState} from 'react'; import {createRoot} from 'react-dom/client';
-    import {lazyView} from './packages/workbench/src/ui-lazy-view.tsx';
-    const Feature = lazyView(() => import('fixture-feature'));
+    import {${loader} as loadView} from './packages/workbench/src/ui-lazy-view.tsx';
+    const Feature = loadView(() => import('fixture-feature'), {label:()=>'Loading feature'});
     function Fixture() { const [open,setOpen]=useState(false);const [count,setCount]=useState(0);
       return <><button onClick={()=>setCount(count+1)}>Count {count}</button>
         <button onClick={()=>setOpen(true)}>Open feature</button>{open&&<Feature label="Feature ready"/>}</>;

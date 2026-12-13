@@ -1005,6 +1005,27 @@ export function OverviewPane({
     return parts.join(' · ');
   }, [gitStats, hasAnyGitChanges]);
 
+  const extensionIssueText = (() => {
+    const issues = extPreview?.blocking_issues ?? [];
+    if (extPreview && 'snapshot_bytes' in extPreview && typeof extPreview.snapshot_bytes === 'number' &&
+        issues.some(issue => issue.code === 'EXTENSION_SNAPSHOT_LIMIT')) {
+      const size = extPreview.snapshot_bytes.toLocaleString();
+      return tr(
+        `${extPreview.extension_count} 项扩展的快照共 ${size} 字节，超过 4 MiB`,
+        `Snapshot for ${extPreview.extension_count} extensions exceeds 4 MiB (${size} bytes)`,
+      );
+    }
+    if (extPreview && 'catalog_bytes' in extPreview && typeof extPreview.catalog_bytes === 'number' &&
+        issues.some(issue => issue.code === 'MCP_CATALOG_LIMIT')) {
+      const size = extPreview.catalog_bytes.toLocaleString();
+      return tr(`MCP 工具目录共 ${size} 字节，超过 2 MiB`, `MCP catalog exceeds 2 MiB (${size} bytes)`);
+    }
+    return tr(
+      `有 ${issues.length} 项扩展配置待处理`,
+      `${issues.length} extension issue${issues.length === 1 ? '' : 's'} need attention`,
+    );
+  })();
+
   // Derived Connectors list (deduplicated)
   const { connectorItems, blockingIssues } = useMemo(() => {
     const items = new Map<string, ConnectorDisplayItem>();
@@ -1500,10 +1521,7 @@ export function OverviewPane({
                   >
                     <Icon name="alert" size={14} />
                     <span>
-                      {tr(
-                        `有 ${blockingIssues.length} 项扩展配置待处理`,
-                        `${blockingIssues.length} extension issue${blockingIssues.length === 1 ? '' : 's'} need attention`,
-                      )}
+                      {extensionIssueText}
                     </span>
                   </div>
                 ) : null}

@@ -104,6 +104,20 @@ export function sysHelperBootInfo(): Promise<SysHelperBootInfo> {
   return runJsonAsync<SysHelperBootInfo>(['boot-info'], 4000, 16384);
 }
 
+/** The coordinator needs the same machine identifier before it can construct Nodes.
+ * Bound the extra wait on hosts where enumerating drives is unusually slow. */
+export function sysHelperMachineGuidSync(): string | undefined {
+  if (!hasWindowsSysHelper()) return;
+  try {
+    const { machine } = runJsonSync<SysHelperBootInfo>(['boot-info'], 1000, 16384);
+    const guid = typeof machine === 'string' ? machine.trim() : '';
+    if (/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(guid)) return guid;
+  } catch {
+    // Older helpers and unavailable drives must still allow the legacy registry query.
+  }
+  return undefined;
+}
+
 export function sysHelperFixedDrives(): Promise<SysHelperFixedDrive[]> {
   return runJsonAsync<SysHelperFixedDrive[]>(['fixed-drives'], 4000, 65536);
 }

@@ -305,7 +305,7 @@ export function nativeSessionActivity(
   if (provider === 'dsh') {
     if (
       native.method === 'crossnode/activity' &&
-      ['thinking', 'waiting_model'].includes(params.phase)
+      ['thinking', 'responding', 'waiting_model'].includes(params.phase)
     )
       return activityHint(params.phase);
     if (

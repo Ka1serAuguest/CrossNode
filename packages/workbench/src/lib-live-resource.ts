@@ -49,7 +49,7 @@ export function useLiveResource<T>(
   key: string,
   loader: (signal: AbortSignal) => Promise<T>,
   initialData?: T,
-  options?: { skipInitialFetch?: boolean },
+  options?: { skipInitialFetch?: boolean; enabled?: boolean },
 ) {
   type State = { key: string; data?: T; error?: ApiError; loading: boolean };
   const skipInitialKey = useRef<string | null>(
@@ -65,7 +65,9 @@ export function useLiveResource<T>(
   const initialRef = useRef(initialData);
   initialRef.current = initialData;
   const refresh = useRef<ReturnType<typeof createSerialRefresh> | null>(null);
+  const enabled = options?.enabled ?? true;
   useEffect(() => {
+    if (!enabled) return;
     const controller = new AbortController();
     const seed = initialRef.current;
     const current = createSerialRefresh(async () => {
@@ -114,7 +116,7 @@ export function useLiveResource<T>(
       controller.abort();
       if (refresh.current === current) refresh.current = null;
     };
-  }, [key]);
+  }, [key, enabled]);
   const reload = useCallback((immediate = false) => refresh.current?.request(immediate), []);
   const current: State =
     state.key === key

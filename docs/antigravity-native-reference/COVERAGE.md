@@ -8,11 +8,11 @@
 
 | 清单 | 唯一条目 | 范围 |
 | --- | ---: | --- |
-| Antigravity CLI | 239 | 官方参数/交互命令/键位、headless 输入输出、ACP 参数/命令通告/`session/fork` 与 `session/resume`、本机帮助（含截至 2026-12-12 的补录） |
+| Antigravity CLI | 240 | 官方参数、交互命令、键位、headless 输入输出、ACP 参数、命令通告、配置选择、分支和恢复、本机帮助（截至 2026-12-13 补录） |
 | Antigravity 配置 | 161 | 官方设置 schema（包含 defs）、MCP、Hooks、公开环境变量与工具标识 |
 | Python Agent SDK 0.1.23 | 865 | 43 个非测试非生成 Python 文件的非私有声明；重载归组 |
 | Gemini CLI | 397 | 固定源码文档的参数、配置、环境变量、命令拼写、事件、退出码及 ACP dispatcher方法 |
-| 合计 | 1662 | 按各产品及所属对象的唯一键计数，不代表 1662 种独立用户功能 |
+| 合计 | 1663 | 按各产品及所属对象的唯一键计数，不代表 1663 种独立用户功能 |
 
 SDK 根显式导出 39 项；声明表含 156 classes、263 fields、181 methods、56 properties、72 functions、47 aliases、90 values。Pydantic 自动生成成员、生成 protobuf、私有继承实现不扩展成手写公共清单，继承字段按 bases 和 SDK 分册查看。Gemini core 全部导出类型尚未逐个静态枚举，本次列为资料范围外，不能宣称已覆盖整个 npm 包。
 
@@ -35,6 +35,10 @@ SDK 根显式导出 39 项；声明表含 156 classes、263 fields、181 methods
 ## 2026-11-23 `/compact` 实机补录
 
 补录 [Antigravity `/compact` 文档](https://antigravity.google/docs/commands/compact/)与 [ACP 命令通告规范](https://agentclientprotocol.com/protocol/slash-commands)，不改写 11 月 10 日的原始网页快照。学校主机 Windows `agy 1.5.14` 实机确认冷 `session/load` 后可异步通告 `/compact`；本次 Crossnode 持久 Worker 已在隔离会话中生成原生检查点，并在相同会话续聊。这个分项不代表其他斜杠命令、真实工程历史或桌面重启生命周期都已验收。
+
+## 2026-12-13 ACP 配置选项补录
+
+补录 `acp-method:session/set_config_option`。依据[配置选项协议](https://agentclientprotocol.com/protocol/v1/session-config-options)和隔离测试记录分组及模式选择。真实新版 agy 仅通告配置选项的路径未实测。保留原始网页采集统计。
 
 ## 2026-12-12 ACP `session/resume` 补录
 

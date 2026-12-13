@@ -1,3 +1,4 @@
+import { useWordWrap } from './ui-word-wrap.tsx';
 import { useLocale, t, type Locale } from './lib-i18n.ts';
 import { Fragment, memo, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { highlightSafe, languageOf, type Token } from "./lib-highlight.ts";
@@ -344,6 +345,7 @@ export const CodeBlock = memo(function CodeBlock({
   live?: boolean;
 }) {
   useLocale();
+  const wrap = useWordWrap('markdown');
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const isLive = Boolean(live);
@@ -404,18 +406,20 @@ export const CodeBlock = memo(function CodeBlock({
     }, event.currentTarget);
   };
   return (
-    <figure className="md-pre" data-lang={languageOf(lang) ?? undefined} onContextMenu={openMenu}>
+    <figure {...wrap.props} className="md-pre" data-lang={languageOf(lang) ?? undefined} onContextMenu={openMenu}>
       <figcaption className="md-pre-head">
         <span className="md-pre-lang">{lang || t("代码", "Code")}</span>
         {isLive ? <span className="md-pre-live">{t("生成中…", "Generating…")}</span> : null}
+        {wrap.button}
         <button
           type="button"
+          aria-label={copied ? t("已复制", "Copied") : t("复制", "Copy")}
           className="md-pre-copy"
           onClick={() => void copy()}
           aria-live="polite"
         >
           <Icon name={copied ? "check" : "copy"} size={13} />
-          {copied ? t("已复制", "Copied") : t("复制", "Copy")}
+          <span>{copied ? t("已复制", "Copied") : t("复制", "Copy")}</span>
         </button>
       </figcaption>
       {display.truncated ? (

@@ -1,3 +1,4 @@
+import { MinimaxPlanHelp } from './ui-minimax-plan.tsx';
 import { t as agentT, useLocale } from './lib-i18n.ts';
 import { useState } from "react";
 import { AgentLoaderEditor } from "./form-agent-load.tsx";
@@ -723,6 +724,7 @@ function AdvancedProfileEditor({
         />
       </Field>
 
+      {draft.provider === 'minimax' && <MinimaxPlanHelp />}
       <div className="stack tight">
         <label className="check">
           <input

@@ -11,7 +11,7 @@ import { assertInstalledUpdateComplete } from './installed-update-state.ts';
 import { assertUpdateSchemaCompatible } from '../packages/coordinator/src/update-coordinator.ts';
 import { NativeUpdateControl } from '../packages/coordinator/src/native-update-control.ts';
 import { ApplicationConnectionLease } from '../packages/connection-service/src/application.ts';
-import { acquireHostLock } from '../packages/p0-host/src/lock.ts';
+import { acquireDesktopLock, acquireHostLock } from '../packages/p0-host/src/lock.ts';
 import {
   closeProtectedArchive,
   getProtectedArchive,
@@ -41,7 +41,8 @@ const configReady = performance.now();
 // Project Host locks still belong to the individual open/close lifecycle.
 const applicationState = path.join(config.state_dir, 'workbench-runtime');
 await fs.mkdir(applicationState, { recursive: true, mode: 0o700 });
-const applicationLock = await acquireHostLock(applicationState);
+const desktop = process.argv.includes('--desktop');
+const applicationLock = await (desktop ? acquireDesktopLock(applicationState) : acquireHostLock(applicationState));
 const appLockReady = performance.now();
 let host: Host;
 try { host = await Host.open(config); }
@@ -87,7 +88,6 @@ const server = new WorkbenchServer(
 );
 serverRef = server;
 const backendReady = performance.now();
-const desktop = process.argv.includes('--desktop');
 // Stable per-storage loopback port lets WebView2 keep HTTP disk cache and V8
 // bytecode cache across launches, falling back transparently to port 0 if busy.
 const preferredPort =

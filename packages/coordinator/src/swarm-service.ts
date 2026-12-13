@@ -141,6 +141,8 @@ const UNRESUMABLE_NATIVE_SESSION_ERRORS = new Set([
   'NATIVE_SESSION_UNCONFIRMED',
 ]);
 
+import { dshFailureCause } from '../../contracts/src/dsh-failure.ts';
+
 export interface SwarmTurnSettlement {
   outcome: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
   final_assistant_text?: string;
@@ -148,7 +150,7 @@ export interface SwarmTurnSettlement {
   tree_hash?: string | null;
   fail_cmd_signature?: string | null;
   native_session_id?: string | null;
-  error?: { code: string; message: string } | null;
+  error?: { code: string; message: string; subcode?: string } | null;
 }
 
 export interface SwarmUrgentDeliveryReceipt {
@@ -219,7 +221,7 @@ export interface SwarmServicePorts {
     conversationRuntimes?: Pick<
       Sessions['conversationRuntimes'],
       'interjectionCapabilityForSession' | 'interjectForSession'
-    >;
+    > & Partial<Pick<Sessions['conversationRuntimes'], 'localProcessAliveForSession'>>;
   };
   issueGrant: (input: {
     project_id: string;
@@ -3052,7 +3054,13 @@ export class SwarmService {
             permission: member.permission,
             checkout_id: member.checkout_id,
           },
-          members: snap.members.map((m) => ({
+          members: this.memberProbes(snap.swarm, snap.members).map(({ member: m, ...probe }) => ({
+            last_activity_age_ms: Math.max(0, this.nowMs() - probe.last_activity_ms),
+            activity_phase: probe.activity_phase,
+            activity_source: probe.activity_source,
+            waiting_for: probe.scheduler?.state === 'queued' ? 'queue' : probe.waiting_for,
+            running_commands_count: probe.running_commands_count,
+            local_process_alive: probe.local_process_alive,
             name: m.name,
             provider: m.provider,
             node_id: m.node_id,
@@ -6121,14 +6129,15 @@ export class SwarmService {
           checkoutId,
         );
         const sessionResult = session.result as {
-          error?: { code?: string; message?: string };
+          error?: { code?: string; message?: string; subcode?: unknown };
           stop_reason?: unknown;
           stderr?: unknown;
         } | null;
         const sessionError = sessionResult?.error;
-        let settlementError: { code: string; message: string } | null =
+        let settlementError: SwarmTurnSettlement['error'] =
           sessionError && typeof sessionError.message === 'string' && sessionError.message.trim()
-            ? { code: String(sessionError.code ?? 'RUNTIME_FAILED'), message: sessionError.message }
+            ? { code: String(sessionError.code ?? 'RUNTIME_FAILED'), message: sessionError.message,
+                ...(sessionError.code === 'NATIVE_PROVIDER_FAILED' ? dshFailureCause(sessionError.subcode) : {}) }
             : null;
         if (outcome === 'failed' && !settlementError) {
           const stopReason = sessionResult?.stop_reason;
@@ -7370,6 +7379,73 @@ export class SwarmService {
     return triggered;
   }
 
+  private memberProbes(swarm: SwarmRecord, members: SwarmMemberRecord[]) {
+    let host: Host | null = null;
+    try {
+      host = this.ports.host(swarm.project_id);
+    } catch {
+      host = null;
+    }
+
+    return members.map((m): SwarmWatchdogMemberProbe => {
+      const id = m.active_session_id;
+      const live = id ? this.ports.sessions.live?.get(id) : undefined;
+      const key = this.memberKey(swarm.id, m.name);
+      const trackedMs = this.memberActivityMs.get(key) ?? 0;
+      const updatedMs = Date.parse(m.updated_at) || 0;
+      let sessionLastActivityMs = 0;
+      if (m.active_session_id) {
+        try {
+          const row = this.db
+            .prepare('SELECT last_activity_at FROM agent_sessions WHERE id = ?')
+            .get(m.active_session_id) as { last_activity_at?: unknown } | undefined;
+          if (typeof row?.last_activity_at === 'string') {
+            sessionLastActivityMs = Date.parse(row.last_activity_at) || 0;
+          }
+        } catch {
+          /* Table or column may be absent in minimal unit-test DBs. */
+        }
+      }
+      const commands = m.active_grant_id ? host?.runningCommandActivity?.(m.active_grant_id) : undefined;
+      const runningCommandsCount = commands?.count ?? 0;
+      // A queued mention can touch the roster before the worker receives it.
+      const progressMs = Math.max(trackedMs, sessionLastActivityMs, commands?.lastOutputMs ?? 0,
+        live?.last_activity_at ? Date.parse(live.last_activity_at) || 0 : 0);
+      const lastActivityMs = id && progressMs ? progressMs : Math.max(progressMs, updatedMs);
+      let schedulerInfo: SwarmWatchdogSchedulerInfo | undefined;
+      if (m.active_session_id && this.ports.scheduler) {
+        const sched = this.ports.scheduler.session(m.active_session_id);
+        if (sched) {
+          schedulerInfo =
+            sched.state === 'queued'
+              ? {
+                  state: 'queued',
+                  reason: sched.reason,
+                  constraint_source: sched.constraint_source,
+                  blocked_by: sched.blocked_by,
+                  queued_since_ms: Date.parse(sched.since) || lastActivityMs,
+                }
+              : {
+                  state: 'admitted',
+                  reason: sched.reason,
+                };
+        }
+      }
+      return {
+        member: m,
+        activity_phase: live?.activity?.phase ?? null,
+        activity_source: live?.activity?.source ?? null,
+        waiting_for: live?.waiting_for_approval || live?.waiting_for_input ? 'user'
+          : runningCommandsCount ? 'command' : live?.active_tool ? 'tool' : null,
+        local_process_alive: id ? live?.localProcessAlive?.() ??
+          this.ports.sessions.conversationRuntimes?.localProcessAliveForSession?.(id) ?? null : null,
+        last_activity_ms: lastActivityMs,
+        running_commands_count: runningCommandsCount,
+        ...(schedulerInfo ? { scheduler: schedulerInfo } : {}),
+      };
+    });
+  }
+
   /**
    * Batch D: Execute one deterministic 0-Token Watchdog pass across all active Swarms.
    */
@@ -7381,66 +7457,12 @@ export class SwarmService {
     const activeSwarms = this.store.listSwarms().filter((s) => s.status === 'active');
 
     for (const swarm of activeSwarms) {
-      let host: Host | null = null;
-      try {
-        host = this.ports.host(swarm.project_id);
-      } catch {
-        host = null;
-      }
-
       const members = this.store.listMembers(swarm.id);
       const watchdogState = this.store.getWatchdogState(swarm.id);
       const latestBoard = this.store.readBoardMessages(swarm.id, { limit: 1 }).messages.at(-1);
       const lastBoardActivityMs = latestBoard ? Date.parse(latestBoard.created_at) || null : null;
 
-      const probes: SwarmWatchdogMemberProbe[] = members.map((m) => {
-        const key = this.memberKey(swarm.id, m.name);
-        const trackedMs = this.memberActivityMs.get(key) ?? 0;
-        const updatedMs = Date.parse(m.updated_at) || 0;
-        let sessionLastActivityMs = 0;
-        if (m.active_session_id) {
-          try {
-            const row = this.db
-              .prepare('SELECT last_activity_at FROM agent_sessions WHERE id = ?')
-              .get(m.active_session_id) as { last_activity_at?: unknown } | undefined;
-            if (typeof row?.last_activity_at === 'string') {
-              sessionLastActivityMs = Date.parse(row.last_activity_at) || 0;
-            }
-          } catch {
-            /* Table or column may be absent in minimal unit-test DBs. */
-          }
-        }
-        const lastActivityMs = Math.max(trackedMs, updatedMs, sessionLastActivityMs);
-        const runningCommandsCount =
-          host && typeof host.runningCommandsForCheckout === 'function'
-            ? host.runningCommandsForCheckout(m.checkout_id)
-            : 0;
-        let schedulerInfo: SwarmWatchdogSchedulerInfo | undefined;
-        if (m.active_session_id && this.ports.scheduler) {
-          const sched = this.ports.scheduler.session(m.active_session_id);
-          if (sched) {
-            schedulerInfo =
-              sched.state === 'queued'
-                ? {
-                    state: 'queued',
-                    reason: sched.reason,
-                    constraint_source: sched.constraint_source,
-                    blocked_by: sched.blocked_by,
-                    queued_since_ms: Date.parse(sched.since) || lastActivityMs,
-                  }
-                : {
-                    state: 'admitted',
-                    reason: sched.reason,
-                  };
-          }
-        }
-        return {
-          member: m,
-          last_activity_ms: lastActivityMs,
-          running_commands_count: runningCommandsCount,
-          ...(schedulerInfo ? { scheduler: schedulerInfo } : {}),
-        };
-      });
+      const probes = this.memberProbes(swarm, members);
 
       const hasActiveSchedules = this.store.schedules
         .list(swarm.id)
