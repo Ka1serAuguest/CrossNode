@@ -14,66 +14,6 @@ export const browserDockBridge = () => (window as Window & {
   crossnodeDesktop?: DesktopBrowserBridge;
 }).crossnodeDesktop;
 
-/** Logical right-half bounds the desktop shell hands back after snapping CrossNode left. */
-export type EdgeDockBounds = { left: number; top: number; width: number; height: number };
-type DesktopEdgeSnapBridge = { snapLeftForEdge?: () => Promise<EdgeDockBounds> };
-/** The desktop shell's dock bridge, when this page runs inside it and exposes the Edge snap. */
-export function edgeSnapBridge(): DesktopEdgeSnapBridge | null {
-  const scope = window as Window & {
-    __CROSSNODE_BROWSER_DOCK__?: DesktopEdgeSnapBridge;
-    __crossnodeBrowserDock?: DesktopEdgeSnapBridge;
-  };
-  const bridge = scope.__CROSSNODE_BROWSER_DOCK__ ?? scope.__crossnodeBrowserDock;
-  return typeof bridge?.snapLeftForEdge === 'function' ? bridge : null;
-}
-
-/** Logical CSS bounds passed to the Windows Tauri Win32 Edge host container. */
-export type EdgeHostBounds = { x: number; y: number; width: number; height: number };
-
-export interface DesktopEdgeHostBridge {
-  edgeHostAttach: (request: {
-    browserId: string;
-    edgePid: number;
-    bounds: EdgeHostBounds;
-    visible: boolean;
-  }) => Promise<{ attached: boolean; hwnd: number }>;
-  edgeHostSetBounds: (request: {
-    browserId: string;
-    bounds: EdgeHostBounds;
-    visible: boolean;
-  }) => Promise<void>;
-  edgeHostSetVisible: (request: {
-    browserId: string;
-    visible: boolean;
-  }) => Promise<void>;
-  edgeHostFocus: (request: { browserId: string }) => Promise<void>;
-  edgeHostDetach: (request: { browserId: string }) => Promise<{ detached: boolean }>;
-  edgeHostClose: (request: { browserId: string; edgePid?: number }) => Promise<{ closed: boolean }>;
-}
-
-/**
- * Returns the typed Win32 Edge host bridge when running inside the Windows Tauri desktop shell,
- * or `null` on Web / macOS / Linux.
- */
-export function edgeHostBridge(): DesktopEdgeHostBridge | null {
-  const scope = window as Window & {
-    __CROSSNODE_BROWSER_DOCK__?: Partial<DesktopEdgeHostBridge>;
-    __crossnodeBrowserDock?: Partial<DesktopEdgeHostBridge>;
-  };
-  const bridge = scope.__CROSSNODE_BROWSER_DOCK__ ?? scope.__crossnodeBrowserDock;
-  if (
-    typeof bridge?.edgeHostAttach === 'function' &&
-    typeof bridge?.edgeHostSetBounds === 'function' &&
-    typeof bridge?.edgeHostSetVisible === 'function' &&
-    typeof bridge?.edgeHostFocus === 'function' &&
-    typeof bridge?.edgeHostDetach === 'function' &&
-    typeof bridge?.edgeHostClose === 'function'
-  ) {
-    return bridge as DesktopEdgeHostBridge;
-  }
-  return null;
-}
-
 export function browserDockTargetKey(target: BrowserDockTarget) {
   return [target.project_id, target.kind, target.id].map(encodeURIComponent).join('/');
 }

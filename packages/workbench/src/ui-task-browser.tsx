@@ -16,7 +16,6 @@ import {
 import { Icon } from './ui-icons.tsx';
 import { embeddedBrowser } from './lib-browser-native.ts';
 import { NativeEmbeddedBrowser, prepareEmbeddedBrowser } from './ui-browser-native.tsx';
-import { EdgeBridgeBrowser } from './ui-browser-edge-bridge.tsx';
 import type { TaskBrowserBase, TaskBrowserTarget } from './ui-browser-live.tsx';
 import { browserAddress } from './lib-browser-input.ts';
 import {
@@ -32,7 +31,7 @@ import {
   type RecentBrowserPreview,
 } from './lib-browser-diagnostics.ts';
 import type { TerminalFocusRequest } from './ui-terminal.tsx';
-import { browserDockBridge, edgeHostBridge, mergeBrowserRevealed, newlyReadyBrowserTabs, useBrowserDock } from './lib-browser-dock.ts';
+import { browserDockBridge, mergeBrowserRevealed, newlyReadyBrowserTabs, useBrowserDock } from './lib-browser-dock.ts';
 import { lazyView } from './ui-lazy-view.tsx';
 const LiveBrowser = lazyView(async () => ({ default: (await import('./ui-browser-live.tsx')).LiveBrowser }));
 const TerminalPane = lazyView(async () => ({ default: (await import('./ui-terminal.tsx')).TerminalPane }));
@@ -1680,12 +1679,7 @@ export function TaskBrowserWorkspace({
         const panel = panelRef.current;
         const bridge = embeddedBrowser();
         let native: Awaited<ReturnType<typeof prepareEmbeddedBrowser>> | undefined;
-        // Public web pages honor the saved engine: a real Edge window never binds an embedded WebView2.
-        const isPublicWeb = 'url' in source && !isLocalOrService;
-        const effectiveEngine = list?.edge_bridge_available && (list?.browser_engine ?? 'edge_bridge') === 'edge_bridge'
-          ? 'edge_bridge' : 'embedded';
-        const useEdgeBridge = isPublicWeb && effectiveEngine === 'edge_bridge';
-        if (bridge && !viewer && isPublicWeb && !useEdgeBridge) {
+        if (bridge && !viewer && 'url' in source && !isLocalOrService) {
           try {
             native = await prepareEmbeddedBrowser(base, id, source);
           } catch {
@@ -1704,7 +1698,6 @@ export function TaskBrowserWorkspace({
             ...base,
             id: browserId,
             ...(attachment ? { native: attachment } : {}),
-            ...(isPublicWeb ? { engine: useEdgeBridge ? 'edge_bridge' as const : 'embedded' as const } : {}),
             ...source,
             width: Math.max(320, Math.min(1600, Math.round(panel?.clientWidth ?? 900))),
             height: Math.max(240, Math.min(1200, Math.round((panel?.clientHeight ?? 900) - 176))),
@@ -1848,24 +1841,6 @@ export function TaskBrowserWorkspace({
       try{
         await mutate('task_browsers.close',{...base,browser_id:browserId},tr('关闭任务浏览器','Close task browser'),{project_id:projectId});
         if (tab.state?.presentation === 'native') await embeddedBrowser()?.close(browserId).catch(() => {});
-        if (tab.state?.presentation === 'edge_bridge') {
-          const closingPid = tab.state?.edge_pid;
-          const hasPeerSharingPid = (listRef.current?.tabs ?? []).some(
-            (other) =>
-              other.browser_id !== browserId &&
-              other.active &&
-              !hiddenByCloseRef.current(other.browser_id) &&
-              other.state?.presentation === 'edge_bridge' &&
-              closingPid !== undefined &&
-              other.state?.edge_pid === closingPid,
-          );
-          if (!hasPeerSharingPid) {
-            await edgeHostBridge()?.edgeHostClose({
-              browserId,
-              ...(closingPid !== undefined ? { edgePid: closingPid } : {}),
-            }).catch(() => {});
-          }
-        }
         browserCloses.set({...browserCloses.get(),[key]:{scope:preferenceKey,browserId,title:tab.title,phase:'confirmed'}});
         if(alive.current&&currentScope.current===preferenceKey)setList(previous=>{
           if(!previous)return previous;
@@ -2519,20 +2494,8 @@ export function TaskBrowserWorkspace({
             })()
           ) : current ? (
             <div className="browser-stage-views" data-count={shownTabs.length}>
-              {shownTabs.map((tab, tabIndex) => {
-                const presentation = tab.state?.presentation;
-                if (presentation === 'edge_bridge') {
-                  const tabPid = tab.state?.edge_pid;
-                  const embedEligible = !tabPid || !shownTabs.slice(0, tabIndex).some(
-                    (earlier) => earlier.state?.presentation === 'edge_bridge' && earlier.state?.edge_pid === tabPid,
-                  );
-                  return <EdgeBridgeBrowser key={tab.browser_id} base={base} browserId={tab.browser_id}
-                    active={browserVisible} initialState={tab.state}
-                    embedEligible={embedEligible}
-                    appWindow={Boolean((list?.app_mode ?? true) && webAiAppWindow(tab.url))}
-                    appUrlOpen={urlTab === tab.browser_id} />;
-                }
-                const BrowserContents = presentation === 'native' && embeddedBrowser() ? NativeEmbeddedBrowser : LiveBrowser;
+              {shownTabs.map(tab => {
+                const BrowserContents = tab.state?.presentation === 'native' && embeddedBrowser() ? NativeEmbeddedBrowser : LiveBrowser;
                 return (
                 <BrowserContents key={tab.browser_id} base={base} browserId={tab.browser_id}
             active={browserVisible}

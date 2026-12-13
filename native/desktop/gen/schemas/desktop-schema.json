@@ -189,48 +189,6 @@
           "markdownDescription": "Enables the close_browser_viewer command without any pre-configured scope."
         },
         {
-          "description": "Enables the desktop_snap_left_for_edge command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-desktop-snap-left-for-edge",
-          "markdownDescription": "Enables the desktop_snap_left_for_edge command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_attach command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-attach",
-          "markdownDescription": "Enables the edge_host_attach command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_close command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-close",
-          "markdownDescription": "Enables the edge_host_close command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_detach command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-detach",
-          "markdownDescription": "Enables the edge_host_detach command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_focus command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-focus",
-          "markdownDescription": "Enables the edge_host_focus command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_set_bounds command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-set-bounds",
-          "markdownDescription": "Enables the edge_host_set_bounds command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the edge_host_set_visible command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-edge-host-set-visible",
-          "markdownDescription": "Enables the edge_host_set_visible command without any pre-configured scope."
-        },
-        {
           "description": "Enables the embedded_browser_close command without any pre-configured scope.",
           "type": "string",
           "const": "allow-embedded-browser-close",
@@ -355,48 +313,6 @@
           "type": "string",
           "const": "deny-close-browser-viewer",
           "markdownDescription": "Denies the close_browser_viewer command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the desktop_snap_left_for_edge command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-desktop-snap-left-for-edge",
-          "markdownDescription": "Denies the desktop_snap_left_for_edge command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_attach command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-attach",
-          "markdownDescription": "Denies the edge_host_attach command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_close command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-close",
-          "markdownDescription": "Denies the edge_host_close command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_detach command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-detach",
-          "markdownDescription": "Denies the edge_host_detach command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_focus command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-focus",
-          "markdownDescription": "Denies the edge_host_focus command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_set_bounds command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-set-bounds",
-          "markdownDescription": "Denies the edge_host_set_bounds command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the edge_host_set_visible command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-edge-host-set-visible",
-          "markdownDescription": "Denies the edge_host_set_visible command without any pre-configured scope."
         },
         {
           "description": "Denies the embedded_browser_close command without any pre-configured scope.",

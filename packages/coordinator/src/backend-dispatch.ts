@@ -211,7 +211,6 @@ export async function dispatchManagementProcedure(
         p.web_enabled,
         p.som_annotate_default,
         p.app_mode,
-        p.browser_engine,
       );
     if (method === 'task_browsers.web_ai_recipes.list')
       return backend.taskBrowsers.listWebAiRecipes(host, p.target);
@@ -232,10 +231,6 @@ export async function dispatchManagementProcedure(
       await backend.terminalPreviews.closeBrowser(p.project_id, p.browser_id);
       return result;
     }
-    if (method === 'task_browsers.edge_focus')
-      return backend.taskBrowsers.edgeFocus(host, p.target, p.browser_id);
-    if (method === 'task_browsers.edge_dock')
-      return backend.taskBrowsers.edgeDock(host, p.target, p.browser_id, p.bounds);
     backend.taskBrowsers.tab(host, p.target, p.browser_id);
     if (method === 'task_browsers.state') return backend.browsers.liveState(host, p.browser_id);
     if (method === 'task_browsers.sync_viewport')

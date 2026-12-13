@@ -16,7 +16,6 @@ use std::{
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 #[cfg(windows)]
 mod browser_dock;
-mod edge_host;
 mod embedded_browser;
 #[cfg(windows)]
 mod updater;
@@ -621,7 +620,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
         .manage(timing)
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![startup::startup_phase,updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke, browser_dock::desktop_snap_left_for_edge,
+        .invoke_handler(tauri::generate_handler![startup::startup_phase,updater::update_status,updater::update_check,updater::update_download,updater::update_install,updater::update_cancel,updater::update_restart,browser_dock::set_browser_dock, browser_dock::get_browser_dock, browser_dock::close_browser_viewer, browser_dock::ack_browser_dock_smoke,
             embedded_browser::embedded_browser_ensure,
             embedded_browser::embedded_browser_set_bounds,
             embedded_browser::embedded_browser_set_visible,
@@ -631,13 +630,7 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             embedded_browser::embedded_browser_reload,
             embedded_browser::embedded_browser_stop,
             embedded_browser::embedded_browser_close_popup,
-            embedded_browser::embedded_browser_close,
-            edge_host::edge_host_attach,
-            edge_host::edge_host_set_bounds,
-            edge_host::edge_host_set_visible,
-            edge_host::edge_host_focus,
-            edge_host::edge_host_detach,
-            edge_host::edge_host_close
+            embedded_browser::embedded_browser_close
         ])
         .setup(move |app| {
         let _ = wake_app.set(app.handle().clone());
@@ -844,7 +837,6 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 }
                 if let Some(window) = browser_dock::shell_window(&handle,"main") {
                     let _ = window.eval("window.__crossnodeClosing=true;window.dispatchEvent(new Event('crossnode:closing'));");
-                    edge_host::cleanup_all();
                     let _ = window.hide();
                 }
                 let state = close_state.clone(); let handle = handle.clone();
@@ -947,17 +939,10 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                     .local(false).webview("main")
                     .remote(format!("{origin}/*"))
                     .permission("allow-set-browser-dock")
-                    .permission("allow-get-browser-dock")
-                    .permission("allow-desktop-snap-left-for-edge"))?;
+                    .permission("allow-get-browser-dock"))?;
                 app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-edge-host")
                     .local(false).webview("main")
-                    .remote(format!("{origin}/*"))
-                    .permission("allow-edge-host-attach")
-                    .permission("allow-edge-host-set-bounds")
-                    .permission("allow-edge-host-set-visible")
-                    .permission("allow-edge-host-focus")
-                    .permission("allow-edge-host-detach")
-                    .permission("allow-edge-host-close"))?;
+                    .remote(format!("{origin}/*")))?;
                 app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-viewer")
                     .local(false).webview("browser-dock")
                     .remote(format!("{origin}/*"))
@@ -973,7 +958,6 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                 let _ = allowed_origin.set(origin);
                 browser_dock::watch_main(&window);
                 embedded_browser::watch_main(&window);
-                edge_host::watch_main(&window);
                 if !smoke {
                     win_frame::install_process_failed_recovery(
                         &window,
@@ -1044,7 +1028,6 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
     }).build(tauri::generate_context!())?;
     app.run(move |_, event| {
         if matches!(event, tauri::RunEvent::Exit) {
-            edge_host::cleanup_all();
             if let Some(guard) = &exit_single_instance {
                 guard.mark_closing();
             }

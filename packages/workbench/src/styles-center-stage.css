@@ -69,30 +69,3 @@
 .browser-stage-views:not([data-count='1']) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .browser-stage-views[data-count='3'] > :first-child { grid-row: span 2; }
 .task-browser-dock[data-mode='stage'] .task-browser-panel { border: 0; border-radius: 0; }
-/* Compact segmented engine switch (real Edge / embedded WebView2). */
-.browser-sites-bar .browser-engine-toggle {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  gap: 1px;
-  margin-left: 6px;
-  padding: 2px;
-  border-radius: 7px;
-  background: var(--paper-2);
-  box-shadow: inset 0 0 0 1px var(--line);
-}
-.browser-sites-bar .browser-engine-toggle > button {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 5px;
-  font: 500 11.5px/18px var(--sans);
-  color: var(--ink-3);
-}
-.browser-sites-bar .browser-engine-toggle > button:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
-.browser-sites-bar .browser-engine-toggle > button[aria-pressed='true'] {
-  background: var(--paper);
-  color: var(--ink);
-  box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / .05);
-}
-.browser-sites-bar .browser-engine-toggle > button:disabled { opacity: .45; cursor: default; }
-.browser-sites-bar .browser-engine-toggle > button:focus-visible { outline: 2px solid var(--persimmon); outline-offset: -1px; }
