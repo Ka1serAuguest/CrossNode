@@ -327,6 +327,8 @@ export async function dispatchManagementProcedure(
     }
     if (method === 'terminals.preview') return backend.terminalPreviews.open(p);
   }
+  if (method === 'task_browsers.open_interactive_login')
+    return backend.dispatchProject(method, p, requestId);
   if (method.startsWith('task_browsers.')) {
     const host = backend.requireOpen(p.project_id);
     if (method === 'task_browsers.list') return backend.taskBrowsers.list(host, p.target);

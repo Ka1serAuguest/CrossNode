@@ -2063,9 +2063,10 @@ export class Conversations {
           attachments: (input.attachments ?? []).map((a) => a.artifact_id),
         }),
       );
-      const effectiveParent = input.resumeFrom ?? parentSessionId;
+      const reset = input.contextReset && !input.resumeFrom;
+      const effectiveParent = reset ? null : input.resumeFrom ?? parentSessionId;
       const contextPayload: Record<string, unknown> = {
-        ...(input.resumeFrom ? { resume_from: input.resumeFrom } : {}),
+        ...(input.resumeFrom ? { resume_from: input.resumeFrom } : reset ? { new_context: true } : {}),
         swarm: input.swarm,
       };
       const checkoutId = row.checkout_id ? String(row.checkout_id) : 'primary';
@@ -2088,7 +2089,7 @@ export class Conversations {
           input.grantId,
           effectiveParent,
           // A fresh coordinator context after existing history is a real context break.
-          input.contextReset && !input.resumeFrom && effectiveParent ? 1 : 0,
+          reset && parentSessionId ? 1 : 0,
           now,
           now,
           JSON.stringify(attachments),

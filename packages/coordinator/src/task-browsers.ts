@@ -161,6 +161,8 @@ export class TaskBrowsers {
     if (!db.prepare('PRAGMA table_info(task_browser_settings)').all().some(row => row.name === 'app_mode'))
       db.exec('ALTER TABLE task_browser_settings ADD COLUMN app_mode INTEGER NOT NULL DEFAULT 1');
     ensureWebAiRecipeTable(db);
+    // A profile handoff replaces the physical page while keeping the logical tab.
+    this.browsers.onTabClosed = id => this.tabHosts.delete(id);
     this.browsers.onNewWindow = (parentBrowserId, request) =>
       this.handleNewWindow(parentBrowserId, request);
   }
@@ -1165,7 +1167,6 @@ export class TaskBrowsers {
     try {
       await pending;
       this.browsers.live.get(p.id)?.page.once('close', () => {
-        this.tabHosts.delete(p.id);
         if (previewScopeKey) void this.filePreviews.close(previewScopeKey, p.id).catch(() => {});
       });
       return this.tab(host, target, p.id);
@@ -1434,7 +1435,6 @@ export class TaskBrowsers {
     try {
       await pending;
       this.browsers.live.get(childId)?.page.once('close', () => {
-        this.tabHosts.delete(childId);
         if (childFileScopeKey) void this.filePreviews.close(childFileScopeKey, childId).catch(() => {});
         if (retainedForward) {
           void Promise.resolve(

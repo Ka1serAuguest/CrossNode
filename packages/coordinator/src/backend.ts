@@ -1372,6 +1372,7 @@ export class Backend {
             node_id: conv.agent_profile?.node_id ?? null,
             model: conv.runtime_options.model ?? conv.agent_profile?.model ?? null,
             reasoning_effort: conv.runtime_options.reasoning_effort ?? null,
+            auto_compact: conv.runtime_options.auto_compact,
             cc_handoff_summary: this.conversations.buildCompactHandoffSummaryText(conversationId),
             last_session_id: conv.last_session_id,
             ...(conv.settings.extension_ids !== undefined

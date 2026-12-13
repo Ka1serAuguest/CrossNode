@@ -257,7 +257,7 @@ test('computeContextBreakdown calibrates proportionally when used_tokens < fixed
   }
 });
 
-test('computeContextBreakdown handles hints, deferred tools, zero usage, null window, and rejects auto_compact in schema', () => {
+test('computeContextBreakdown handles hints, deferred tools, zero usage, null window, and validates optional auto_compact readings', () => {
   const withHints = computeContextBreakdown({
     provider: 'zcode',
     used_tokens: 30_000,
@@ -305,12 +305,11 @@ test('computeContextBreakdown handles hints, deferred tools, zero usage, null wi
   });
   assert.equal(nullWindow.categories.some((c) => c.kind === 'free'), false);
 
-  // Strict schema must reject auto_compact fields.
-  const rejected = dashboardContextBreakdownSchema.safeParse({
-    ...withHints,
-    auto_compact: { enabled: true, threshold_tokens: 100_000, source: 'host' },
-  });
-  assert.equal(rejected.success, false);
+  const auto_compact = { enabled: true, threshold_tokens: 100_000, source: 'host' };
+  assert.deepEqual(dashboardContextBreakdownSchema.parse({ ...withHints, auto_compact }).auto_compact, auto_compact);
+  assert.throws(() => dashboardContextBreakdownSchema.parse({
+    ...withHints, auto_compact: { ...auto_compact, source: 'unknown' },
+  }));
 
   // CJK-aware token estimator
   assert.equal(estimateTokensForText(''), 0);

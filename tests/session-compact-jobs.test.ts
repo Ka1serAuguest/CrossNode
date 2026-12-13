@@ -137,7 +137,7 @@ test('unexpected node disconnect revokes tools while retaining owned durable com
   (f.sessions.conversationRuntimes as any).isDurableCompact=()=>true;
   t.mock.method(f.sessions.conversationRuntimes,'closeNode',async(...args:any[])=>{calls.push(args);});
   const state:any={node_id:'remote',grant_id:'grant-compact',queueAbort:new AbortController(),cancelled:false,stop_reason:null,
-    host:{store:{revoke(){revoked++;}},endSessionLease(){ended++;}},stop(){stopped++;}};
+    host:{store:{revoke(){revoked++;}},endSessionAuthority(){ended++;}},stop(){stopped++;}};
   f.sessions.live.set('compact',state);f.nodes.onDisconnect('remote');
   assert.equal(revoked,1);assert.equal(ended,1);assert.equal(stopped,0);assert.equal(state.queueAbort.signal.aborted,false);
   assert.equal(state.durableCompactDisconnected,true);assert.equal(f.row().status,'running');

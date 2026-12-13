@@ -325,14 +325,14 @@ test(
       owner_id: 'viewer-1',
       control_epoch: owner2.control_epoch,
       viewport_epoch: owner2.viewport_epoch,
-      sequence: 1,
+      sequence: 3,
       input: { type: 'down', x: postBox.x + 5, y: postBox.y + 5, button: 'left' },
     });
     await browsers.input(host, 'tab-parent', {
       owner_id: 'viewer-1',
       control_epoch: owner2.control_epoch,
       viewport_epoch: owner2.viewport_epoch,
-      sequence: 2,
+      sequence: 4,
       input: { type: 'up', x: postBox.x + 5, y: postBox.y + 5, button: 'left' },
     });
     await until(() => browsers.liveState(host, 'tab-parent').popup_notice?.kind === 'requires_window');

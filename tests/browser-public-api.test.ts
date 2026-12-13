@@ -14,7 +14,7 @@ import { BridgeClient } from '../packages/mcp-bridge/src/client.ts';
 import { PROTOCOL_VERSION, toolSchemas, type ToolName } from '../packages/contracts/src/index.ts';
 import { PUBLIC_WEB_SERVICE_ID } from '../packages/contracts/src/browser-target.ts';
 import { taskBrowserProcedures } from '../packages/coordinator/src/task-browser-contracts.ts';
-import { PublicBrowserProxy } from '../packages/coordinator/src/browser-network.ts';
+import { SharedBrowserProxy } from '../packages/coordinator/src/browser-shared-proxy.ts';
 
 async function setup(t: TestContext) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-public-browser-api-'));
@@ -141,8 +141,8 @@ async function publicFixture(t: TestContext) {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as net.AddressInfo).port;
-  const open = PublicBrowserProxy.open.bind(PublicBrowserProxy);
-  t.mock.method(PublicBrowserProxy, 'open', async () =>
+  const open = SharedBrowserProxy.open.bind(SharedBrowserProxy);
+  t.mock.method(SharedBrowserProxy, 'open', async () =>
     open({
       upstream: { source: 'direct', forTarget: () => null },
       resolver: async () => [{ address: '93.184.216.34', family: 4 }],
@@ -358,7 +358,7 @@ test(
     );
     // Simulate a service registered by a version predating the reserved identifier.
     f.owner.backend.db
-      .prepare('INSERT INTO services VALUES(?,?,?,?,?,NULL,?)')
+      .prepare('INSERT INTO services(id,project_id,profile_id,url,max_duration_ms,operation_id,created_at) VALUES(?,?,?,?,?,NULL,?)')
       .run(
         PUBLIC_WEB_SERVICE_ID,
         f.project,

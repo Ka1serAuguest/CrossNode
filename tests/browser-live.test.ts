@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
 import { EventEmitter } from 'node:events';
 import type { Page } from 'playwright-core';
+import { applyWebAiAppMode, isAuthOrChallengeUrl } from '../packages/coordinator/src/browser-web-ai-hub.ts';
 import { BrowserLive } from '../packages/coordinator/src/browser-live.ts';
 import type {
   BrowserLiveFrame,
@@ -277,6 +278,63 @@ test('Held gestures retain automatic priority; disconnect releases modifiers and
   assert.equal(live.state().mode, 'agent');
   assert.deepEqual(actions, ['down:Shift', 'up:Shift']);
   await live.runAction({ session_id: 'agent' }, async () => {});
+});
+
+const stage = {
+  project_id: 'project', target: { kind: 'conversation', id: 'chat' }, browser_id: 'browser',
+  viewer_id: 'viewer', width: 960, height: 720, device_scale_factor: 2, color_scheme: 'light',
+} as const;
+
+test('syncViewport coalesces identical display requests and applies only changed settings', async t => {
+  const { page, actions } = fakePage();
+  const size = t.mock.method(page, 'setViewportSize');
+  const media = t.mock.fn(async () => {});
+  const css = t.mock.fn(async () => {});
+  Object.assign(page, { url: () => 'https://chatgpt.com/', emulateMedia: media, evaluate: css });
+  const live = new BrowserLive(page, 'browser', 'https://chatgpt.com', () => {}, 'public_web');
+  t.after(() => live.close());
+  await Promise.all(Array.from({ length: 100 }, () => live.syncViewport(stage, true)));
+  const before = live.state();
+  await live.syncViewport({ ...stage, viewer_id: 'other' }, true);
+  assert.equal(live.state().viewport_epoch, before.viewport_epoch);
+  assert.equal(css.mock.callCount(), 1);
+  await live.syncViewport({ ...stage, color_scheme: 'dark' }, true);
+  assert.equal(css.mock.callCount(), 1);
+  await live.syncViewport({ ...stage, color_scheme: 'dark' }, false);
+  assert.equal(css.mock.callCount(), 2);
+  assert.equal(media.mock.callCount(), 2);
+  assert.equal(size.mock.callCount(), 1);
+  assert.deepEqual(actions, ['Emulation.setDeviceMetricsOverride']);
+  await live.emulate({ color_scheme: 'system' });
+  await live.syncViewport({ ...stage, color_scheme: 'dark' }, false);
+  assert.equal(media.mock.callCount(), 4);
+});
+
+test('app mode never inserts CSS during verification or on login and challenge URLs', async t => {
+  const { page } = fakePage();
+  const css = t.mock.fn(async () => {});
+  let url = 'https://chatgpt.com/';
+  Object.assign(page, { url: () => url, emulateMedia: async () => {}, evaluate: css });
+  const live = new BrowserLive(page, 'browser', url, () => {}, 'public_web');
+  t.after(() => live.close());
+  Object.assign(live, { verificationAttention: true });
+  await live.syncViewport(stage, true);
+  (page as unknown as { emit(ev: string): void }).emit('domcontentloaded');
+  assert.equal(css.mock.callCount(), 0);
+  Object.assign(live, { verificationAttention: false });
+  for (url of [
+    'https://challenges.cloudflare.com/', 'https://chatgpt.com/cdn-cgi/challenge-platform/abc',
+    'https://auth.openai.com/', 'https://auth0.openai.com/', 'https://accounts.google.com/',
+    'https://accounts.x.ai/', 'https://login.example.com/', 'https://chatgpt.com/auth/login',
+  ]) {
+    assert.ok(isAuthOrChallengeUrl(url), url);
+    await applyWebAiAppMode(page, true);
+    (page as unknown as { emit(ev: string): void }).emit('domcontentloaded');
+  }
+  assert.equal(css.mock.callCount(), 0);
+  url = 'https://chatgpt.com/';
+  (page as unknown as { emit(ev: string): void }).emit('domcontentloaded');
+  assert.equal(css.mock.callCount(), 1);
 });
 
 test('Viewer viewport sizing never takes control and fences stale Agent observations', async (t) => {

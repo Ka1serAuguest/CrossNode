@@ -759,6 +759,60 @@ test('conversations.switch_agent supports cc_compact/custom_summary/clean saniti
   assert.match(String(rejected[0]!.reason?.code ?? rejected[0]!.reason?.message), /VERSION_CONFLICT/);
 });
 
+for (const profile of ['prof_codex', 'prof_agy']) {
+  for (const coordinator of [false, true]) {
+    test(`configured compact and resume on ${profile} after a ${coordinator ? 'Swarm' : 'regular'} turn`, async t => {
+      const h = createConversationHarness(t);
+      const conversation_id = 'chat';
+      const intent = (id: string) => ({
+        id, conversation_id, expected_revision: h.chat.get(conversation_id).revision, idempotency_key: id,
+      });
+      const swarm = { swarm_id: 'team', role: 'coordinator', phase: 'dispatch' } as const;
+      h.chat.create({ id: conversation_id, project_id: 'proj_cc', agent_profile_id: profile,
+        expected_profile_revision: 1, runtime_options: { auto_compact: { mode: 'default' } } });
+      const first = coordinator ? 'sws_first' : 'first';
+      if (coordinator) {
+        h.chat.attachSwarmCoordinatorTurn({ conversationId: conversation_id, sessionId: first,
+          grantId: 'grant', userText: 'Start', swarm });
+        h.db.prepare("INSERT INTO agent_sessions(id,provider,status,native_session_id,runtime_directory) VALUES(?,?,'running',?,'/runtime/first')")
+          .run(first, h.profiles.get(profile).provider, 'native');
+      } else {
+        await h.chat.send({ ...intent(first), text: 'Start' });
+      }
+      h.settleTurn(first, 'Started');
+      await h.chat.compact({ ...intent('native'), mode: 'native' });
+      const native = h.launches.at(-1);
+      assert.equal(native.control, 'compact');
+      assert.equal(native.resume_from, first);
+      assert.deepEqual(native.runtime_options.auto_compact, { mode: 'default' });
+      h.settleTurn('native', 'Compacted');
+      const auto_compact = { mode: 'window', window_tokens: 600_000 };
+      await h.chat.send({ ...intent('next'), text: 'Continue', runtime_options: { auto_compact } });
+      assert.equal(h.launches.at(-1).resume_from, 'native');
+      h.settleTurn('next', 'Progress');
+      await h.chat.compact({ ...intent('cc'), mode: 'crossnode_cc' });
+      assert.deepEqual(h.launches.at(-1).runtime_options.auto_compact, auto_compact);
+      assert.equal(h.launches.at(-1).resume_from, 'next');
+      h.settleTurn('cc', '1. Primary Request and Intent\nContinue work');
+      assert.match(h.chat.pendingHandoff(conversation_id)!, /<crossnode_handoff/);
+      const after = coordinator ? 'sws_after' : 'after';
+      if (coordinator) {
+        h.chat.attachSwarmCoordinatorTurn({ conversationId: conversation_id, sessionId: after,
+          grantId: 'grant_after', userText: 'Proceed', contextReset: true, swarm });
+      } else {
+        await h.chat.send({ ...intent(after), text: 'Proceed' });
+        assert.equal(h.launches.at(-1).resume_from, undefined);
+        assert.match(h.launches.at(-1).prompt, /<crossnode_handoff[\s\S]*Proceed/);
+      }
+      const row = h.db.prepare('SELECT context_reset,context_json,parent_session_id FROM conversation_turns WHERE id=?').get(after)!;
+      assert.equal(row.parent_session_id, null);
+      assert.equal(row.context_reset, 1);
+      assert.equal(JSON.parse(String(row.context_json)).new_context, true);
+      assert.equal(h.chat.pendingHandoff(conversation_id), null);
+    });
+  }
+}
+
 function switchFixture(t: TestContext) {
   const h = createConversationHarness(t);
   const conversation_id = 'test_chat';

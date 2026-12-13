@@ -5,7 +5,7 @@ import type {
   WebAiHubSiteKey,
 } from '../../contracts/src/browser-target.ts';
 import { dispatchComposerFiles, ownerUploadPayload } from './browser-actions.ts';
-import { applyWebAiAppMode, webAiRecipe, verificationVisible } from './browser-web-ai-hub.ts';
+import { applyWebAiAppMode, isAuthOrChallengeUrl, webAiRecipe, verificationVisible } from './browser-web-ai-hub.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { CDPSession, Page } from 'playwright-core';
 import { z } from 'zod';
@@ -220,6 +220,8 @@ export class BrowserLive {
   private automaticOwner = false;
   private deviceScaleFactor = 1;
   private stageAppMode?: boolean;
+  private colorScheme?: 'light' | 'dark' | 'system';
+  private pendingDisplay?: { key: string; tail: Promise<void>; result: Promise<BrowserLiveState> };
   private viewportChanging = false;
   private viewportChangedAt = Date.now();
   private devtools?: Promise<CDPSession>;
@@ -337,7 +339,15 @@ export class BrowserLive {
     _legacyNative?: unknown,
     onNewWindow?: (request: NewWindowRequest) => unknown,
     displayOrigin?: string,
+    previous?: BrowserLiveState,
   ) {
+    // A restored tab keeps its ID. Fence all observations and input from the prior page.
+    if (previous) {
+      this.controlEpoch = previous.control_epoch + 1;
+      this.pageRevision = previous.page_revision + 1;
+      this.viewportEpoch = previous.viewport_epoch + 1;
+      this.docEpoch = (previous.doc_epoch ?? 0) + 1;
+    }
     this.page = page;
     this.browserId = browserId;
     this.origin = origin;
@@ -1509,8 +1519,9 @@ export class BrowserLive {
   }
 
   private refreshAppMode() {
-    if (this.stageAppMode === undefined || this.navigationMode !== 'public_web' || this.closed) return;
-    void applyWebAiAppMode(this.page, this.stageAppMode && !this.verificationAttention).catch(() => {});
+    if (this.stageAppMode === undefined || this.navigationMode !== 'public_web' || this.closed ||
+        this.verificationAttention || isAuthOrChallengeUrl(this.page.url())) return;
+    return applyWebAiAppMode(this.page, this.stageAppMode).catch(() => {});
   }
 
   syncViewport(input: StageViewport, appMode: boolean) {
@@ -1553,24 +1564,42 @@ export class BrowserLive {
           (this.ownerId && this.ownerId !== p.viewer_id && this.ownerExpires > Date.now()))
         fail('BROWSER_BUSY', 'Wait for the current browser interaction before resizing the view.');
     };
-    assertReady();
-    return this.enqueue(async () => {
-      assertReady();
+    const resize = () => {
       const viewport = this.page.viewportSize();
-      if (viewport?.width !== p.width || viewport.height !== p.height ||
-          this.deviceScaleFactor !== p.device_scale_factor)
-        await this.applyViewport(p.width, p.height, p.device_scale_factor);
-      if (scheme) {
+      return viewport?.width !== p.width || viewport.height !== p.height ||
+        this.deviceScaleFactor !== p.device_scale_factor;
+    };
+    const changeMode = () => this.navigationMode === 'public_web' &&
+      appMode !== undefined && this.stageAppMode !== appMode;
+    const unchanged = () => !resize() && (!scheme || scheme === this.colorScheme) && !changeMode();
+    // Coalesce a burst without jumping over a queued resize or Owner action.
+    if (!this.queued && unchanged()) return Promise.resolve(this.state());
+    const key = JSON.stringify([p.viewer_id, p.width, p.height, p.device_scale_factor, scheme, appMode]);
+    if (this.pendingDisplay?.key === key && this.pendingDisplay.tail === this.tail)
+      return this.pendingDisplay.result;
+    assertReady();
+    const result = this.enqueue(async () => {
+      if (unchanged()) return this.state();
+      assertReady();
+      if (resize()) await this.applyViewport(p.width, p.height, p.device_scale_factor);
+      if (scheme && scheme !== this.colorScheme) {
         await this.page.emulateMedia({ colorScheme: scheme });
-        if (this.navigationMode === 'public_web') {
-          this.stageAppMode = appMode;
-          await this.checkVerification();
-          await applyWebAiAppMode(this.page, !!appMode && !this.verificationAttention);
-        }
-        this.requestFrame(true);
+        this.colorScheme = scheme;
       }
+      if (changeMode()) {
+        if (!this.verificationAttention && !isAuthOrChallengeUrl(this.page.url()))
+          await this.checkVerification();
+        this.stageAppMode = appMode;
+        await this.refreshAppMode();
+      }
+      if (scheme) this.requestFrame(true);
       return this.state();
     });
+    this.pendingDisplay = { key, tail: this.tail, result };
+    void this.tail.then(() => {
+      if (this.pendingDisplay?.result === result) this.pendingDisplay = undefined;
+    });
+    return result;
   }
 
   async emulate(input: {
@@ -1632,6 +1661,7 @@ export class BrowserLive {
         await this.page.emulateMedia({
           colorScheme: input.color_scheme === 'system' ? null : input.color_scheme,
         });
+        this.colorScheme = input.color_scheme;
       }
       if (viewportChanged) await this.restartCdpScreencast();
       this.requestFrame(true);

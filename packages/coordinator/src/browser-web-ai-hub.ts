@@ -455,10 +455,21 @@ export const WEB_AI_APP_CSS = `
   a[aria-label="Get mobile app"] { display: none !important; }
 `;
 
+export function isAuthOrChallengeUrl(value: string): boolean {
+  try {
+    const { hostname, pathname } = new URL(value);
+    return /^(?:challenges\.cloudflare\.com|auth0?\.openai\.com|accounts\.google\.com|accounts\.x\.ai)\.?$/i.test(hostname) ||
+      /^login\./i.test(hostname) ||
+      /\/(?:login|signin|auth|challenge)(?:\/|$)|\/cdn-cgi\/challenge/i.test(pathname);
+  } catch {
+    return true;
+  }
+}
+
 export async function applyWebAiAppMode(page: Page, enabled: boolean) {
   const url = page.url();
-  if (!matchWebAiSiteKey(url)) return;
-  const css = enabled && !/\/(?:login|signin|auth|challenge)(?:[/?#]|$)/i.test(url) ? WEB_AI_APP_CSS : '';
+  if (isAuthOrChallengeUrl(url) || !matchWebAiSiteKey(url)) return;
+  const css = enabled ? WEB_AI_APP_CSS : '';
   // Check the document again inside the same task that inserts the style.
   await page.evaluate(({ url, css }) => {
     if (location.href !== url) return;

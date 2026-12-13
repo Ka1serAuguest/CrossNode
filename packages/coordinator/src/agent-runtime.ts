@@ -12,8 +12,9 @@ import {
   unavailableNativeDiagnostic,
 } from '../../agent-host/src/native-diagnostics.ts';
 import type { NativeDiagnosticResult } from '../../agent-host/src/native-diagnostics.ts';
-import { agentEnvironment, runtimeSettings } from '../../agent-host/src/runtime-settings.ts';
-import { swarmRuntimeControlsSchema } from '../../agent-host/src/swarm-controls.ts';
+import {
+  agentEnvironment, catalogProfileRuntimeFields, runtimeSettings, runtimeSettingsSchema,
+} from '../../agent-host/src/runtime-settings.ts';
 import { nativeAgentEnvironment } from '../../agent-host/src/native-config.ts';
 import { dshNativeResolutionOptions } from '../../agent-host/src/dsh-native.ts';
 import { resolveAgentExecutable } from '../../agent-host/src/quota-executable.ts';
@@ -127,13 +128,9 @@ export type AgentRuntimeSnapshot = ReturnType<typeof previewAgentProfile> & {
 
 /** Reconstruct the exact launch binding, including keys omitted by JSON persistence. */
 function verifiedRuntimeBinding(snapshot: AgentRuntimeSnapshot) {
-  const { swarm: rawSwarm, ...profileRuntime } = snapshot.runtime as typeof snapshot.runtime & {
-    swarm?: unknown;
-  };
-  const parsedSwarm =
-    rawSwarm === undefined ? undefined : swarmRuntimeControlsSchema.parse(rawSwarm);
+  const { swarm, auto_compact } = runtimeSettingsSchema.parse(snapshot.runtime);
   const profile = agentProfileSchema.parse({
-    ...profileRuntime,
+    ...catalogProfileRuntimeFields(snapshot.runtime),
     id: snapshot.profile_id,
     name: 'Recorded runtime',
     provider: snapshot.provider,
@@ -142,8 +139,9 @@ function verifiedRuntimeBinding(snapshot: AgentRuntimeSnapshot) {
     executable_args: snapshot.executable_args,
     model: snapshot.model ?? undefined,
   });
-  const baseRuntime = runtimeSettings(profile);
-  const runtime = parsedSwarm === undefined ? baseRuntime : { ...baseRuntime, swarm: parsedSwarm };
+  const runtime = runtimeSettings(profile);
+  if (swarm) runtime.swarm = swarm;
+  if (auto_compact) runtime.auto_compact = auto_compact;
   const binding = {
     provider: snapshot.provider,
     node_id: snapshot.node_id,
@@ -214,6 +212,8 @@ export function sameRuntimeAfterCodexUpdate(
     const after = verifiedRuntimeBinding(current);
     if (!before || !after) return false;
     alignSavedCodexPin(previous, current, before.runtime, after.runtime);
+    delete before.runtime.auto_compact;
+    delete after.runtime.auto_compact;
     const normalized = { ...before, executable: recovered };
     return allowInferenceChange
       ? canonical(inferenceIndependentBinding(normalized)) ===

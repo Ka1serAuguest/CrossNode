@@ -12,6 +12,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { Browser, BrowserContext, BrowserType, Page } from 'playwright-core';
 import { CrossnodeError, fail } from '../../contracts/src/index.ts';
 import { guardUnobservedDownloads } from './browser-observer.ts';
+import { publicBrowserTarget } from './browser-network.ts';
 import type { BrowserNavigationMode } from './browser-network.ts';
 import type {
   SharedBrowserProxy,
@@ -217,6 +218,7 @@ interface PersistentEntry {
   network: SharedProxyRegistration;
   /** The launch page keeps the context alive and is never handed out. */
   anchor: Page | undefined;
+  interactive: boolean;
   leases: Set<Lease>;
   mode: BrowserNavigationMode;
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -306,6 +308,7 @@ export class BrowserDaemonPool {
       const profile = profiles.get(options.profileId);
       if (!profile || profile.archived_at) fail('NOT_FOUND', 'Browser profile was not found.');
       let entry = this.persistent.get(profile.id);
+      if (entry?.interactive) fail('BROWSER_PROFILE_BUSY', 'Finish interactive sign-in before opening a tab.');
       if (entry && !this.options.allowMixedProfileNetwork && entry.mode !== options.mode) {
         if (entry.leases.size)
           fail(
@@ -347,6 +350,41 @@ export class BrowserDaemonPool {
         };
       } catch (error) {
         await this.releaseLease(current, lease);
+        throw error;
+      }
+    });
+  }
+
+  /** Only the Owner sees this context. It is never leased to a streamed tab or an Agent.
+   * Hold the profile queue through launch, never while waiting for the human. */
+  async openInteractiveLogin(profileId: string, url: string, channel?: Channel, signal?: AbortSignal) {
+    const target = publicBrowserTarget(url);
+    const { profiles, proxy } = this.options;
+    if (!profiles || !proxy) fail('INVALID_REQUEST', 'Interactive sign-in requires a persistent profile.');
+    return this.serial(profileId, async () => {
+      this.assertOpen();
+      signal?.throwIfAborted();
+      const profile = profiles.get(profileId);
+      if (!profile || profile.archived_at) fail('NOT_FOUND', 'Browser profile was not found.');
+      const previous = this.persistent.get(profileId);
+      if (previous?.interactive || previous?.leases.size)
+        fail('BROWSER_PROFILE_BUSY', 'The profile still has active browser pages.');
+      if (previous) await this.shutdown(previous);
+      const entry = await this.launchProfile(profileId, profile.user_data_dir, proxy, {
+        mode: 'public_web', channel, signal, viewport: null,
+      });
+      try {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        const closed = new Promise<void>(resolve => entry.context.once('close', () => resolve()));
+        entry.network.updatePolicy({ mode: 'public_web', allowPublicWeb: true });
+        await entry.network.resolve(target.hostname);
+        signal?.throwIfAborted();
+        await entry.anchor!.goto(target.href, { waitUntil: 'commit', timeout: 15_000 });
+        profiles.touch(profileId);
+        return { closed };
+      } catch (error) {
+        await this.shutdown(entry);
         throw error;
       }
     });
@@ -420,15 +458,16 @@ export class BrowserDaemonPool {
     return this.options.launcher ?? (await import('playwright-core')).chromium;
   }
 
-  private async executable(channel?: Channel): Promise<BrowserExecutableResolution> {
+  private async executable(channel?: Channel, visible = false): Promise<BrowserExecutableResolution> {
     if (this.options.resolveExecutable) return this.options.resolveExecutable(channel);
     return this.options.stateDir
       ? ensureManagedChromium({
           stateDir: this.options.stateDir,
           preferredChannel: channel,
+          visible,
           signal: this.shutdownSignal.signal,
         })
-      : resolveBrowserExecutable({ preferredChannel: channel });
+      : resolveBrowserExecutable({ preferredChannel: channel, visible });
   }
 
   private launchOptions(resolution: BrowserExecutableResolution) {
@@ -502,9 +541,10 @@ export class BrowserDaemonPool {
     profileId: string,
     directory: string,
     proxy: SharedBrowserProxy,
-    options: PersistentPageOptions,
+    options: Pick<PersistentPageOptions, 'mode' | 'channel' | 'signal'> & { viewport: BrowserViewportSize | null },
   ): Promise<PersistentEntry> {
-    const initial = await this.executable(options.channel);
+    const interactive = options.viewport === null;
+    const initial = await this.executable(options.channel, interactive);
     this.assertOpen();
     options.signal?.throwIfAborted();
     // Some system browsers (e.g. policy-managed Edge/Chrome) ignore --proxy-server for
@@ -524,13 +564,14 @@ export class BrowserDaemonPool {
         verified = false;
         const candidate = await launcher.launchPersistentContext(directory, {
           ...this.launchOptions(resolution),
+          headless: !interactive,
           proxy: network.settings,
           viewport: options.viewport,
-          acceptDownloads: Boolean(this.options.acceptDownloads),
+          acceptDownloads: !interactive && Boolean(this.options.acceptDownloads),
           serviceWorkers: 'block',
         });
         context = candidate;
-        if (this.options.acceptDownloads) guardUnobservedDownloads(candidate);
+        if (!interactive && this.options.acceptDownloads) guardUnobservedDownloads(candidate);
         const anchor = candidate.pages()[0] ?? await candidate.newPage();
         await anchor.goto(network.settings.server, { timeout: 5000 }).catch(() => {});
         return verified;
@@ -550,6 +591,7 @@ export class BrowserDaemonPool {
           preferredChannel: options.channel,
           signal: this.shutdownSignal.signal,
           skipSystemBrowsers: true,
+          visible: interactive,
         });
         if (managed.executablePath && managed.executablePath !== initial.executablePath) {
           ok = await launchAndVerify(managed);
@@ -571,6 +613,7 @@ export class BrowserDaemonPool {
       context: verifiedContext,
       network,
       anchor: verifiedContext.pages()[0],
+      interactive,
       leases: new Set(),
       mode: options.mode,
     };

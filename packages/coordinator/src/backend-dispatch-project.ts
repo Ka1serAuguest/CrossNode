@@ -206,6 +206,8 @@ export async function dispatchProjectProcedure(
       backend.services.managers.get(p.project_id)?.running.get(id)?.output(),
     );
   switch (method) {
+    case 'task_browsers.open_interactive_login':
+      return backend.browsers.openInteractiveLogin(host, p.id);
     case 'browsers.create': {
       const service = backend.services.get(host, p.service_id);
       if (service.operation?.status !== 'running')

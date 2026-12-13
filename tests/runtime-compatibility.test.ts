@@ -107,6 +107,39 @@ test('a saved Codex pin refresh preserves the thread store and both verified his
   assert.equal(compareRuntimeCompatibility(previous, tampered).reason, 'INVALID_RUNTIME_SNAPSHOT');
 });
 
+test('auto compact is validated and hashed exactly but never changes a resume binding', () => {
+  for (const remote of [false, true]) {
+    const base = snapshot('antigravity');
+    if (remote) {
+      base.node_id = 'remote';
+      base.node_runtime_hash = pin('f');
+      rehash(base);
+    }
+    let previous = base;
+    const contract = buildResumeCompatibility(base);
+    for (const auto_compact of [
+      { mode: 'default' }, { mode: 'window', window_tokens: 400_000 },
+      { mode: 'window', window_tokens: 600_000 }, { mode: 'off' },
+    ] as const) {
+      const next = clone(base);
+      next.runtime.auto_compact = auto_compact;
+      next.runtime.swarm = { role: 'coordinator', depth: 0, unattended: false, worktree_jailed_writes: false };
+      rehash(next);
+      next.resume_compatibility = buildResumeCompatibility(next);
+      assert.deepEqual(next.resume_compatibility, contract);
+      assert.notEqual(previous.runtime_hash, next.runtime_hash);
+      assert.equal(compareRuntimeCompatibility(previous, next).compatible, true);
+      assert.equal(compareRuntimeCompatibility(next, base).compatible, true);
+      previous = next;
+    }
+    const corrupt = clone(previous);
+    corrupt.runtime.auto_compact = { mode: 'default' };
+    assert.equal(compareRuntimeCompatibility(previous, corrupt).reason, 'INVALID_RUNTIME_SNAPSHOT');
+    corrupt.runtime.auto_compact = { mode: 'window', window_tokens: 1 };
+    assert.throws(() => buildResumeCompatibility(rehash(corrupt)));
+  }
+});
+
 test('legacy sessions without an Agent profile preserve nullish compatibility', () => {
   assert.equal(compareRuntimeCompatibility(null, undefined).compatible, true);
   assert.equal(compareRuntimeCompatibility(undefined, null).compatible, true);

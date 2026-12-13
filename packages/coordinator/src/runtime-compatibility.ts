@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { agentProfileSchema } from '../../agent-host/src/profile.ts';
-import { runtimeSettings, runtimeSettingsSchema } from '../../agent-host/src/runtime-settings.ts';
+import { catalogProfileRuntimeFields, runtimeSettings, runtimeSettingsSchema } from '../../agent-host/src/runtime-settings.ts';
 import {
   dshResumeEvidenceSchema,
   dshResumeSnapshotHash,
@@ -57,6 +57,7 @@ const runtimeFieldsV1 = new Set([
   'model_provider',
   'dsh',
   'swarm',
+  'auto_compact',
 ]);
 
 /** Defaults are explicit migrations. New execution fields must be reviewed here, never stripped. */
@@ -67,9 +68,8 @@ function binding(snapshot: AgentRuntimeSnapshot) {
   // Both schemas are strict, including nested native configuration and DSH settings.
   // This prevents a future runtime field being silently ignored by an older application.
   const runtime = runtimeSettingsSchema.parse(snapshot.runtime);
-  const { swarm: _swarm, ...profileRuntime } = runtime;
   const profile = agentProfileSchema.parse({
-    ...profileRuntime,
+    ...catalogProfileRuntimeFields(runtime),
     id: snapshot.profile_id,
     name: 'Runtime compatibility',
     provider: snapshot.provider,
@@ -122,9 +122,8 @@ function exactHashMatches(snapshot: AgentRuntimeSnapshot) {
   if (hash(canonical(exact)) === snapshot.runtime_hash) return true;
   // JSON drops undefined optional keys. Recreate the exact keys emitted by the legacy
   // runtimeSettings() implementation before comparing its historical hash.
-  const { swarm: _ignoredSwarm, ...legacyInputRuntime } = snapshot.runtime;
   const profile = agentProfileSchema.parse({
-    ...legacyInputRuntime,
+    ...catalogProfileRuntimeFields(snapshot.runtime),
     id: snapshot.profile_id,
     name: 'Recorded runtime',
     provider: snapshot.provider,
@@ -142,6 +141,7 @@ function exactHashMatches(snapshot: AgentRuntimeSnapshot) {
     ...(profile.native_config === undefined ? {} : { native_config: profile.native_config }),
     ...(profile.model_provider === undefined ? {} : { model_provider: profile.model_provider }),
     ...(profile.subagent_policy === undefined ? {} : { subagent_policy: profile.subagent_policy }),
+    ...(snapshot.runtime.auto_compact === undefined ? {} : { auto_compact: snapshot.runtime.auto_compact }),
     ...(snapshot.runtime.swarm === undefined ? {} : { swarm: snapshot.runtime.swarm }),
   };
   return hash(canonical({ ...exact, runtime: legacyRuntime })) === snapshot.runtime_hash;

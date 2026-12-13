@@ -53,7 +53,19 @@ test(
     const fake = path.join(directory, 'synthetic-cli.mjs');
     await fs.writeFile(
       fake,
-      `let p='';for await(const b of process.stdin)p+=b;console.log(JSON.stringify({type:'system',subtype:'init',session_id:'synthetic-native-session'}));if(p==='wait'){setInterval(()=>{},1000);}else console.log(JSON.stringify({type:'result',subtype:'success',session_id:'synthetic-native-session',is_error:false,result:'synthetic only'}));`,
+      `import { createInterface } from 'node:readline';
+const send = frame => console.log(JSON.stringify(frame));
+const session_id = 'synthetic-native-session';
+for await (const line of createInterface({input:process.stdin})) {
+  const frame = JSON.parse(line);
+  if (frame.type === 'control_request')
+    send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{}}});
+  if (frame.type !== 'user') continue;
+  send({type:'system',subtype:'init',session_id});
+  send({...frame, session_id});
+  if (JSON.stringify(frame.message.content).includes('wait')) continue;
+  send({type:'result',subtype:'success',session_id,is_error:false,result:'synthetic only'});
+}`,
     );
     const grant = await call('grants.issue', {
       project_id: 'p0-workspace',

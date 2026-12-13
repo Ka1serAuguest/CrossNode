@@ -323,6 +323,7 @@ export interface SwarmServicePorts {
     node_id?: string | null;
     model?: string | null;
     reasoning_effort?: string | null;
+    auto_compact?: import('../../agent-host/src/inference-options.ts').AutoCompactOption | null;
     cc_handoff_summary?: string | null;
     last_session_id: string | null;
     extension_ids?: string[];
@@ -5907,6 +5908,7 @@ export class SwarmService {
           ),
           ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
           runtime_options: {
+            ...(hostConvCtx?.auto_compact ? { auto_compact: hostConvCtx.auto_compact } : {}),
             ...(updatedMember.model ? { model: updatedMember.model } : {}),
             ...(updatedMember.provider === 'dsh' && updatedMember.model_provider
               ? { model_provider: updatedMember.model_provider }

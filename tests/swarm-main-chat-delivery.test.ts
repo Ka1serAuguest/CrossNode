@@ -276,7 +276,7 @@ test('conversations.send with real SwarmService reports queued_on_board when coo
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE conversations(id TEXT PRIMARY KEY, deleted_at TEXT, archived_at TEXT);
-    CREATE TABLE conversation_turns(id TEXT PRIMARY KEY, conversation_id TEXT);
+    CREATE TABLE conversation_turns(id TEXT PRIMARY KEY, conversation_id TEXT, sequence INTEGER DEFAULT 1);
     INSERT INTO conversations(id, deleted_at, archived_at) VALUES('conv_real_1', NULL, NULL);
     INSERT INTO conversation_turns(id, conversation_id) VALUES('turn_coord_busy', 'conv_real_1');
   `);

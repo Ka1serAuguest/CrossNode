@@ -43,6 +43,7 @@
           "task_browsers.input",
           "task_browsers.stop",
           "task_browsers.pick",
+          "task_browsers.open_interactive_login",
           "terminals.targets",
           "terminals.list",
           "terminals.create",
@@ -2333,6 +2334,25 @@
           "additionalProperties": false
         }
       ]
+    },
+    "task_browsers.open_interactive_login": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "project_id",
+        "id"
+      ],
+      "additionalProperties": false
     },
     "terminals.targets": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

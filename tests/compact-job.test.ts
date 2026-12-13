@@ -127,7 +127,7 @@ createInterface({input:process.stdin}).on('close',()=>process.exit(0)).on('line'
  const m=JSON.parse(line);
  if(m.type==='control_request'){
   if(m.request.subtype==='get_context_usage'){
-   appendFileSync(${JSON.stringify(log)},JSON.stringify({control:m.request.subtype,detail:m.request.detail})+'\\n');
+   appendFileSync(${JSON.stringify(log)},JSON.stringify({control:m.request.subtype,detail:m.request.detail,window:m.request_id.startsWith('crossnode-dashboard-window-')})+'\\n');
    if(scenario==='summary-timeout')return;
    setTimeout(()=>send({type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{totalTokens:12345,maxTokens:1000000,categories:[{name:${JSON.stringify(secret)}}]}}}),75);return;
   }
@@ -384,7 +384,9 @@ for (const scenario of ['summary', 'summary-timeout', 'summary-unsupported']) {
     const calls = await f.calls();
     assert.equal(calls.filter(row => row.text).length, 1, 'reading context must never submit another prompt');
     const reads = calls.filter(row => row.control === 'get_context_usage');
-    assert.equal(reads.length, scenario === 'summary-unsupported' ? 0 : 1);
+    const expected = scenario === 'summary-unsupported' ? 0 : 1;
+    assert.equal(reads.filter(row => row.window).length, expected, 'initial passive capacity probe');
+    assert.equal(reads.filter(row => !row.window).length, expected, 'one post-compact context read');
     assert.ok(reads.every(row => row.detail === 'summary'), 'never invoke the full token-count API');
     if (scenario === 'summary') {
       assert.equal(receipt.context_usage?.used_tokens, 12345);
