@@ -1,6 +1,6 @@
 /**
  * Zero-dependency Swarm Visual Workflow Orchestrator model:
- * Nodes, 4 semantic directed edge types, 3 built-in templates, Undo/Redo reducer,
+ * Nodes, typed directed edges, 3 built-in templates, Undo/Redo reducer,
  * per-Swarm localStorage persistence, strict DAG/roster/slot validation, and `<swarm_workflow_plan>` compiler.
  */
 
@@ -10,7 +10,7 @@ export const MIN_FLOW_ZOOM = 0.4;
 export const MAX_FLOW_ZOOM = 1.8;
 export const SWARM_MEMBER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 
-export const SWARM_FLOW_EDGE_KINDS = ['supervise', 'handoff', 'review', 'parallel'] as const;
+export const SWARM_FLOW_EDGE_KINDS = ['supervise', 'report', 'review', 'handoff', 'parallel'] as const;
 export type SwarmFlowEdgeKind = (typeof SWARM_FLOW_EDGE_KINDS)[number];
 export type SwarmFlowRole = 'coordinator' | 'worker';
 export type SwarmFlowPermission = 'workspace_full' | 'read_only';
@@ -20,6 +20,7 @@ export interface SwarmFlowNode {
   id: string;
   name: string;
   role: SwarmFlowRole;
+  roleLabel?: string;
   permission: SwarmFlowPermission;
   workspace: SwarmFlowWorkspace;
   provider?: string | null;
@@ -427,7 +428,7 @@ export function autoLayoutSwarmFlow(blueprint: SwarmFlowBlueprint): SwarmFlowBlu
   for (const node of next.nodes) {
     depthById.set(node.id, node.role === 'coordinator' ? 0 : 1);
   }
-  const forwardEdges = next.edges.filter((e) => e.kind !== 'review');
+  const forwardEdges = next.edges.filter((e) => e.kind !== 'review' && e.kind !== 'report');
   for (let pass = 0; pass < next.nodes.length; pass += 1) {
     for (const edge of forwardEdges) {
       if (edge.kind === 'parallel') continue;
@@ -466,7 +467,9 @@ export interface SwarmFlowEditorState {
 
 export type SwarmFlowAction =
   | { type: 'push_checkpoint' }
-  | { type: 'add_node'; node?: Partial<SwarmFlowNode> }
+  | { type: 'add_node'; node?: Partial<SwarmFlowNode>; parentId?: string }
+  | { type: 'reparent'; id: string; parentId: string }
+  | { type: 'reorder'; id: string; targetId: string }
   | { type: 'update_node'; id: string; patch: Partial<SwarmFlowNode>; recordHistory?: boolean }
   | { type: 'move_node'; id: string; x: number; y: number; recordHistory?: boolean }
   | { type: 'add_edge'; sourceId: string; targetId: string; kind?: SwarmFlowEdgeKind; id?: string }
@@ -540,6 +543,19 @@ function deleteEdgeFromState(state: SwarmFlowEditorState, edgeId: string): Swarm
   };
 }
 
+export function canReparent(blueprint: SwarmFlowBlueprint, id: string, parentId: string): boolean {
+  if (!blueprint.nodes.some(n => n.id === id && n.role === 'worker') ||
+      !blueprint.nodes.some(n => n.id === parentId) || id === parentId) return false;
+  if (blueprint.edges.some(e => e.sourceId === parentId && e.targetId === id && e.kind === 'supervise')) return false;
+  const children = new Set([id]);
+  for (const current of children) {
+    for (const edge of blueprint.edges) {
+      if (edge.sourceId === current && edge.kind !== 'review' && edge.kind !== 'report') children.add(edge.targetId);
+    }
+  }
+  return !children.has(parentId);
+}
+
 export function swarmFlowReducer(state: SwarmFlowEditorState, action: SwarmFlowAction): SwarmFlowEditorState {
   switch (action.type) {
     case 'push_checkpoint':
@@ -557,6 +573,7 @@ export function swarmFlowReducer(state: SwarmFlowEditorState, action: SwarmFlowA
       const newNode: SwarmFlowNode = {
         id,
         name,
+        ...(action.node?.roleLabel ? { roleLabel: action.node.roleLabel } : {}),
         role: action.node?.role === 'coordinator' ? 'coordinator' : 'worker',
         permission: action.node?.permission ?? 'workspace_full',
         workspace: action.node?.workspace ?? 'inherit',
@@ -570,7 +587,8 @@ export function swarmFlowReducer(state: SwarmFlowEditorState, action: SwarmFlowA
         y: action.node?.y ?? 200 + Math.floor(workerCount / 3) * 150,
       };
       next.nodes.push(newNode);
-      const coordinator = next.nodes.find((n) => n.role === 'coordinator' && n.id !== newNode.id);
+      const coordinator = next.nodes.find(n => n.id === action.parentId && n.id !== newNode.id)
+        ?? next.nodes.find((n) => n.role === 'coordinator' && n.id !== newNode.id);
       if (coordinator && newNode.role === 'worker') {
         next.edges.push({
           id: `edge-${coordinator.id}-${newNode.id}`,
@@ -581,6 +599,25 @@ export function swarmFlowReducer(state: SwarmFlowEditorState, action: SwarmFlowA
       }
       const committed = pushHistory(state, next);
       return { ...committed, selectedNodeId: newNode.id, selectedEdgeId: null };
+    }
+
+    case 'reparent': {
+      if (!canReparent(state.present, action.id, action.parentId)) return state;
+      const next = cloneBlueprint(state.present);
+      next.edges = next.edges.filter(e => e.targetId !== action.id || e.kind !== 'supervise');
+      next.edges.push({
+        id: 'parent-' + action.parentId + '-' + action.id, sourceId: action.parentId,
+        targetId: action.id, kind: 'supervise',
+      });
+      return pushHistory(state, next);
+    }
+    case 'reorder': {
+      const next = cloneBlueprint(state.present);
+      const from = next.nodes.findIndex(n => n.id === action.id && n.role === 'worker');
+      const to = next.nodes.findIndex(n => n.id === action.targetId && n.role === 'worker');
+      if (from < 0 || to < 0 || from === to) return state;
+      next.nodes.splice(to, 0, next.nodes.splice(from, 1)[0]!);
+      return pushHistory(state, next);
     }
 
     case 'update_node': {
@@ -785,6 +822,7 @@ export function sanitizeSwarmFlowBlueprint(raw: unknown): SwarmFlowBlueprint | n
     nodes.push({
       id,
       name,
+      ...(typeof rec.roleLabel === 'string' ? { roleLabel: rec.roleLabel.slice(0, 80) } : {}),
       role: rec.role === 'coordinator' ? 'coordinator' : 'worker',
       permission: rec.permission === 'read_only' ? 'read_only' : 'workspace_full',
       workspace:
@@ -1052,7 +1090,7 @@ export function validateSwarmWorkflow(
   }
 
   const nodeIds = blueprint.nodes.map((n) => n.id);
-  const forwardEdges = validEdges.filter((e) => e.kind !== 'review');
+  const forwardEdges = validEdges.filter((e) => e.kind !== 'review' && e.kind !== 'report');
   const forwardCycle = findDirectedCycle(nodeIds, forwardEdges);
   if (forwardCycle) {
     const cycleNames = forwardCycle.map((id) => `@${nodeById.get(id)?.name ?? id}`).join(' -> ');
@@ -1064,7 +1102,7 @@ export function validateSwarmWorkflow(
       nodeIds: forwardCycle,
     });
   } else {
-    const fullCycle = findDirectedCycle(nodeIds, validEdges);
+    const fullCycle = findDirectedCycle(nodeIds, validEdges.filter(e => e.kind !== 'report'));
     if (fullCycle) {
       const coordinatorId = coordinators[0]?.id;
       const reachableFromCoord = new Set<string>();
@@ -1256,6 +1294,8 @@ export function compileSwarmWorkflowPlan(
       `name="${escapeXml(w.name)}"`,
       `permission="${w.permission}"`,
       `workspace="${w.workspace}"`,
+      w.roleLabel ? 'role="' + escapeXml(w.roleLabel) + '"' : '',
+      w.profileId ? 'profile="' + escapeXml(w.profileId) + '"' : '',
       w.provider ? `provider="${escapeXml(w.provider)}"` : '',
       w.model ? `model="${escapeXml(w.model)}"` : '',
       w.reasoningEffort ? `effort="${escapeXml(w.reasoningEffort)}"` : '',

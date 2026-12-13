@@ -1,383 +1,66 @@
-/*
- * Vertical metro-line Swarm timeline: crisp hairlines, one colour per agent lane, red only for
- * a branch that never came back. Light + dark tokens and a reduced-motion escape hatch.
- */
-:root {
-  --swarm-tl-lane-0: #1f9d8b;
-  --swarm-tl-lane-1: #3b82c4;
-  --swarm-tl-lane-2: #7a6ad8;
-  --swarm-tl-lane-3: #c98a1b;
-  --swarm-tl-fault: var(--brick, #c63838);
-}
-
-:root[data-theme='dark'] {
-  --swarm-tl-lane-0: #4fd1bd;
-  --swarm-tl-lane-1: #6aa9e6;
-  --swarm-tl-lane-2: #a394f0;
-  --swarm-tl-lane-3: #e0aa4a;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme='light']) {
-    --swarm-tl-lane-0: #4fd1bd;
-    --swarm-tl-lane-1: #6aa9e6;
-    --swarm-tl-lane-2: #a394f0;
-    --swarm-tl-lane-3: #e0aa4a;
-  }
-}
-
 .swarm-tl {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  min-height: 0;
-  height: 100%;
-}
-
-.swarm-tl-empty {
-  margin: 0;
-  padding: 18px 2px;
-  color: var(--ink-3);
-  font-size: 12.5px;
-}
-
-.swarm-tl-note {
-  margin: 0;
-  color: var(--ink-3);
-  font-size: 11.5px;
-}
-
-.swarm-tl-legend {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 6px;
-}
-
-.swarm-tl-legend-item,
-.swarm-tl-agent,
-.swarm-tl-branch,
-.swarm-tl-track-node,
-.swarm-tl-wait {
-  --lane: var(--swarm-tl-lane-0);
-}
-.swarm-tl-legend-item[data-lane='1'],
-.swarm-tl-agent[data-lane='1'],
-.swarm-tl-branch[data-lane='1'],
-.swarm-tl-track-node[data-lane='1'],
-.swarm-tl-wait[data-lane='1'] {
-  --lane: var(--swarm-tl-lane-1);
-}
-.swarm-tl-legend-item[data-lane='2'],
-.swarm-tl-agent[data-lane='2'],
-.swarm-tl-branch[data-lane='2'],
-.swarm-tl-track-node[data-lane='2'],
-.swarm-tl-wait[data-lane='2'] {
-  --lane: var(--swarm-tl-lane-2);
-}
-.swarm-tl-legend-item[data-lane='3'],
-.swarm-tl-agent[data-lane='3'],
-.swarm-tl-branch[data-lane='3'],
-.swarm-tl-track-node[data-lane='3'],
-.swarm-tl-wait[data-lane='3'] {
-  --lane: var(--swarm-tl-lane-3);
-}
-
-.swarm-tl-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink-2);
-  font: 500 11.5px/1.5 var(--sans);
-  cursor: pointer;
-}
-.swarm-tl-legend-item:hover {
-  border-color: var(--line-2);
+  --rail: #c86432;
+  --peer: #2e856e;
+  --fault: #bf2139;
+  --surface: var(--panel, var(--paper));
+  --quiet: var(--muted, var(--ink-3));
+  --branch: color-mix(in srgb, var(--quiet) 72%, var(--surface));
+  margin-inline: -4px -6px;
   color: var(--ink);
 }
-.swarm-tl-legend-item i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--lane);
+:root[data-theme='dark'] .swarm-tl {
+  --rail: #e07b4c;
+  --peer: #73caae;
+  --fault: #ff8593;
 }
-.swarm-tl-legend-more {
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--paper-2);
-  color: var(--ink-3);
-  font: 500 11px/1.5 var(--mono);
+.swarm-tl-canvas { position: relative; padding-left: 84px; }
+.swarm-tl-svg { position: absolute; inset: 0 auto auto 0; overflow: visible; pointer-events: none; color: var(--peer); }
+.swarm-tl-svg line, .swarm-tl-svg path { stroke: currentColor; stroke-width: 1.5; fill: none; stroke-linecap: round; }
+.swarm-tl-svg .swarm-tl-trunk, .swarm-tl-svg :is([data-kind=owner],[data-kind=system],[data-kind=agent]) { color: var(--rail); }
+.swarm-tl-svg [data-kind=failed], .swarm-tl-entry[data-kind=failed] .swarm-tl-note { color: var(--fault); }
+.swarm-tl-dot { fill: currentColor; }
+.swarm-tl-svg :is([data-kind=ask],[data-kind=failed],[data-kind=sent]) circle {
+  fill: var(--surface); stroke: currentColor; stroke-width: 1.8;
 }
-
-.swarm-tl-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  overscroll-behavior-y: contain;
-  scrollbar-width: thin;
+.swarm-tl-child path { stroke: var(--branch); stroke-width: 1.25; stroke-dasharray: 3 3; }
+.swarm-tl-child circle { stroke: var(--branch); stroke-width: 1.3; fill: var(--surface); }
+.swarm-tl-child circle[data-state=done] { fill: var(--branch); }
+.swarm-tl-child circle[data-state=failed] { fill: var(--fault); }
+.swarm-tl-agent, .swarm-tl-x, .swarm-tl-count, .swarm-tl-wait {
+  position: absolute; left: 58px; transform: translate(-50%, -50%);
+  display: grid; place-items: center; padding: 0; border-radius: 99px;
+  background: var(--surface); color: var(--peer); font: 500 10px/14px var(--sans);
 }
-
-.swarm-tl-canvas {
-  position: relative;
-  min-width: 240px;
-}
-
-.swarm-tl-svg {
-  position: absolute;
-  left: 0;
-  top: 0;
-  overflow: visible;
-  pointer-events: none;
-}
-
-.swarm-tl-trunk {
-  stroke: var(--line-2);
-  stroke-width: 1.5;
-}
-
-.swarm-tl-dot {
-  fill: var(--paper);
-  stroke: var(--ink-3);
-  stroke-width: 1.5;
-}
-.swarm-tl-dot[data-kind='owner'] {
-  fill: var(--ink);
-  stroke: var(--ink);
-}
-.swarm-tl-dot[data-kind='system'] {
-  stroke: var(--line-2);
-}
-
-.swarm-tl-branch path {
-  fill: none;
-  stroke: var(--lane);
-  stroke-width: 1.5;
-  stroke-linecap: round;
-}
-.swarm-tl-branch[data-state='pending'] path {
-  stroke-dasharray: 4 4;
-}
-.swarm-tl-branch[data-state='undelivered'] path,
-.swarm-tl-branch[data-state='failed'] path {
-  stroke: var(--swarm-tl-fault);
-}
-
-.swarm-tl-track {
-  stroke: var(--line-2);
-  stroke-width: 1;
-  stroke-dasharray: 3 4;
-}
-
 .swarm-tl-agent {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 1.5px solid var(--lane);
-  border-radius: 50%;
-  background: var(--paper);
-  color: var(--ink-2);
-  font: 600 10px/1 var(--sans);
-  cursor: pointer;
+  cursor: pointer; width: 22px; height: 22px; border: 1px solid var(--line);
+  box-shadow: 0 1px 3px rgb(0 0 0 / .07);
 }
-.swarm-tl-agent:hover {
-  background: var(--hover);
-  color: var(--ink);
+.swarm-tl-agent:hover { border-color: currentColor; }
+[data-kind=failed] .swarm-tl-agent { opacity: .58; }
+.swarm-tl-wait, .swarm-tl-count {
+  white-space: nowrap; border: 1px solid currentColor;
+  padding-inline: 5px; font-variant-numeric: tabular-nums;
 }
-.swarm-tl-agent[data-state='pending'] {
-  animation: swarm-tl-breathe 1.8s ease-in-out infinite;
-}
-.swarm-tl-agent[data-state='undelivered'],
-.swarm-tl-agent[data-state='failed'] {
-  border-color: var(--swarm-tl-fault);
-  color: var(--swarm-tl-fault);
-  opacity: 0.6;
-}
-
-.swarm-tl-wait {
-  position: absolute;
-  z-index: 1;
-  transform: translate(-50%, 0);
-  padding: 0 6px;
-  border: 1px solid color-mix(in srgb, var(--lane) 42%, var(--line));
-  border-radius: 999px;
-  background: var(--paper);
-  color: var(--ink-2);
-  font: 500 10.5px/1.6 var(--sans);
-  white-space: nowrap;
-  pointer-events: none;
-}
-.swarm-tl-wait[data-state='pending'] {
-  color: var(--ink-3);
-}
-
-.swarm-tl-x {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--swarm-tl-fault);
-  color: #fff;
-  font: 700 11px/1 var(--sans);
-  cursor: pointer;
-}
-.swarm-tl-x:hover {
-  filter: brightness(1.08);
-}
-
-.swarm-tl-fault {
-  position: absolute;
-  z-index: 2;
-  display: grid;
-  gap: 4px;
-  max-width: 220px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--swarm-tl-fault) 35%, var(--line));
-  border-radius: 9px;
-  background: var(--paper);
-  box-shadow: 0 6px 18px rgb(0 0 0 / 0.12);
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.45;
-}
-.swarm-tl-fault b {
-  color: var(--swarm-tl-fault);
-  font-weight: 600;
-}
-.swarm-tl-fault button {
-  justify-self: start;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--ink);
-  font: 500 12px/1.4 var(--sans);
-  text-decoration: underline;
-  cursor: pointer;
-}
-
-.swarm-tl-track-node {
-  position: absolute;
-  transform: translate(-50%, -50%);
-  width: 9px;
-  height: 9px;
-  padding: 0;
-  border: 1.5px solid var(--lane);
-  border-radius: 50%;
-  background: var(--paper);
-  cursor: pointer;
-}
-.swarm-tl-track-node[data-state='working'] {
-  background: var(--lane);
-  animation: swarm-tl-breathe 1.8s ease-in-out infinite;
-}
-.swarm-tl-track-node[data-state='done'] {
-  width: 11px;
-  height: 11px;
-  background: var(--lane);
-}
-/* A settled worker reads as a check, not as another breathing dot. */
-.swarm-tl-track-node[data-state='done']::after {
-  content: '';
-  position: absolute;
-  left: 50%;
-  top: 48%;
-  width: 3px;
-  height: 5.5px;
-  border: solid var(--paper);
-  border-width: 0 1.5px 1.5px 0;
-  transform: translate(-50%, -50%) rotate(45deg);
-}
-.swarm-tl-track-node[data-state='failed'] {
-  border-color: var(--swarm-tl-fault);
-  background: var(--swarm-tl-fault);
-}
-.swarm-tl-track-node[data-state='waiting'],
-.swarm-tl-track-node[data-state='retired'] {
-  border-color: var(--ink-3);
-  opacity: 0.7;
-}
-
+.swarm-tl-count { left: 68px; border-color: var(--line-2); color: var(--quiet); }
+.swarm-tl-x { width: 14px; height: 14px; color: white; background: #cb1833; font: 600 14px/14px Arial, sans-serif; }
+.swarm-tl-entry { display: grid; min-width: 0; padding-bottom: 5px; }
 .swarm-tl-row {
-  position: absolute;
-  right: 0;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: 'head time' 'detail time';
-  align-content: center;
-  gap: 1px 8px;
-  padding: 0 2px 0 10px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
+  display: grid; align-content: start; gap: 2px; min-width: 0; padding: 9px 12px 9px 6px;
+  border-radius: 8px; border: 0; background: transparent; color: inherit; cursor: pointer;
+  text-align: start; overflow-wrap: anywhere; transition: background 120ms var(--ease);
 }
-.swarm-tl-row:hover,
-.swarm-tl-row:focus-visible {
-  background: var(--hover);
-}
-.swarm-tl-row-head {
-  grid-area: head;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-}
-.swarm-tl-row-head b {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font: 600 12.5px/1.35 var(--sans);
-}
-.swarm-tl-row-head em {
-  flex: none;
-  color: var(--ink-3);
-  font: 500 11px/1.35 var(--sans);
-  font-style: normal;
-}
+.swarm-tl-entry:is([data-kind=ask],[data-kind=failed]) { min-height: 87px; }
+.swarm-tl-entry[data-kind=incoming] { min-height: 76px; }
+.swarm-tl-row:is(:hover,:focus-visible,:active) { background: var(--hover); }
+.swarm-tl-row-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+.swarm-tl-row-head b { font: 600 13px/19px var(--sans); }
+.swarm-tl-row-head time { color: var(--quiet); font: 400 11px/16px var(--sans); font-variant-numeric: tabular-nums; flex: none; }
 .swarm-tl-row-detail {
-  grid-area: detail;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.4;
+  font: 400 12.5px/19px var(--sans); color: var(--ink-2); display: -webkit-box;
+  -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.swarm-tl-row-time {
-  grid-area: time;
-  align-self: start;
-  color: var(--ink-3);
-  font: 500 11px/1.5 var(--mono);
-}
-
-@keyframes swarm-tl-breathe {
-  0%,
-  100% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0.4;
-  }
-}
-
+.swarm-tl-empty, .swarm-tl-note { color: var(--quiet); font: 400 11.5px/18px var(--sans); }
+.swarm-tl-entry:is([data-kind=ask],[data-kind=sent]) .swarm-tl-note { color: var(--peer); }
 @media (prefers-reduced-motion: reduce) {
-  .swarm-tl-agent,
-  .swarm-tl-track-node {
-    animation: none !important;
-  }
+  .swarm-tl-row { transition: none; }
 }

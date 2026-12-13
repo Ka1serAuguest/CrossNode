@@ -11,6 +11,7 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
+  type ReactNode,
 } from 'react';
 import { mutate, newId, read, toApiError, type ApiError, type Params } from './lib-api.ts';
 import { useAgentProfiles } from './lib-catalog-resources.ts';
@@ -76,7 +77,8 @@ import {
 import {
   blueprintFromSwarmMembers,
   buildSwarmWorkflowSendParams,
-  clampFlowZoom,
+  autoLayoutSwarmFlow,
+  canReparent,
   compileSwarmWorkflowPlan,
   createSwarmFlowState,
   isValidSwarmMemberName,
@@ -84,8 +86,7 @@ import {
   saveSwarmFlowBlueprint,
   SWARM_FLOW_EDGE_KINDS,
   SWARM_FLOW_TEMPLATES,
-  swarmFlowEdgeAnchors,
-  swarmFlowEdgePath,
+  type SwarmFlowEdge,
   swarmFlowReducer,
   type SwarmFlowEdgeKind,
   type SwarmFlowNode,
@@ -2505,33 +2506,21 @@ function LiveTopology({
 type GraphMode = 'live' | 'orchestrate';
 type SwarmSendSlot = NonNullable<Params<'swarm.send'>['authorized_slots']>[number];
 
-const ORCH_NODE_HALF_WIDTH = 56;
-const ORCH_NODE_HALF_HEIGHT = 56;
-const ORCH_NODE_HALF = { width: ORCH_NODE_HALF_WIDTH, height: ORCH_NODE_HALF_HEIGHT };
-const ORCH_EFFORT_PRESETS: ReadonlyArray<string> = ['low', 'medium', 'high'];
-
-type OrchDrag =
-  | {
-      mode: 'node';
-      pointerId: number;
-      nodeId: string;
-      startX: number;
-      startY: number;
-      origX: number;
-      origY: number;
-      moved: boolean;
-    }
-  | { mode: 'pan'; pointerId: number; startX: number; startY: number; origPanX: number; origPanY: number }
-  | { mode: 'wire'; pointerId: number; sourceId: string };
+type OrchDrag = {
+  pointerId: number; id: string; x: number; y: number;
+  dx: number; dy: number; parent?: string; reorder?: string;
+};
 
 function edgeKindLabel(kind: SwarmFlowEdgeKind): string {
   switch (kind) {
     case 'supervise':
-      return tr('上级调度', 'Supervise');
+      return tr('派工', 'Assign');
+    case 'report':
+      return tr('汇报', 'Report');
     case 'handoff':
-      return tr('顺序交接', 'Handoff');
+      return tr('交接', 'Handoff');
     case 'review':
-      return tr('审查把关', 'Review');
+      return tr('评审', 'Review');
     case 'parallel':
       return tr('并行', 'Parallel');
   }
@@ -2552,39 +2541,41 @@ function GraphTab({
   onChanged: () => void;
 }) {
   const [mode, setMode] = useState<GraphMode>('live');
-  return (
-    <div className="swarm-graph-wrap">
-      <div className="swarm-graph-head">
+  const tabs = (
         <div className="swarm-seg" role="tablist" aria-label={tr('拓扑模式', 'Topology mode')}>
           <button type="button" role="tab" aria-selected={mode === 'live'} onClick={() => setMode('live')}>
-            {tr('实时拓扑', 'Live')}
+            {tr('实时', 'Live')}
           </button>
           <button type="button" role="tab" aria-selected={mode === 'orchestrate'} onClick={() => setMode('orchestrate')}>
-            {tr('编排模式', 'Orchestrate')}
+            {tr('编排', 'Orchestrate')}
           </button>
         </div>
-      </div>
+  );
+  return (
+    <div className="swarm-graph-wrap">
       {mode === 'live' ? (
-        <LiveTopology data={data} onOpenBoard={onOpenBoard} onSwitchModel={onSwitchModel} />
+        <>
+          <div className="swarm-graph-head">{tabs}</div>
+          <LiveTopology data={data} onOpenBoard={onOpenBoard} onSwitchModel={onSwitchModel} />
+        </>
       ) : (
-        <OrchestrateTopology data={data} host={host} onChanged={onChanged} onSwitchModel={onSwitchModel} />
+        <OrchestrateTopology key={data.swarm.id} tabs={tabs} data={data} host={host} onChanged={onChanged} onSwitchModel={onSwitchModel} />
       )}
     </div>
   );
 }
 
-/**
- * Orchestrate mode, drawn on the same topology nodes: drag them, wire typed edges between their
- * ports, edit a node or an edge in the inspector, validate the DAG live, then preview the compiled
- * plan and dispatch it through `swarm.send`. Role / permission / workspace only shape the plan
- * that is dispatched; a running member's model or profile is switched through its own dialog.
- */
+const relationKinds = SWARM_FLOW_EDGE_KINDS.filter(kind => kind !== 'parallel');
+
+/** Reuse live member figures and keep plan edits local until the dispatch preview is confirmed. */
 function OrchestrateTopology({
+  tabs,
   data,
   host,
   onChanged,
   onSwitchModel,
 }: {
+  tabs: ReactNode;
   data: SwarmSnapshot;
   host: SwarmHostConfig;
   onChanged: () => void;
@@ -2599,48 +2590,24 @@ function OrchestrateTopology({
       loadSwarmFlowBlueprint(host.projectId, swarmId) ?? blueprintFromSwarmMembers(data.members),
     ),
   );
-  const [wirePoint, setWirePoint] = useState<{ x: number; y: number } | null>(null);
-  const [newEdgeKind, setNewEdgeKind] = useState<SwarmFlowEdgeKind>('handoff');
-  const [templateId, setTemplateId] = useState<string>(SWARM_FLOW_TEMPLATES[0]!.id);
+  const [drag, setDrag] = useState<OrchDrag | null>(null);
+  const [width, setWidth] = useState(360);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [sendError, setSendError] = useState<ApiError | null>(null);
   const canvasRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<OrchDrag | null>(null);
-  const activeKeyRef = useRef(host.projectId + ':' + swarmId);
-  const viewport = state.present.viewport;
-  const viewportRef = useRef(viewport);
-  viewportRef.current = viewport;
-
-  useEffect(() => {
-    const key = host.projectId + ':' + swarmId;
-    if (activeKeyRef.current === key) return;
-    activeKeyRef.current = key;
-    dispatch({
-      type: 'load_blueprint',
-      blueprint: loadSwarmFlowBlueprint(host.projectId, swarmId) ?? blueprintFromSwarmMembers(data.members),
-      recordHistory: false,
-    });
-  }, [host.projectId, swarmId, data.members]);
-
   useEffect(() => {
     saveSwarmFlowBlueprint(host.projectId, swarmId, state.present);
   }, [host.projectId, swarmId, state.present]);
 
-  // Ctrl / pinch zooms the canvas; a plain wheel keeps scrolling the pane.
-  useEffect(() => {
-    const node = canvasRef.current;
-    if (!node) return;
-    const onWheel = (event: WheelEvent) => {
-      if (!event.ctrlKey && !event.metaKey) return;
-      event.preventDefault();
-      dispatch({
-        type: 'set_viewport',
-        viewport: { zoom: clampFlowZoom(viewportRef.current.zoom + (event.deltaY < 0 ? 0.1 : -0.1)) },
-      });
-    };
-    node.addEventListener('wheel', onWheel, { passive: false });
-    return () => node.removeEventListener('wheel', onWheel);
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const measure = () => setWidth(canvas.clientWidth);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(canvas);
+    return () => observer.disconnect();
   }, []);
 
   const liveByName = useMemo(() => {
@@ -2676,109 +2643,47 @@ function OrchestrateTopology({
 
   const selectedNode = state.present.nodes.find((node) => node.id === state.selectedNodeId) ?? null;
   const selectedEdge = state.present.edges.find((edge) => edge.id === state.selectedEdgeId) ?? null;
-  const wireSource = dragRef.current?.mode === 'wire' ? nodeById.get(dragRef.current.sourceId) ?? null : null;
-
-  const toLayerPoint = (clientX: number, clientY: number) => {
-    const rect = canvasRef.current?.getBoundingClientRect();
-    if (!rect) return { x: 0, y: 0 };
-    const current = viewportRef.current;
-    return {
-      x: (clientX - rect.left - current.panX) / current.zoom,
-      y: (clientY - rect.top - current.panY) / current.zoom,
-    };
-  };
-
-  const capturePointer = (pointerId: number) => {
-    try {
-      canvasRef.current?.setPointerCapture(pointerId);
-    } catch {
-      /* The pointer was already released. */
+  const levels = useMemo(() => {
+    const rows = new Map<number, SwarmFlowNode[]>();
+    for (const node of autoLayoutSwarmFlow(state.present).nodes) {
+      const level = rows.get(node.y) ?? [];
+      level.push(node);
+      rows.set(node.y, level);
     }
-  };
+    return [...rows.entries()].sort(([a], [b]) => a - b).map(([, row]) => row);
+  }, [state.present]);
+  const positions = new Map<string, { x: number; y: number; size: number }>();
+  levels.forEach((row, tier) => row.forEach((node, index) => {
+    positions.set(node.id, {
+      x: (index + 0.5) * width / row.length,
+      y: 38 + tier * 148,
+      size: tier === 0 ? 56 : tier === 1 ? 46 : 40,
+    });
+  }));
 
-  const startNodeDrag = (event: PointerEvent<HTMLElement>, node: SwarmFlowNode) => {
-    if (event.button !== 0) return;
-    event.stopPropagation();
-    capturePointer(event.pointerId);
-    dragRef.current = {
-      mode: 'node',
-      pointerId: event.pointerId,
-      nodeId: node.id,
-      startX: event.clientX,
-      startY: event.clientY,
-      origX: node.x,
-      origY: node.y,
-      moved: false,
-    };
-    dispatch({ type: 'select_node', id: node.id });
-  };
-
-  const startPan = (event: PointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0) return;
-    capturePointer(event.pointerId);
-    dragRef.current = {
-      mode: 'pan',
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      origPanX: viewport.panX,
-      origPanY: viewport.panY,
-    };
-  };
-
-  const startWire = (event: PointerEvent<HTMLElement>, nodeId: string) => {
-    if (event.button !== 0) return;
-    event.stopPropagation();
-    capturePointer(event.pointerId);
-    dragRef.current = { mode: 'wire', pointerId: event.pointerId, sourceId: nodeId };
-    setWirePoint(toLayerPoint(event.clientX, event.clientY));
-  };
-
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    if (drag.mode === 'node') {
-      const zoom = viewportRef.current.zoom;
-      const dx = (event.clientX - drag.startX) / zoom;
-      const dy = (event.clientY - drag.startY) / zoom;
-      if (!drag.moved && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
-      if (!drag.moved) {
-        drag.moved = true;
-        dispatch({ type: 'push_checkpoint' });
+  const move = (event: PointerEvent<HTMLButtonElement>) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const dx = event.clientX - drag.x;
+    const dy = event.clientY - drag.y;
+    const origin = positions.get(drag.id)!;
+    const x = origin.x + dx;
+    const y = origin.y + dy;
+    let parent: string | undefined;
+    let reorder: string | undefined;
+    for (const [id, p] of positions) {
+      if (id === drag.id) continue;
+      if (Math.hypot(x - p.x, y - p.y) < 33 && canReparent(state.present, drag.id, id)) {
+        parent = id;
+        break;
       }
-      dispatch({
-        type: 'move_node',
-        id: drag.nodeId,
-        x: drag.origX + dx,
-        y: drag.origY + dy,
-        recordHistory: false,
-      });
-      return;
+      if (Math.abs(dy) < 48 && p.y === origin.y && Math.abs(x - p.x) < 68) reorder = id;
     }
-    if (drag.mode === 'pan') {
-      dispatch({
-        type: 'set_viewport',
-        viewport: {
-          panX: drag.origPanX + (event.clientX - drag.startX),
-          panY: drag.origPanY + (event.clientY - drag.startY),
-        },
-      });
-      return;
-    }
-    setWirePoint(toLayerPoint(event.clientX, event.clientY));
+    setDrag({ ...drag, dx, dy, parent, reorder: parent ? undefined : reorder });
   };
 
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    const drag = dragRef.current;
-    dragRef.current = null;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    if (drag.mode !== 'wire') return;
-    setWirePoint(null);
-    const hit = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-node-id]');
-    const targetId = hit instanceof HTMLElement ? hit.dataset.nodeId : undefined;
-    if (targetId && targetId !== drag.sourceId) {
-      dispatch({ type: 'add_edge', sourceId: drag.sourceId, targetId, kind: newEdgeKind });
-    }
+  const cycle = (edge: SwarmFlowEdge) => {
+    const index = relationKinds.findIndex(kind => kind === edge.kind);
+    dispatch({ type: 'update_edge', id: edge.id, kind: relationKinds[(index + 1) % relationKinds.length]! });
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -2850,198 +2755,96 @@ function OrchestrateTopology({
     : true;
 
   return (
-    <div className="swarm-orch">
-      <div className="swarm-orch-toolbar">
-        <Select
-          className="swarm-orch-select"
-          value={templateId}
-          aria-label={tr('编排模板', 'Template')}
-          onChange={(event) => setTemplateId(event.currentTarget.value)}
-        >
-          {SWARM_FLOW_TEMPLATES.map((template) => (
-            <option key={template.id} value={template.id}>
-              {tr(template.titleZh, template.titleEn)}
-            </option>
-          ))}
-        </Select>
-        <Button small variant="quiet" onClick={() => dispatch({ type: 'apply_template', templateId })}>
-          {tr('套用模板', 'Apply')}
-        </Button>
-        <Button small variant="quiet" icon="plus" onClick={() => dispatch({ type: 'add_node' })}>
-          {tr('节点', 'Node')}
-        </Button>
-        <Button small variant="quiet" onClick={() => dispatch({ type: 'auto_layout' })}>
-          {tr('自动布局', 'Auto layout')}
-        </Button>
-        <Button small variant="quiet" disabled={!state.past.length} onClick={() => dispatch({ type: 'undo' })}>
+    <div className="swarm-orch" onKeyDown={onKeyDown}>
+      <div className="swarm-graph-head">
+        {tabs}
+        <select value="" className="swarm-orch-select" aria-label={tr('编排模板', 'Template')}
+          onChange={event => dispatch({ type: 'apply_template', templateId: event.currentTarget.value })}>
+          <option value="" disabled>{tr('模板', 'Template')}</option>
+          {SWARM_FLOW_TEMPLATES.map(template => <option key={template.id} value={template.id}>
+            {tr(template.titleZh, template.titleEn)}
+          </option>)}
+        </select>
+        {state.past.length > 0 && <Button small variant="quiet" iconOnly icon="undo" onClick={() => dispatch({ type: 'undo' })}>
           {tr('撤销', 'Undo')}
-        </Button>
-        <Button small variant="quiet" disabled={!state.future.length} onClick={() => dispatch({ type: 'redo' })}>
-          {tr('重做', 'Redo')}
-        </Button>
-        <span className="swarm-orch-zoom">
-          <Button
-            small
-            variant="quiet"
-            aria-label={tr('缩小', 'Zoom out')}
-            onClick={() => dispatch({ type: 'set_viewport', viewport: { zoom: clampFlowZoom(viewport.zoom - 0.1) } })}
-          >
-            −
-          </Button>
-          <Button
-            small
-            variant="quiet"
-            onClick={() => dispatch({ type: 'set_viewport', viewport: { zoom: 1, panX: 32, panY: 28 } })}
-          >
-            {Math.round(viewport.zoom * 100)}%
-          </Button>
-          <Button
-            small
-            variant="quiet"
-            aria-label={tr('放大', 'Zoom in')}
-            onClick={() => dispatch({ type: 'set_viewport', viewport: { zoom: clampFlowZoom(viewport.zoom + 0.1) } })}
-          >
-            +
-          </Button>
-        </span>
-        <Select
-          className="swarm-orch-select"
-          value={newEdgeKind}
-          aria-label={tr('新连线类型', 'New edge kind')}
-          onChange={(event) => setNewEdgeKind(event.currentTarget.value as SwarmFlowEdgeKind)}
-        >
-          {SWARM_FLOW_EDGE_KINDS.map((kind) => (
-            <option key={kind} value={kind}>
-              {edgeKindLabel(kind)}
-            </option>
-          ))}
-        </Select>
-        <Button small variant="primary" icon="send" onClick={() => setPreviewOpen(true)}>
-          {tr('预览并下发', 'Preview & dispatch')}
-        </Button>
+        </Button>}
+        <Button small variant="primary" onClick={() => setPreviewOpen(true)}>{tr('下发编排', 'Dispatch')}</Button>
       </div>
-
-      <div
-        className="swarm-graph swarm-orch-canvas"
-        ref={canvasRef}
-        tabIndex={0}
-        role="application"
-        aria-label={tr('编排画布', 'Orchestration canvas')}
-        onPointerDown={startPan}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        onKeyDown={onKeyDown}
-      >
-        <div
-          className="swarm-orch-layer"
-          style={{ transform: `translate(${viewport.panX}px, ${viewport.panY}px) scale(${viewport.zoom})` }}
-        >
+      <div className="swarm-orch-scroll">
+        <div className="swarm-graph swarm-orch-canvas" ref={canvasRef}
+          style={{ minWidth: Math.max(...levels.map(row => row.length * 106)), height: levels.length * 148 - 20 }}>
           <svg className="swarm-orch-edges">
-            {state.present.edges.map((edge) => {
-              const source = nodeById.get(edge.sourceId);
-              const target = nodeById.get(edge.targetId);
-              if (!source || !target) return null;
-              const d = swarmFlowEdgePath(swarmFlowEdgeAnchors(source, target, ORCH_NODE_HALF));
-              return (
-                <g
-                  key={edge.id}
-                  className="swarm-orch-edge"
-                  data-kind={edge.kind}
-                  data-selected={state.selectedEdgeId === edge.id ? '1' : undefined}
-                  role="button"
-                  tabIndex={0}
-                  aria-label={tr(
-                    `${edgeKindLabel(edge.kind)}：@${source.name} → @${target.name}`,
-                    `${edgeKindLabel(edge.kind)}: @${source.name} to @${target.name}`,
-                  )}
-                  onPointerDown={(event) => event.stopPropagation()}
-                  onClick={() => dispatch({ type: 'select_edge', id: edge.id })}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter' || event.key === ' ') {
-                      event.preventDefault();
-                      dispatch({ type: 'select_edge', id: edge.id });
-                    }
-                  }}
-                >
-                  <path className="swarm-orch-edge-hit" d={d} />
-                  <path className="swarm-orch-edge-line" d={d} />
+            {state.present.edges.map(edge => {
+              const from = positions.get(edge.sourceId);
+              const to = positions.get(edge.targetId);
+              if (!from || !to) return null;
+              const same = from.y === to.y;
+              const reverse = from.y > to.y;
+              const top = reverse ? to : from;
+              const bottom = reverse ? from : to;
+              const offset = reverse ? 24 : 0;
+              const x1 = top.x + offset;
+              const x2 = bottom.x + offset;
+              const y1 = same ? top.y : top.y + 69;
+              const y2 = same ? bottom.y : bottom.y - bottom.size / 2 - 7;
+              const mid = (y1 + y2) / 2;
+              const d = same
+                ? 'M' + x1 + ' ' + y1 + ' Q' + ((x1 + x2) / 2) + ' ' + (y1 - 36) + ' ' + x2 + ' ' + y2
+                : 'M' + x1 + ' ' + y1 + ' C' + x1 + ' ' + mid + ' ' + x2 + ' ' + mid + ' ' + x2 + ' ' + y2;
+              const select = () => dispatch({ type: 'select_edge', id: edge.id });
+              return <g className="swarm-orch-edge" data-kind={edge.kind} data-selected={edge === selectedEdge || undefined}
+                key={edge.id} role="button" tabIndex={0} onClick={select}
+                aria-label={nodeById.get(edge.sourceId)?.name + ' → ' + nodeById.get(edge.targetId)?.name + ' · ' + edgeKindLabel(edge.kind)}
+                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); select(); } }}>
+                <path className="swarm-orch-edge-hit" d={d} />
+                <path className="swarm-orch-edge-line" d={d} />
+                <g className="swarm-orch-pill" transform={'translate(' + ((x1 + x2) / 2) + ' ' + (same ? mid - 18 : mid) + ')'}>
+                  <rect x="-20" y="-9" width="40" height="18" rx="9" />
+                  <text textAnchor="middle" y="3.5">{edgeKindLabel(edge.kind)}</text>
                 </g>
-              );
+              </g>;
             })}
-            {wirePoint && wireSource ? (
-              <path
-                className="swarm-orch-edge-line"
-                data-draft="1"
-                d={swarmFlowEdgePath({
-                  sx: wireSource.x + ORCH_NODE_HALF_WIDTH,
-                  sy: wireSource.y,
-                  tx: wirePoint.x,
-                  ty: wirePoint.y,
-                  vertical: false,
-                  flip: false,
-                })}
-              />
-            ) : null}
           </svg>
-
-          {state.present.nodes.map((node) => {
-            const live = liveByName.get(node.name) ?? null;
-            const calmStandby = live ? isCoordinatorCalmStandby(live, data) : false;
-            return (
-              <div
-                key={node.id}
-                className="swarm-orch-node"
-                data-node-id={node.id}
-                data-selected={state.selectedNodeId === node.id ? '1' : undefined}
-                style={{ left: node.x, top: node.y }}
-              >
-                <button
-                  type="button"
-                  className="swarm-node"
-                  onPointerDown={(event) => startNodeDrag(event, node)}
-                  onClick={() => dispatch({ type: 'select_node', id: node.id })}
-                >
-                  {live ? (
-                    <MemberFigure
-                      member={live}
-                      swarmStatus={data.swarm.status}
-                      size={node.role === 'coordinator' ? 58 : 48}
-                      calmStandby={calmStandby}
-                    />
-                  ) : (
-                    <span className="swarm-orch-planned" aria-hidden="true">
-                      {node.name.slice(0, 1).toUpperCase()}
-                    </span>
-                  )}
-                  <b>@{node.name}</b>
-                  {live ? (
-                    <StateLine member={live} calmStandby={calmStandby} />
-                  ) : (
-                    <span className="swarm-state" data-tone="idle">
-                      <i aria-hidden="true" />
-                      {tr('计划中', 'Planned')}
-                    </span>
-                  )}
-                </button>
-                <span className="swarm-orch-port" data-side="in" aria-hidden="true" />
-                <span
-                  className="swarm-orch-port"
-                  data-side="out"
-                  title={tr('拖出连线', 'Drag to connect')}
-                  onPointerDown={(event) => startWire(event, node.id)}
-                />
-              </div>
-            );
+          {state.present.nodes.map(node => {
+            const p = positions.get(node.id)!;
+            const live = liveByName.get(node.name);
+            const moving = drag?.id === node.id ? drag : null;
+            const provider = node.provider || data.coordinator_profile?.provider || data.host_agent_profile?.provider;
+            const subtitle = node.roleLabel || (node.role === 'coordinator' ? tr('主控', 'Coordinator') : providerLabel(provider));
+            return <div key={node.id} className="swarm-orch-node" data-node-id={node.id}
+              data-selected={node === selectedNode || undefined} data-target={drag?.parent === node.id || undefined}
+              data-reorder={drag?.reorder === node.id || undefined} data-moving={Boolean(moving) || undefined}
+              style={{ left: p.x + (moving?.dx ?? 0), top: p.y - p.size / 2 + (moving?.dy ?? 0) }}>
+              <button className="swarm-node" type="button" title={'@' + node.name + ' · ' + subtitle}
+                onClick={() => dispatch({ type: 'select_node', id: node.id })}
+                onPointerDown={event => {
+                  if (node.role === 'coordinator' || event.button !== 0 || !event.isPrimary) return;
+                  event.currentTarget.setPointerCapture(event.pointerId);
+                  setDrag({ pointerId: event.pointerId, id: node.id, x: event.clientX, y: event.clientY, dx: 0, dy: 0 });
+                }}
+                onPointerMove={move} onPointerCancel={() => setDrag(null)} onLostPointerCapture={() => setDrag(null)}
+                onPointerUp={() => {
+                  if (moving?.parent) dispatch({ type: 'reparent', id: node.id, parentId: moving.parent });
+                  else if (moving?.reorder) dispatch({ type: 'reorder', id: node.id, targetId: moving.reorder });
+                  setDrag(null);
+                }}>
+                {live && live.provider === provider ? (
+                  <MemberFigure member={live} swarmStatus={data.swarm.status} size={p.size} calmStandby={isCoordinatorCalmStandby(live, data)} />
+                ) : (
+                  <span className="swarm-figure" style={{ '--swarm-fig': p.size + 'px' } as CSSProperties}>
+                    <Avatar seedId={node.profileId ?? node.id} provider={provider ?? undefined} size={p.size}
+                      framing="portrait" surface="board" label={node.name} state="standby" />
+                  </span>
+                )}
+                <b>@{node.name}</b>
+                <small>{subtitle}{node.model ? ' · ' + node.model : ''}</small>
+              </button>
+              <button type="button" className="swarm-orch-add" aria-label={tr('为 @' + node.name + ' 添加下游', 'Add downstream of @' + node.name)}
+                onClick={() => dispatch({ type: 'add_node', parentId: node.id, node: { permission: node.permission } })}>+</button>
+            </div>;
           })}
         </div>
       </div>
-
-      <p className="swarm-orch-hint">
-        {tr(
-          '拖动节点调整位置，拖空白处平移，Ctrl + 滚轮缩放；从节点右侧圆点拖到另一个节点建立连线。Delete 删除，Ctrl+Z 撤销。',
-          'Drag nodes to move, drag empty space to pan, Ctrl + wheel to zoom; drag from a node’s right port onto another node to connect. Delete removes, Ctrl+Z undoes.',
-        )}
-      </p>
 
       {compiled.validation.errors.length || compiled.validation.warnings.length ? (
         <div className="swarm-orch-issues">
@@ -3059,7 +2862,7 @@ function OrchestrateTopology({
       ) : null}
 
       {selectedNode ? (
-        <div className="swarm-orch-inspector">
+        <div className="swarm-ws swarm-orch-inspector">
           <div className="swarm-orch-inspector-head">
             <b>@{selectedNode.name}</b>
             <span className="swarm-orch-role">
@@ -3072,7 +2875,7 @@ function OrchestrateTopology({
             ) : null}
             {selectedNode.role !== 'coordinator' ? (
               <Button small variant="quiet" icon="trash" onClick={() => dispatch({ type: 'delete_selected' })}>
-                {tr('删除', 'Delete')}
+                {tr('移除成员', 'Remove')}
               </Button>
             ) : null}
           </div>
@@ -3089,6 +2892,11 @@ function OrchestrateTopology({
                 aria-invalid={!nameValid}
                 onChange={(event) => patchNode({ name: event.currentTarget.value })}
               />
+            </Field>
+            <Field label={tr('角色', 'Role')}>
+              <input className="input" value={selectedNode.roleLabel ?? ''} maxLength={80}
+                placeholder={selectedNode.role === 'coordinator' ? tr('主控', 'Coordinator') : tr('执行者', 'Worker')}
+                onChange={event => patchNode({ roleLabel: event.currentTarget.value })} />
             </Field>
             <Field label={tr('Agent 档案', 'Agent profile')}>
               <Select
@@ -3110,7 +2918,7 @@ function OrchestrateTopology({
                 ))}
               </Select>
             </Field>
-            <Field label={tr('模型', 'Model')} hint={tr('留空跟随档案默认。', 'Blank follows the profile default.')}>
+            <Field label={tr('模型', 'Model')}>
               <input
                 className="input mono"
                 value={selectedNode.model ?? ''}
@@ -3118,154 +2926,71 @@ function OrchestrateTopology({
                 onChange={(event) => patchNode({ model: event.currentTarget.value.trim() || null })}
               />
             </Field>
-            <Field label={tr('推理强度', 'Reasoning effort')} group>
-              <div className="swarm-effort-pills">
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={!selectedNode.reasoningEffort}
-                  onClick={() => patchNode({ reasoningEffort: null })}
-                >
-                  {tr('默认', 'Default')}
-                </button>
-                {ORCH_EFFORT_PRESETS.map((effort) => (
-                  <button
-                    key={effort}
-                    type="button"
-                    className="swarm-effort-pill"
-                    aria-pressed={selectedNode.reasoningEffort === effort}
-                    onClick={() => patchNode({ reasoningEffort: effort })}
-                  >
-                    {effort}
-                  </button>
-                ))}
-              </div>
+            <Field label={tr('权限', 'Permission')}>
+              <Select value={selectedNode.permission} onChange={event => patchNode({ permission: event.currentTarget.value as SwarmFlowNode['permission'] })}>
+                <option value="workspace_full">{tr('可写', 'Can write')}</option>
+                <option value="read_only">{tr('只读', 'Read-only')}</option>
+              </Select>
             </Field>
-            <Field label={tr('权限', 'Permission')} group>
-              <div className="swarm-effort-pills">
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={selectedNode.permission === 'workspace_full'}
-                  onClick={() => patchNode({ permission: 'workspace_full' })}
-                >
-                  {tr('可写', 'Can write')}
-                </button>
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={selectedNode.permission === 'read_only'}
-                  onClick={() => patchNode({ permission: 'read_only' })}
-                >
-                  {tr('只读', 'Read-only')}
-                </button>
-              </div>
-            </Field>
-            <Field label={tr('工作区', 'Workspace')} group>
-              <div className="swarm-effort-pills">
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={selectedNode.workspace === 'inherit'}
-                  onClick={() => patchNode({ workspace: 'inherit' })}
-                >
-                  {tr('共用', 'Shared')}
-                </button>
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={selectedNode.workspace === 'worktree'}
-                  onClick={() => patchNode({ workspace: 'worktree' })}
-                >
-                  {tr('独立工作树', 'Own worktree')}
-                </button>
-                <button
-                  type="button"
-                  className="swarm-effort-pill"
-                  aria-pressed={selectedNode.workspace === 'target_checkout'}
-                  onClick={() => patchNode({ workspace: 'target_checkout' })}
-                >
-                  {tr('指定工作区', 'Target checkout')}
-                </button>
-              </div>
-            </Field>
-            <Field label={tr('任务说明', 'Task brief')}>
-              <textarea
-                value={selectedNode.responsibility}
-                maxLength={2000}
-                onChange={(event) => patchNode({ responsibility: event.currentTarget.value })}
-              />
-            </Field>
-            <Field label={tr('负责路径', 'Owned paths')} hint={tr('多个路径用逗号分隔。', 'Separate paths with commas.')}>
-              <input
-                className="input mono"
-                value={selectedNode.ownedPaths.join(', ')}
-                onChange={(event) =>
-                  patchNode({
-                    ownedPaths: event.currentTarget.value
-                      .split(',')
-                      .map((path) => path.trim())
-                      .filter(Boolean),
-                  })
-                }
-              />
+            <Field label={tr('工作区', 'Workspace')}>
+              <Select value={selectedNode.workspace} onChange={event => patchNode({ workspace: event.currentTarget.value as SwarmFlowNode['workspace'] })}>
+                <option value="inherit">{tr('共用', 'Shared')}</option>
+                <option value="worktree">{tr('独立工作树', 'Own worktree')}</option>
+                <option value="target_checkout">{tr('指定工作区', 'Target checkout')}</option>
+              </Select>
             </Field>
           </div>
-          <p className="swarm-orch-note">
-            {tr(
-              '权限、工作区与任务说明只决定下发的编排计划；已在运行的成员请用「切换模型 / 档案」立即生效。',
-              'Permission, workspace and brief shape the dispatched plan only; use “Switch model / profile” to change a running member now.',
-            )}
-          </p>
+          <Field label={tr('任务说明', 'Task brief')}>
+            <textarea className="input" rows={2} value={selectedNode.responsibility} maxLength={2000}
+              onChange={event => patchNode({ responsibility: event.currentTarget.value })}/>
+          </Field>
+          <div className="swarm-orch-links">
+            {state.present.edges.filter(e => e.sourceId === selectedNode.id).map(edge =>
+              <span key={edge.id}>
+                <button type="button" title={tr('切换关系', 'Change relation')} onClick={() => cycle(edge)}>
+                  → @{nodeById.get(edge.targetId)?.name} · {edgeKindLabel(edge.kind)}
+                </button>
+                <button type="button" aria-label={tr('移除关联', 'Remove link')} onClick={() => dispatch({ type: 'delete_edge', id: edge.id })}>×</button>
+              </span>)}
+            <select value="" aria-label={tr('添加关联', 'Add link')} onChange={event => {
+              const targetId = event.currentTarget.value;
+              dispatch({ type: 'add_edge', sourceId: selectedNode.id, targetId,
+                kind: canReparent(state.present, targetId, selectedNode.id) ? 'supervise' : 'report' });
+              dispatch({ type: 'select_node', id: selectedNode.id });
+            }}>
+              <option value="" disabled>{tr('+ 添加关联', '+ Add link')}</option>
+              {state.present.nodes.filter(n => n !== selectedNode && !state.present.edges.some(e =>
+                e.sourceId === selectedNode.id && e.targetId === n.id)).map(n => <option key={n.id} value={n.id}>@{n.name}</option>)}
+            </select>
+          </div>
+          <details key={selectedNode.id}>
+            <summary>{tr('推理强度与负责路径', 'Effort and owned paths')}</summary>
+            <div className="swarm-orch-fields">
+              <Field label={tr('推理强度', 'Effort')}>
+                <input className="input" value={selectedNode.reasoningEffort ?? ''} placeholder={tr('默认', 'Default')}
+                  onChange={event => patchNode({ reasoningEffort: event.currentTarget.value || null })}/>
+              </Field>
+              <Field label={tr('负责路径', 'Owned paths')}>
+                <input className="input" defaultValue={selectedNode.ownedPaths.join(', ')}
+                  onBlur={event => patchNode({ ownedPaths: event.currentTarget.value.split(',').map(p => p.trim()).filter(Boolean) })}/>
+              </Field>
+            </div>
+          </details>
         </div>
       ) : null}
 
-      {selectedEdge ? (
-        <div className="swarm-orch-inspector">
-          <div className="swarm-orch-inspector-head">
-            <b>{edgeKindLabel(selectedEdge.kind)}</b>
-            <Button small variant="quiet" icon="trash" onClick={() => dispatch({ type: 'delete_selected' })}>
-              {tr('删除连线', 'Delete edge')}
-            </Button>
-          </div>
-          <div className="swarm-orch-fields">
-            <Field label={tr('连线类型', 'Edge kind')}>
-              <Select
-                value={selectedEdge.kind}
-                onChange={(event) =>
-                  dispatch({
-                    type: 'update_edge',
-                    id: selectedEdge.id,
-                    kind: event.currentTarget.value as SwarmFlowEdgeKind,
-                    label: selectedEdge.label,
-                  })
-                }
-              >
-                {SWARM_FLOW_EDGE_KINDS.map((kind) => (
-                  <option key={kind} value={kind}>
-                    {edgeKindLabel(kind)}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label={tr('备注', 'Note')}>
-              <input
-                className="input"
-                value={selectedEdge.label ?? ''}
-                maxLength={120}
-                onChange={(event) =>
-                  dispatch({
-                    type: 'update_edge',
-                    id: selectedEdge.id,
-                    kind: selectedEdge.kind,
-                    label: event.currentTarget.value,
-                  })
-                }
-              />
-            </Field>
-          </div>
+      {selectedEdge && <div className="swarm-ws swarm-orch-inspector">
+        <div className="swarm-orch-inspector-head">
+          <b>@{nodeById.get(selectedEdge.sourceId)?.name} → @{nodeById.get(selectedEdge.targetId)?.name}</b>
+          <Button small variant="quiet" icon="trash" onClick={() => dispatch({ type: 'delete_selected' })}>{tr('删除连线', 'Delete link')}</Button>
         </div>
-      ) : null}
+        <div className="swarm-seg">
+          {relationKinds.map(kind => <button key={kind} type="button" aria-selected={kind === selectedEdge.kind}
+            onClick={() => dispatch({ type: 'update_edge', id: selectedEdge.id, kind })}>{edgeKindLabel(kind)}</button>)}
+        </div>
+        <input className="input" aria-label={tr('备注', 'Note')} placeholder={tr('备注', 'Note')} value={selectedEdge.label ?? ''} maxLength={120}
+          onChange={event => dispatch({ type: 'update_edge', id: selectedEdge.id, kind: selectedEdge.kind, label: event.currentTarget.value })}/>
+      </div>}
 
       {previewOpen ? (
         <Dialog

@@ -157,7 +157,7 @@ import { isLocalExecutionNode } from '../lib-directory-refs.ts';
 import { callSeatAttachmentDraftKey, callSeatDraftKey, readCallSeatDrafts, writeCallSeatDrafts } from '../lib-call-seat-drafts.ts';
 import { TaskBrowserHeaderTools, useTaskBrowserTools } from '../ui-task-browser.tsx';
 import { OverviewCompactBridge, type OverviewCompactState } from '../ui-overview-context.tsx';
-import type { OverviewAutoCompactOption } from '../ui-overview-pane.tsx';
+import type { OverviewAutoCompactOption, OverviewCompactRun } from '../ui-overview-pane.tsx';
 import { sharedFileLocateCache } from '../lib-file-locate-cache.ts';
 import { TitlebarCenterPortal, useTitlebarSlots } from '../ui-titlebar.tsx';
 import { Icon } from '../ui-icons.tsx';
@@ -2421,12 +2421,12 @@ export function ConversationDetail({
   const registerOverviewHost = browserTools?.registerOverviewHost;
   const openOverviewWorktreeDialog = useCallback(() => setWorktreeDialogOpen(true), []);
   // The sidebar's compact button runs the same /compact command the composer offers.
-  const overviewCompactRunRef = useRef<(() => unknown) | null>(null);
+  const overviewCompactRunRef = useRef<OverviewCompactRun | null>(null);
   const [overviewCompactState, setOverviewCompactState] = useState<OverviewCompactState>({
     available: false,
     disabled: true,
   });
-  const runOverviewCompact = useCallback(() => overviewCompactRunRef.current?.(), []);
+  const runOverviewCompact = useCallback<OverviewCompactRun>((options) => overviewCompactRunRef.current?.(options), []);
   const overviewCompact = useMemo(
     () =>
       overviewCompactState.available
@@ -5036,6 +5036,7 @@ export function ConversationDetail({
                 <>
                 <OverviewCompactBridge
                   command={controls.slashCommands.find((command) => command.name === 'compact')}
+                  run={controls.compact}
                   runRef={overviewCompactRunRef}
                   onState={setOverviewCompactState}
                 />

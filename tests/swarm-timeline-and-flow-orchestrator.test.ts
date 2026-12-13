@@ -415,7 +415,7 @@ test('orchestrator validation: DAG cycles, names, worker cap, self loops, dangli
   assert.equal(isValidSwarmMemberName('a'.repeat(25), 'worker'), false);
   assert.equal(isValidSwarmMemberName('coordinator', 'coordinator'), true);
   assert.equal(isValidSwarmMemberName('lead', 'coordinator'), false);
-  assert.deepEqual([...SWARM_FLOW_EDGE_KINDS], ['supervise', 'handoff', 'review', 'parallel']);
+  assert.deepEqual([...SWARM_FLOW_EDGE_KINDS], ['supervise', 'report', 'review', 'handoff', 'parallel']);
 
   const cyclic: SwarmFlowBlueprint = {
     version: 1,
@@ -750,8 +750,8 @@ test('the orchestrator lives on the existing topology graph, with the timeline t
   // One graph, two modes — no detached flow strip and no separate editor module.
   assert.match(pane, /type GraphMode = 'live' \| 'orchestrate'/);
   assert.match(pane, /className="swarm-seg"/);
-  assert.match(pane, /实时拓扑/);
-  assert.match(pane, /编排模式/);
+  assert.match(pane, /实时/);
+  assert.match(pane, /编排/);
   assert.match(pane, /function LiveTopology\(/);
   assert.match(pane, /function OrchestrateTopology\(/);
   assert.match(pane, /<OrchestrateTopology/);
@@ -763,13 +763,14 @@ test('the orchestrator lives on the existing topology graph, with the timeline t
   // Typed edges, live validation, preview and dispatch.
   assert.match(pane, /SWARM_FLOW_EDGE_KINDS/);
   assert.match(pane, /compileSwarmWorkflowPlan\(/);
-  assert.match(pane, /预览并下发/);
+  assert.match(pane, /下发编排/);
   assert.match(pane, /mutate\(\s*'swarm\.send'/);
   assert.match(pane, /buildSwarmWorkflowSendParams<SwarmSendSlot>/);
 
-  // Pan / zoom keeps the pane scrollable.
-  assert.match(pane, /addEventListener\('wheel', onWheel, \{ passive: false \}\)/);
-  assert.match(pane, /if \(!event\.ctrlKey && !event\.metaKey\) return;/);
+  assert.doesNotMatch(pane, /swarm-orch-port|swarm-orch-zoom|startPan|onWheel/);
+  assert.match(pane, /type: 'reparent'/);
+  assert.match(pane, /type: 'reorder'/);
+  assert.match(pane, /swarm-orch-add/);
 
   // Vertical timeline tab and the scheduled wake-ups section.
   assert.match(pane, /tab === 'timeline'/);
@@ -787,7 +788,7 @@ test('the orchestrator lives on the existing topology graph, with the timeline t
   assert.match(hudCss, /\.swarm-tl-x/);
   assert.match(swarmCss, /\.swarm-seg/);
   assert.match(swarmCss, /\.swarm-orch-canvas/);
-  assert.match(swarmCss, /\.swarm-orch-port/);
+  assert.doesNotMatch(swarmCss, /\.swarm-orch-port/);
   assert.match(swarmCss, /\.swarm-schedules/);
 });
 
@@ -850,30 +851,26 @@ test('rendered timeline is a vertical metro line — trunk, curves, wait pill, r
   const html = withLocale('zh-CN', () => renderQuiet(createElement(timelineModule.SwarmTimeline, fixture)));
 
   assert.match(html, /class="swarm-tl"/);
-  assert.match(html, /class="swarm-tl-trunk"[^>]*x1="22"/);
+  assert.match(html, /class="swarm-tl-trunk"[^>]*x1="24"/);
   assert.match(html, /class="swarm-tl-out"/);
   assert.match(html, /class="swarm-tl-back"/);
   assert.match(html, /class="swarm-tl-agent"/);
   assert.match(html, /class="swarm-tl-row"/);
-  assert.match(html, /class="swarm-tl-track-node"/);
-  assert.match(html, /class="swarm-tl-wait"[^>]*data-lane="0"[^>]*left:62px/);
-  assert.match(html, /class="swarm-tl-wait"[^>]*>等了 1分12秒</);
+  assert.match(html, /class="swarm-tl-wait"[^>]*>1分12 秒</);
   assert.match(html, /class="swarm-tl-x"[^>]*>×</);
-  // A broken branch is drawn only up to the break ratio.
-  assert.match(html, /stroke-dasharray="55 100"/);
-  // Every row is a real jump target.
-  assert.match(html, /aria-label="你 · 指令 · 把前端拆成两个分片并行推进"/);
+  assert.match(html, /没有送达：node offline/);
+  assert.match(html, /已回复，用时 1分12 秒/);
+  assert.match(html, /发给 fe-worker/);
+  assert.match(html, /fe-worker 回复/);
+  assert.match(html, /↳ 查看原消息/);
+  assert.match(html, /把前端拆成两个分片并行推进/);
+  assert.doesNotMatch(html, /class="swarm-tl-row"[^>]*style=/);
   assert.doesNotMatch(html, /gantt|swarm-tl-bar|swarm-tl-lane-bar|swarm-tl-segment/i);
 
   const rowCount = html.match(/class="swarm-tl-row"/g)?.length ?? 0;
-  assert.equal(rowCount, 5);
-  // A wait pill never sits on top of a track dot: a dot that would land in the pill's band moves
-  // just below it, so every worker keeps its start and settle markers.
-  const model = buildSwarmTimelineModel(fixture);
-  const trackNodeCount = model.tracks.reduce((total, track) => total + track.nodes.length, 0);
-  assert.equal(html.match(/class="swarm-tl-track-node"/g)?.length, trackNodeCount);
-  assert.match(html, /class="swarm-tl-track-node"[^>]*data-state="done"/);
-  assert.match(html, /class="swarm-tl-track-node"[^>]*data-state="working"/);
+  assert.equal(rowCount, fixture.messages.length + fixture.runs.length);
+  assert.match(html, /data-state="done"/);
+  assert.match(html, /data-state="working"/);
 
   const empty = withLocale('zh-CN', () =>
     renderQuiet(createElement(timelineModule.SwarmTimeline, { messages: [], links: [], runs: [], members: [] })),
@@ -881,11 +878,32 @@ test('rendered timeline is a vertical metro line — trunk, curves, wait pill, r
   assert.match(empty, /还没有对话记录。/);
 });
 
-test('a 260-message Swarm renders only the visible window', async () => {
+test('a 260-message Swarm caps the fluid layout at the last 200 board messages', async () => {
   const timelineModule = await loadTimelineModule();
   const html = withLocale('zh-CN', () => renderQuiet(createElement(timelineModule.SwarmTimeline, bigFixture(260))));
   const rowCount = html.match(/class="swarm-tl-row"/g)?.length ?? 0;
-  assert.equal(rowCount, 16);
-  assert.ok(rowCount < TIMELINE_MAX_NODES);
+  assert.equal(rowCount, TIMELINE_MAX_NODES);
   assert.match(html, /仅显示最近 200 条/);
+});
+
+test('adding a child, reparenting and reordering are atomic undoable changes', () => {
+  let state = createSwarmFlowState(blueprintFromSwarmMembers([{ name: 'coordinator' }, { name: 'design' }, { name: 'build' }]));
+  const [root, design, build] = state.present.nodes;
+  state = swarmFlowReducer(state, { type: 'add_node', parentId: design!.id });
+  const id = state.selectedNodeId!;
+  assert.equal(state.present.edges.find(e => e.targetId === id)?.sourceId, design!.id);
+  assert.equal(swarmFlowReducer(state, { type: 'reparent', id: root!.id, parentId: id }), state);
+  assert.equal(swarmFlowReducer(state, { type: 'reparent', id: design!.id, parentId: id }), state);
+  const before = state.present;
+  state = swarmFlowReducer(state, { type: 'reparent', id, parentId: build!.id });
+  assert.deepEqual(state.present.edges.filter(e => e.targetId === id).map(e => e.sourceId), [build!.id]);
+  assert.deepEqual(swarmFlowReducer(state, { type: 'undo' }).present, before);
+  state = swarmFlowReducer(state, { type: 'reorder', id: design!.id, targetId: build!.id });
+  assert.equal(state.present.nodes[1]!.id, build!.id);
+  state = swarmFlowReducer(state, { type: 'add_edge', sourceId: id, targetId: root!.id, kind: 'report' });
+  state = swarmFlowReducer(state, { type: 'update_node', id, patch: { roleLabel: 'QA & test' } });
+  const plan = compileSwarmWorkflowPlan(sanitizeSwarmFlowBlueprint(state.present)!);
+  assert.equal(plan.valid, true);
+  assert.match(plan.xmlPlan, /kind="report"/);
+  assert.match(plan.xmlPlan, /role="QA &amp; test"/);
 });

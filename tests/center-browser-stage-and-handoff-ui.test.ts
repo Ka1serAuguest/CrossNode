@@ -66,12 +66,19 @@ test('App Mode turns the four hub sites into named desktop app windows', () => {
   );
 });
 
-test('the app shell collapses the browser chrome behind the titlebar URL pill', () => {
-  assert.match(panelSource, /center-stage-appbar/, 'a 28px desktop titlebar strip is rendered per app window');
-  assert.match(panelSource, /center-stage-apps/, 'the four sites get a compact quick-switch app bar');
-  assert.match(panelSource, /appWindow=\{Boolean\(app\)\}/, 'only a hub tab in App Mode becomes an app window');
-  assert.match(panelSource, /appUrlOpen=\{urlOpen\}/, 'the URL pill brings the address chrome back on demand');
-  assert.match(panelSource, /data-tone="gate"/, 'the send gate stays visible as a titlebar badge');
+test('only the browser dock owns the site strip and persistent live views', () => {
+  const dock = readFileSync(new URL('../packages/workbench/src/ui-task-browser.tsx', import.meta.url), 'utf8');
+  const overview = readFileSync(new URL('../packages/workbench/src/ui-overview-pane.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(overview, /CenterStagePanel|BrowserSiteBar|ui-center-stage/);
+  assert.match(dock, /browserVisible && <BrowserSiteBar/);
+  assert.match(dock, /centerStageDockStyle/);
+  assert.match(dock, /<BrowserContents key=\{tab.browser_id\}/);
+  assert.match(dock, /appWindow=\{Boolean\(.+webAiAppWindow\(tab.url\)/);
+  assert.match(dock, /appUrlOpen=\{urlTab === tab.browser_id\}/);
+  assert.match(panelSource, /browser-sites-list/);
+  assert.match(panelSource, /data-tone="gate"/);
+  assert.match(panelSource, /rpc\('task_browsers.open_interactive_login', \{ project_id: projectId, id \}\)/);
+  assert.match(panelSource, /setLoginHint\(tr/);
   assert.match(liveSource, /data-app-window/, 'the live view marks its app-window presentation');
   assert.match(liveSource, /showChrome = !appWindow \|\| appUrlOpen/, 'the chrome collapses unless the URL pill is open');
   assert.match(
@@ -150,10 +157,11 @@ test('profile sizes read as human units', () => {
   assert.equal(formatProfileBytes(5 * 1024 * 1024), '5.0 MB');
 });
 
-test('the panel only calls task_browsers procedures the backend actually registers', () => {
+test('the panel uses registered task browser procedures plus optional interactive login', () => {
   const methods = [...new Set([...panelSource.matchAll(/'(task_browsers\.[a-z_.]+)'/g)].map(match => match[1]!))];
   assert.ok(methods.length >= 6, 'the panel talks to the task browser API');
   for (const method of methods) {
+    if (method === 'task_browsers.open_interactive_login') continue;
     assert.ok(schema.includes('"' + method + '"'), method + ' is not a registered procedure');
   }
   for (const required of [

@@ -195,3 +195,8 @@ export function parseStoredCompactMode(raw: string | null | undefined): CompactM
 export function serializeStoredCompactMode(mode: CompactMode): string {
   return JSON.stringify(normalizeCompactMode(mode));
 }
+
+export function readCompactMode(): CompactMode {
+  try { return parseStoredCompactMode(localStorage.getItem(COMPACT_MODE_PREF_KEY)); }
+  catch { return 'auto'; }
+}
