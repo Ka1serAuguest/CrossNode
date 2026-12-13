@@ -2,22 +2,34 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import type { Browser, BrowserContext, Page } from 'playwright-core';
-import { fail } from '../../contracts/src/index.ts';
+import { CrossnodeError, fail } from '../../contracts/src/index.ts';
 import type { SharedBrowserProxy } from './browser-shared-proxy.ts';
+import { NativeComDriver, verifyBridgeToken } from './browser-native-com.ts';
 
-export type NativeAttachment = { cdp_url: string; target_hint: string };
+export type NativeBridgeMode = 'native_com' | 'cdp';
+export type NativeCdpAttachment = { bridge_mode?: 'cdp'; cdp_url: string; target_hint: string };
+export type NativeComAttachment = { bridge_mode: 'native_com'; native_url: string; target_hint: string };
+export type NativeAttachment = NativeCdpAttachment | NativeComAttachment;
+
+export function isNativeComAttachment(attachment: NativeAttachment): attachment is NativeComAttachment {
+  return attachment.bridge_mode === 'native_com' || 'native_url' in attachment;
+}
+
 type Network = Awaited<ReturnType<SharedBrowserProxy['registerNative']>>;
 type Profile = {
   dir: string;
-  network: Promise<Network>;
+  mode: NativeBridgeMode;
+  network?: Promise<Network>;
   refs: number;
   connection?: Promise<Browser>;
   endpoint?: string;
+  bridgeToken?: string;
   targets: Set<string>;
 };
 type Reservation = {
   scope: string;
   profileId: string;
+  mode: NativeBridgeMode;
   profile: Profile;
   timer: NodeJS.Timeout;
 };
@@ -26,6 +38,13 @@ export function nativeCdpPort(url: string) {
   const match = /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/?$/.exec(url);
   if (!match || Number(match[1]) > 65535)
     fail('SCOPE_DENIED', 'Embedded CDP requires an explicit loopback HTTP port.');
+  return Number(match[1]);
+}
+
+export function nativeBridgePort(url: string) {
+  const match = /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/?$/.exec(url);
+  if (!match || Number(match[1]) > 65535)
+    fail('SCOPE_DENIED', 'Native COM bridge requires an explicit loopback HTTP port.');
   return Number(match[1]);
 }
 
@@ -53,7 +72,19 @@ export class EmbeddedBrowsers {
   private profiles = new Map<string, Profile>();
   private pending = new Map<string, Reservation>();
 
-  async prepare(proxy: SharedBrowserProxy, scope: string, id: string, persistentId: string | null) {
+  async prepare(
+    proxy: SharedBrowserProxy | null,
+    scope: string,
+    id: string,
+    persistentId: string | null,
+    mode: NativeBridgeMode = 'cdp',
+  ): Promise<{
+    browser_id: string;
+    profile_id: string;
+    user_data_dir: string;
+    proxy_url: string | null;
+    bridge_mode: NativeBridgeMode;
+  }> {
     const root = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
     if (!root || !path.isAbsolute(root)) fail('UNSUPPORTED', 'Embedded browser requires the desktop shell.');
     if (this.pending.size >= 24 || this.pending.has(id)) fail('BUSY', 'Browser preparation is busy.');
@@ -61,18 +92,36 @@ export class EmbeddedBrowsers {
     if (!/^[a-zA-Z0-9_-]{1,100}$/.test(profileId)) fail('INVALID_REQUEST', 'Invalid profile.');
     const dir = path.join(root, profileId);
     let profile = this.profiles.get(profileId);
+    if (profile && profile.mode !== mode) {
+      fail('BUSY', 'Embedded profile is already active in another bridge mode.');
+    }
     if (!profile) {
-      profile = { dir, network: proxy.registerNative(), refs: 0, targets: new Set() };
+      if (mode === 'cdp' && !proxy) {
+        fail('INVALID_REQUEST', 'CDP embedded browser preparation requires a shared proxy.');
+      }
+      profile = {
+        dir,
+        mode,
+        ...(mode === 'cdp' && proxy ? { network: proxy.registerNative() } : {}),
+        refs: 0,
+        targets: new Set(),
+      };
       this.profiles.set(profileId, profile);
     }
     profile.refs++;
     const timer = setTimeout(() => this.cancel(id), 45_000);
     timer.unref();
-    this.pending.set(id, { scope, profileId, profile, timer });
+    this.pending.set(id, { scope, profileId, mode, profile, timer });
     try {
-      const { proxy_url } = await profile.network;
+      const proxyUrl = mode === 'cdp' && profile.network ? (await profile.network).proxy_url : null;
       await mkdir(dir, { recursive: true });
-      return { browser_id: id, profile_id: profileId, user_data_dir: dir, proxy_url };
+      return {
+        browser_id: id,
+        profile_id: profileId,
+        user_data_dir: dir,
+        proxy_url: proxyUrl,
+        bridge_mode: mode,
+      };
     } catch (error) {
       this.cancel(id);
       throw error;
@@ -82,7 +131,7 @@ export class EmbeddedBrowsers {
   private release({ profileId, profile }: Reservation) {
     if (--profile.refs) return;
     this.profiles.delete(profileId);
-    void profile.network.then(({ network }) => network.unregister()).catch(() => {});
+    void profile.network?.then(({ network }) => network.unregister()).catch(() => {});
     if (profileId.startsWith('temporary_'))
       void rm(profile.dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }).catch(() => {});
   }
@@ -105,11 +154,113 @@ export class EmbeddedBrowsers {
     for (const id of this.pending.keys()) this.cancel(id);
   }
 
-  async attach(scope: string, id: string, profileId: string | null, attachment: NativeAttachment) {
+  async attachNativeCom(
+    scope: string,
+    id: string,
+    profileId: string | null,
+    attachment: NativeComAttachment,
+    driverOptions: {
+      projectId: string;
+      origin: string;
+      width: number;
+      height: number;
+      displayOrigin?: string;
+      record?: (kind: string, data: unknown) => void;
+    },
+  ): Promise<{ driver: NativeComDriver; release: () => Promise<void> }> {
+    const port = nativeBridgePort(attachment.native_url);
+    const reservation = this.pending.get(id);
+    if (
+      !reservation ||
+      reservation.mode !== 'native_com' ||
+      reservation.scope !== scope ||
+      (profileId ? reservation.profileId !== profileId : !reservation.profileId.startsWith('temporary_'))
+    ) {
+      fail('SCOPE_DENIED', 'Native browser preparation is missing or expired.');
+    }
+    this.pending.delete(id);
+    clearTimeout(reservation.timer);
+    const { profile } = reservation;
+    const target = attachment.target_hint;
+    try {
+      if (target !== id) {
+        fail('SCOPE_DENIED', 'Native COM target hint does not match the prepared browser ID.');
+      }
+      if (profile.targets.has(target)) {
+        fail('SCOPE_DENIED', 'Controller is already bound.');
+      }
+      const bridgeFile = path.join(path.dirname(profile.dir), '.native-com-bridge.json');
+      let parsed: { port?: unknown; token?: unknown; pid?: unknown };
+      try {
+        parsed = JSON.parse(await readFile(bridgeFile, 'utf8')) as {
+          port?: unknown;
+          token?: unknown;
+          pid?: unknown;
+        };
+      } catch {
+        fail('SCOPE_DENIED', 'Native COM bridge descriptor is missing or unreadable.');
+      }
+      const actualPort = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port);
+      const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+      if (!Number.isInteger(actualPort) || actualPort !== port || token.length < 32) {
+        fail('SCOPE_DENIED', 'Native COM bridge endpoint does not match the shell descriptor.');
+      }
+      if (profile.bridgeToken && !verifyBridgeToken(profile.bridgeToken, token)) {
+        fail('SCOPE_DENIED', 'Native COM bridge token changed unexpectedly.');
+      }
+      if (!verifyBridgeToken(token, token)) {
+        fail('SCOPE_DENIED', 'Native COM bridge token verification failed.');
+      }
+      const endpoint = 'http://127.0.0.1:' + port;
+      if (profile.endpoint && profile.endpoint !== endpoint) {
+        fail('SCOPE_DENIED', 'Native COM bridge endpoint changed.');
+      }
+      profile.endpoint = endpoint;
+      profile.bridgeToken = token;
+
+      const driver = new NativeComDriver({
+        browserId: id,
+        projectId: driverOptions.projectId,
+        origin: driverOptions.origin,
+        displayOrigin: driverOptions.displayOrigin,
+        nativeUrl: endpoint,
+        token,
+        width: driverOptions.width,
+        height: driverOptions.height,
+        record: driverOptions.record,
+      });
+      // Verify live authenticated connectivity against the shell-managed bridge before binding.
+      await driver.refreshState();
+
+      if (profile.targets.has(target)) {
+        fail('SCOPE_DENIED', 'Controller is already bound.');
+      }
+      profile.targets.add(target);
+      const release = async () => {
+        if (!profile.targets.delete(target)) return;
+        try {
+          await driver.close();
+        } finally {
+          this.release(reservation);
+        }
+      };
+      return { driver, release };
+    } catch (error) {
+      this.release(reservation);
+      if (error instanceof CrossnodeError && error.code === 'SCOPE_DENIED') throw error;
+      fail('NATIVE_ATTACH_FAILED', 'Could not connect to the embedded Native COM browser.');
+    }
+  }
+
+  async attach(scope: string, id: string, profileId: string | null, attachment: NativeCdpAttachment) {
     const port = nativeCdpPort(attachment.cdp_url);
     const reservation = this.pending.get(id);
-    if (!reservation || reservation.scope !== scope ||
-      (profileId ? reservation.profileId !== profileId : !reservation.profileId.startsWith('temporary_')))
+    if (
+      !reservation ||
+      reservation.mode !== 'cdp' ||
+      reservation.scope !== scope ||
+      (profileId ? reservation.profileId !== profileId : !reservation.profileId.startsWith('temporary_'))
+    )
       fail('SCOPE_DENIED', 'Native browser preparation is missing or expired.');
     this.pending.delete(id);
     clearTimeout(reservation.timer);
@@ -134,6 +285,7 @@ export class EmbeddedBrowsers {
       const page = await findTarget(context, target);
       if (profile.targets.has(target) || page.url() !== 'about:blank')
         fail('SCOPE_DENIED', 'Expected a fresh, unbound controller.');
+      if (!profile.network) fail('NATIVE_ATTACH_FAILED', 'Embedded proxy registration missing.');
       const { network, probe } = await profile.network;
       // A machine policy can override Chromium's proxy switch. Verify the actual
       // route from the blank controller before sending any requested website URL.

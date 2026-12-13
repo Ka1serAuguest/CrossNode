@@ -10,7 +10,15 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { EmbeddedBrowsers, nativeCdpPort, type NativeAttachment } from './browser-embedded.ts';
+import {
+  EmbeddedBrowsers,
+  isNativeComAttachment,
+  nativeBridgePort,
+  nativeCdpPort,
+  type NativeAttachment,
+  type NativeBridgeMode,
+} from './browser-embedded.ts';
+import type { NativeComDriver } from './browser-native-com.ts';
 import { BrowserLive } from './browser-live.ts';
 import type {
   BrowserActor,
@@ -69,6 +77,7 @@ interface Surface {
   browser: Browser;
   context: BrowserContext;
   page: Page;
+  nativeCom?: NativeComDriver;
   interaction: BrowserLive;
   ax: BrowserAxTracker;
   observer: BrowserObserver;
@@ -255,12 +264,22 @@ export class Browsers {
   private daemonPool?: BrowserDaemonPool;
   readonly embedded = new EmbeddedBrowsers();
 
-  async prepareNative(host: Host, target: NonNullable<BrowserCreateOptions['native_target']>['target'], id: string, profileId: string | null) {
+  async prepareNative(
+    host: Host,
+    target: NonNullable<BrowserCreateOptions['native_target']>['target'],
+    id: string,
+    profileId: string | null,
+    mode: NativeBridgeMode = 'cdp',
+  ) {
     if (this.closing || host.closed) fail('CANCELLED', 'Browser owner is closing.');
     if (this.db.prepare('SELECT 1 FROM browser_instances WHERE id=?').get(id))
       fail('VERSION_CONFLICT', 'Browser ID already exists.');
+    const scope = JSON.stringify([host.config.workspace.id, target.kind, target.id]);
+    if (mode === 'native_com') {
+      return this.embedded.prepare(null, scope, id, profileId, 'native_com');
+    }
     const { proxy } = await this.ensureSharedInfra();
-    return this.embedded.prepare(proxy, JSON.stringify([host.config.workspace.id, target.kind, target.id]), id, profileId);
+    return this.embedded.prepare(proxy, scope, id, profileId, 'cdp');
   }
 
   private guardedProfiles = new WeakSet<BrowserContext>();
@@ -923,7 +942,8 @@ export class Browsers {
     if (this.live.size + this.creating.size >= 24) fail('BUSY', 'Twenty-four browser pages are already running or starting.');
     const mode = p.navigation_mode ?? 'service';
     if (p.native) {
-      nativeCdpPort(p.native.cdp_url);
+      if (isNativeComAttachment(p.native)) nativeBridgePort(p.native.native_url);
+      else nativeCdpPort(p.native.cdp_url);
       if (mode !== 'public_web' || !p.native_target || p.native_target.project_id !== host.config.workspace.id)
         fail('SCOPE_DENIED', 'Embedded browser requires a public task tab.');
     } else this.embedded.cancel(p.id);
@@ -998,6 +1018,82 @@ export class Browsers {
     };
     signal.addEventListener('abort', abortBrowser, { once: true });
     try {
+      if (p.native && isNativeComAttachment(p.native)) {
+        const { project_id, target } = p.native_target!;
+        const scope = JSON.stringify([project_id, target.kind, target.id]);
+        let nativeSurface: Surface | undefined;
+        const lease = await this.embedded.attachNativeCom(scope, p.id, resolvedProfile?.id ?? null, p.native, {
+          projectId: host.config.workspace.id,
+          origin,
+          displayOrigin: p.display_origin,
+          width: p.width,
+          height: p.height,
+          record: (kind, data) => {
+            if (nativeSurface) this.event(nativeSurface, kind, data);
+          },
+        });
+        const driver = lease.driver;
+        daemonRelease = lease.release;
+        persistentContext = true;
+        current();
+        this.db.prepare("UPDATE browser_instances SET presentation='native' WHERE id=?").run(p.id);
+        const pageShim = {
+          url: () => driver.currentUrl(),
+          isClosed: () => driver.isClosed(),
+          once: () => pageShim,
+          off: () => pageShim,
+        } as unknown as Page;
+        const surface: Surface = {
+          channel: p.channel,
+          id: p.id,
+          project_id: host.config.workspace.id,
+          origin,
+          display_origin: p.display_origin,
+          navigation_mode: mode,
+          daemonRelease,
+          profile_id: resolvedProfile?.id ?? null,
+          daemon_id: null,
+          isolated_profile: !resolvedProfile,
+          browser: null as unknown as Browser,
+          context: null as unknown as BrowserContext,
+          page: pageShim,
+          nativeCom: driver,
+          ax: null as unknown as BrowserAxTracker,
+          observer: null as unknown as BrowserObserver,
+          interaction: driver as unknown as BrowserLive,
+          events: [],
+          sequence: 0,
+        };
+        nativeSurface = surface;
+        interaction = surface.interaction;
+        this.event(surface, 'browser.embedded', { presentation: 'native', bridge_mode: 'native_com' });
+        this.live.set(p.id, surface);
+        host.shutdownHooks.add(async () => {
+          await this.close(host, p.id);
+        });
+        await beforeNavigate?.();
+        current();
+        navigationStarted = true;
+        await driver.navigateRaw(p.url, 45_000);
+        current();
+        timing?.mark('goto');
+        this.rememberUrl(surface);
+        timing?.mark('commit');
+        if (p.initial_snapshot !== false) {
+          stage = 'snapshot';
+          const snapshot = await this.snapshot(host, p.id);
+          current();
+          timing?.mark('snapshot');
+          this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
+          timing?.mark('db_running');
+          if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+          return snapshot;
+        }
+        this.db.prepare("UPDATE browser_instances SET status='running',updated_at=? WHERE id=?").run(new Date().toISOString(), p.id);
+        timing?.mark('db_running');
+        if (timing) this.event(surface, 'browser.open_timing', timing.finish());
+        return driver.state();
+      }
       const claimed = p.native || usePersistent ? null : await this.claimStandby(host, p, signal, current, beforeNavigate);
       let context: BrowserContext, page: Page;
       if (p.native) {
@@ -1331,6 +1427,68 @@ export class Browsers {
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     const parsed = snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      driver.observe(actor);
+      const observed = driver.state();
+      const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
+      const initialRecipe = this.resolveWebAiRecipe(host, driver.currentUrl(), Boolean(observed.attention));
+      const isWebAi = Boolean(initialRecipe);
+      const defaultMaxText = effectiveDetail === 'full' ? 60000 : isWebAi ? 2800 : 4000;
+      const defaultMaxElements = effectiveDetail === 'full' ? 100 : isWebAi ? 24 : 25;
+      const maxText = parsed.max_text_chars ?? defaultMaxText;
+      const maxElements = parsed.max_elements ?? defaultMaxElements;
+      const snap = await driver.captureSnapshot({
+        detail: effectiveDetail,
+        selector: parsed.selector,
+        max_text_chars: maxText,
+        max_elements: maxElements,
+        diff: parsed.diff,
+        include_hidden: parsed.include_hidden,
+      });
+      this.rememberUrl(surface);
+      const currentState = driver.state();
+      const diagnostics = driver.diagnostics();
+      const recipe = this.resolveWebAiRecipe(host, snap.url, Boolean(currentState.attention));
+      const trimmed = snap.text_truncated || snap.tree_truncated || snap.elements_truncated;
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        url: snap.url,
+        navigation_mode: surface.navigation_mode,
+        title: snap.title,
+        snapshot_id: snap.snapshot_id,
+        page_revision: observed.page_revision,
+        doc_epoch: observed.doc_epoch,
+        viewport_epoch: observed.viewport_epoch,
+        page_changed: observed.page_revision !== currentState.page_revision,
+        control: currentState,
+        ...(currentState.attention ? { attention: currentState.attention } : {}),
+        ...(recipe ? { web_ai_recipe: recipe } : {}),
+        detail: effectiveDetail,
+        ...(parsed.selector === undefined ? {} : { selector: parsed.selector }),
+        tree: snap.tree,
+        tree_truncated: snap.tree_truncated,
+        diff_applied: snap.diff_applied,
+        ...(snap.diff_base_snapshot_id === undefined ? {} : { diff_base_snapshot_id: snap.diff_base_snapshot_id }),
+        text: snap.text,
+        truncated: snap.text_truncated,
+        text_truncated: snap.text_truncated,
+        elements: snap.elements,
+        elements_truncated: snap.elements_truncated,
+        ...(trimmed
+          ? {
+              truncation_hint: `Snapshot trimmed for ${isWebAi ? 'web_ai_hub' : effectiveDetail} context budget (max_text_chars=${maxText}, max_elements=${maxElements}). Pass diff:true, selector, detail:"full", or explicit limits to inspect more.`,
+            }
+          : {}),
+        diagnostics,
+        pending_dialog: diagnostics.pending_dialog,
+        ...(parsed.events_after === undefined
+          ? {}
+          : this.eventPage(surface, parsed.events_after, parsed.event_limit ?? 20)),
+        execution_node_id: host.config.node_id,
+      };
+    }
     surface.interaction.observe(actor);
     const observed = surface.interaction.state();
     const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
@@ -1454,8 +1612,33 @@ export class Browsers {
   }
   async navigate(host: Host, id: string, url: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     snapshotOptionsSchema.parse(options);
-    const surface = this.get(host, id),
-      target = surface.navigation_mode === 'public_web' ? publicBrowserTarget(url,surface.page.url()) : new URL(url, surface.origin);
+    const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      const trimmed = url.trim();
+      const lower = trimmed.toLowerCase();
+      const isHistoryNav = lower === 'back' || lower === 'forward' || lower === 'reload';
+      const dest = isHistoryNav ? lower : publicBrowserTarget(trimmed, driver.currentUrl()).href;
+      await driver.runAction(actor, async () => {
+        try {
+          await driver.navigateRaw(dest);
+        } catch (error) {
+          if (error instanceof CrossnodeError && ['SCOPE_DENIED', 'INVALID_REQUEST', 'BROWSER_CLOSED'].includes(error.code)) {
+            throw error;
+          }
+          fail(
+            'BROWSER_EFFECT_UNKNOWN',
+            'Navigation may have started. Inspect the current page before another attempt.',
+          );
+        }
+      });
+      this.rememberUrl(surface);
+      return this.snapshot(host, id, {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...options,
+      });
+    }
+    const target = surface.navigation_mode === 'public_web' ? publicBrowserTarget(url,surface.page.url()) : new URL(url, surface.origin);
     if (surface.navigation_mode === 'service' && (target.origin !== surface.origin || target.username || target.password))
       fail('SCOPE_DENIED', 'Navigation is limited to the registered development service origin.');
     await surface.interaction.runAction(actor, async () => {
@@ -1532,6 +1715,62 @@ export class Browsers {
   ) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      const nativeResult: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> = {};
+      await driver.runAction(actor, async (epoch) => {
+        const outcome = await driver.executeStep(p, () => {
+          driver.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, epoch);
+        });
+        if (outcome) Object.assign(nativeResult, outcome);
+        this.event(surface, 'action.' + p.action, {
+          ...(p.ref ? { ref: p.ref } : {}),
+          ...(p.selector ? { selector: p.selector } : {}),
+          ...(p.point ? { point: p.point } : {}),
+          value_length: p.value?.length ?? 0,
+        });
+      });
+      this.rememberUrl(surface);
+      const postOptions: BrowserSnapshotOptions = {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...(p.wait_state === 'stable' ? { diff: true } : {}),
+        ...options,
+      };
+      try {
+        const snapshot = await this.snapshot(host, id, postOptions);
+        return { ...snapshot, ...nativeResult };
+      } catch (error) {
+        const current = driver.state();
+        return {
+          browser_id: id,
+          project_id: host.config.workspace.id,
+          url: driver.currentUrl(),
+          navigation_mode: surface.navigation_mode,
+          title: current.title,
+          snapshot_id: 0,
+          ...nativeResult,
+          action_succeeded: true,
+          snapshot_error: error instanceof Error ? error.message : String(error),
+          page_revision: current.page_revision,
+          doc_epoch: current.doc_epoch,
+          viewport_epoch: current.viewport_epoch,
+          page_changed: false,
+          control: current,
+          detail: options.detail ?? 'full',
+          tree: '',
+          tree_truncated: false,
+          diff_applied: false,
+          text: '',
+          truncated: false,
+          text_truncated: false,
+          elements: [],
+          elements_truncated: false,
+          diagnostics: driver.diagnostics(),
+          pending_dialog: null,
+          execution_node_id: host.config.node_id,
+        };
+      }
+    }
     const result: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> & {
       downloads?: import('./browser-observer.ts').BrowserDownloadEntry[];
       blocked_for_confirmation?: boolean;
@@ -1690,6 +1929,35 @@ export class Browsers {
   ) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      const { outcomes, halted } = await driver.executeBatch(input, actor);
+      this.rememberUrl(surface);
+      const batchSnapshotOpts: BrowserSnapshotOptions = {
+        ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
+        ...(input.steps.some((step) => step.wait_state === 'stable') ? { diff: true } : {}),
+        ...options,
+      };
+      const snapshot = await this.snapshot(host, id, batchSnapshotOpts).catch(() => null);
+      return {
+        ...(snapshot ?? {
+          browser_id: id,
+          project_id: host.config.workspace.id,
+          url: driver.currentUrl(),
+          page_revision: driver.state().page_revision,
+          doc_epoch: driver.getDocEpoch(),
+          control: driver.state(),
+        }),
+        batch: {
+          total_steps: input.steps.length,
+          executed_steps: outcomes.length,
+          succeeded_steps: outcomes.filter((o) => o.status === 'succeeded').length,
+          failed_steps: outcomes.filter((o) => o.status === 'failed').length,
+          halted,
+          steps: outcomes,
+        },
+      };
+    }
     const stopOnError = input.stop_on_error !== false;
     const outcomes: BrowserBatchStepOutcome[] = [];
     let halted = false;
@@ -1871,6 +2139,30 @@ export class Browsers {
     actor?: BrowserActor,
   ) {
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      const result = await driver.runAction(actor, async () => {
+        if (actor && this.resolveWebAiRecipe(host, driver.currentUrl())?.send_confirmation_required) {
+          fail(
+            'SCOPE_DENIED',
+            'browser_eval is disabled on send-confirmation-guarded Web AI sites; use browser_snapshot and browser_action.',
+          );
+        }
+        return driver.evaluateExpression(input);
+      });
+      const state = driver.state();
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        url: driver.currentUrl(),
+        value: result.value,
+        type: result.type,
+        truncated: result.truncated,
+        page_revision: state.page_revision,
+        doc_epoch: state.doc_epoch,
+        control: state,
+      };
+    }
     const result = await surface.interaction.runAction(actor, async () => {
       if (actor && this.resolveWebAiRecipe(host, surface.page.url())?.send_confirmation_required) {
         fail(
@@ -1900,6 +2192,23 @@ export class Browsers {
     actor?: BrowserActor,
   ) {
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      if (actor) driver.observe(actor);
+      const state = driver.state();
+      return {
+        browser_id: id,
+        project_id: host.config.workspace.id,
+        viewport: { width: state.width, height: state.height },
+        device_scale_factor: state.device_scale_factor,
+        ...(input.is_mobile !== undefined ? { is_mobile: input.is_mobile } : {}),
+        ...(input.color_scheme !== undefined ? { color_scheme: input.color_scheme } : {}),
+        page_revision: state.page_revision,
+        doc_epoch: state.doc_epoch,
+        viewport_epoch: state.viewport_epoch,
+        control: state,
+      };
+    }
     if (actor) surface.interaction.observe(actor);
     const presetDefaults = input.preset ? VIEWPORT_PRESETS[input.preset] : undefined;
     const width = input.width ?? presetDefaults?.width;
@@ -2072,6 +2381,34 @@ export class Browsers {
     control: BrowserLiveState;
   }> {
     const surface = this.get(host, id);
+    if (surface.nativeCom) {
+      const driver = surface.nativeCom;
+      driver.observe(actor);
+      const observed = driver.state();
+      const effectiveAnnotateRefs =
+        options.annotate_refs !== undefined
+          ? Boolean(options.annotate_refs)
+          : this.resolveSomAnnotateDefault(host, id);
+      const captured = await driver.captureScreenshot({
+        ...options,
+        annotate_refs: effectiveAnnotateRefs,
+      });
+      const ext = captured.mime_type === 'image/jpeg' ? '.jpg' : '.png';
+      const artifact = await this.artifacts.capture(host, 'browser/' + id + ext, captured.bytes);
+      return {
+        ...artifact,
+        mime_type: captured.mime_type,
+        compressed: captured.compressed,
+        annotate_refs: effectiveAnnotateRefs,
+        viewport: { width: observed.width, height: observed.height },
+        url: driver.currentUrl(),
+        page_revision: observed.page_revision,
+        doc_epoch: observed.doc_epoch,
+        viewport_epoch: observed.viewport_epoch,
+        page_changed: observed.page_revision !== driver.state().page_revision,
+        control: driver.state(),
+      };
+    }
     surface.interaction.observe(actor);
     const observed = surface.interaction.state();
     const MAX_BYTES = 1024 * 1024;
@@ -2207,9 +2544,9 @@ export class Browsers {
     const done = Promise.resolve().then(async () => {
       res.cleanupListeners?.();
       const draining = Promise.allSettled([
-        Promise.resolve().then(() => res.observer?.dispose()),
-        Promise.resolve().then(() => res.ax?.dispose()),
-        Promise.resolve().then(() => res.interaction?.close()),
+        Promise.resolve().then(() => res.observer?.dispose?.()),
+        Promise.resolve().then(() => res.ax?.dispose?.()),
+        Promise.resolve().then(() => res.interaction?.close?.()),
       ]);
       const destroying = res.daemonRelease
         ? Promise.resolve().then(() => res.daemonRelease!())

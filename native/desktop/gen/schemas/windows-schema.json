@@ -189,6 +189,12 @@
           "markdownDescription": "Enables the close_browser_viewer command without any pre-configured scope."
         },
         {
+          "description": "Enables the embedded_browser_clear_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-clear-cookies",
+          "markdownDescription": "Enables the embedded_browser_clear_cookies command without any pre-configured scope."
+        },
+        {
           "description": "Enables the embedded_browser_close command without any pre-configured scope.",
           "type": "string",
           "const": "allow-embedded-browser-close",
@@ -217,6 +223,18 @@
           "type": "string",
           "const": "allow-embedded-browser-go-forward",
           "markdownDescription": "Enables the embedded_browser_go_forward command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_import_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-import-cookies",
+          "markdownDescription": "Enables the embedded_browser_import_cookies command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the embedded_browser_list_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-embedded-browser-list-cookies",
+          "markdownDescription": "Enables the embedded_browser_list_cookies command without any pre-configured scope."
         },
         {
           "description": "Enables the embedded_browser_navigate command without any pre-configured scope.",
@@ -315,6 +333,12 @@
           "markdownDescription": "Denies the close_browser_viewer command without any pre-configured scope."
         },
         {
+          "description": "Denies the embedded_browser_clear_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-clear-cookies",
+          "markdownDescription": "Denies the embedded_browser_clear_cookies command without any pre-configured scope."
+        },
+        {
           "description": "Denies the embedded_browser_close command without any pre-configured scope.",
           "type": "string",
           "const": "deny-embedded-browser-close",
@@ -343,6 +367,18 @@
           "type": "string",
           "const": "deny-embedded-browser-go-forward",
           "markdownDescription": "Denies the embedded_browser_go_forward command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_import_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-import-cookies",
+          "markdownDescription": "Denies the embedded_browser_import_cookies command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the embedded_browser_list_cookies command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-embedded-browser-list-cookies",
+          "markdownDescription": "Denies the embedded_browser_list_cookies command without any pre-configured scope."
         },
         {
           "description": "Denies the embedded_browser_navigate command without any pre-configured scope.",

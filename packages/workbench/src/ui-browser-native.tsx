@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { client, newId, type Data } from './lib-api.ts';
 import { t as tr } from './lib-i18n.ts';
 import { browserAddress } from './lib-browser-input.ts';
@@ -6,17 +6,27 @@ import {
   embeddedBrowser, nativeOccluded, nativePlacement, syncNativeSlot, type NativeState,
 } from './lib-browser-native.ts';
 import { BrowserModeBadge, BrowserToolbar, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
+import { BrowserCookieModal } from './ui-browser-cookie-modal.tsx';
 import type { TaskBrowserBase } from './ui-browser-live.tsx';
 import { Button } from './ui-kit.tsx';
+import { Icon } from './ui-icons.tsx';
 
 type LiveState = Data<'task_browsers.state'>;
 
 // Create hidden so the controller cannot cover the loading card or another tab.
 // The coordinator navigates exactly once, after binding the blank target.
-export async function prepareEmbeddedBrowser(base: TaskBrowserBase, id: string,
-  source: { url: string; profile_id?: string; profile_mode?: 'named' }) {
+export async function prepareEmbeddedBrowser(
+  base: TaskBrowserBase,
+  id: string,
+  source: { url: string; profile_id?: string; profile_mode?: 'named' | 'project' | 'ephemeral' },
+) {
   const bridge = embeddedBrowser()!;
-  const prepared = await client.call('task_browsers.prepare_native', { ...base, id, ...source });
+  const prepared = await client.call('task_browsers.prepare_native', {
+    ...base,
+    id,
+    ...source,
+    mode: 'native_com',
+  });
   return bridge.ensure({ ...prepared, bounds: { x: 0, y: 0, width: 1, height: 1 } });
 }
 
@@ -35,6 +45,9 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   const [editing, setEditing] = useState(false);
   const [address, setAddress] = useState('');
   const [error, setError] = useState(false);
+  const [cookieModalOpen, setCookieModalOpen] = useState(false);
+  const [cookieDomainCount, setCookieDomainCount] = useState(0);
+  const hasCookieApi = Boolean(bridge.listCookies);
   const owned = control?.mode === 'owner' && control.owner_id === owner;
   const url = state?.url || initialState?.url || '';
   const params = useRef({ ...base, browser_id: browserId, owner_id: owner });
@@ -44,6 +57,19 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   useEffect(() => {
     if (initialState) setControl(old => !old || old.control_epoch <= initialState.control_epoch ? initialState : old);
   }, [initialState]);
+
+  const refreshCookieBadge = useCallback(() => {
+    if (!bridge.listCookies) return;
+    void bridge.listCookies(browserId)
+      .then((res) => setCookieDomainCount(res.domains.length))
+      .catch(() => {});
+  }, [bridge, browserId]);
+
+  useEffect(() => {
+    if (!active || !hasCookieApi) return;
+    refreshCookieBadge();
+  }, [active, hasCookieApi, url, refreshCookieBadge]);
+
   useLayoutEffect(() => {
     const element = slot.current;
     if (!element || !active) return;
@@ -127,9 +153,19 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
       onReload={() => navigate(() => bridge.reload(browserId))}
       onStop={() => navigate(() => bridge.stop(browserId))}
       onSubmit={raw => { setEditing(false); navigate(() => bridge.navigate(browserId, browserAddress(raw, url))); }} />}
-    {(owned || showChrome || error) && <div className="task-browser-control">
+    {(owned || showChrome || error || hasCookieApi) && <div className="task-browser-control">
       <BrowserModeBadge mode={control?.mode ?? 'idle'} />
       <span className="task-browser-controller" title={state?.title}>{error ? tr('浏览器连接异常', 'Browser connection interrupted') : state?.title}</span>
+      {hasCookieApi && <button
+        type="button"
+        className="btn quiet sm native-cookie-btn"
+        title={tr('管理隔离配置中的 Cookie 与登录态', 'Manage cookies and saved sessions in this isolated profile')}
+        onClick={() => setCookieModalOpen(true)}
+      >
+        <Icon name="lock" size={13} />
+        <span>Cookie</span>
+        {cookieDomainCount > 0 ? <span className="native-cookie-badge">{cookieDomainCount}</span> : null}
+      </button>}
       {owned && <Button small variant="quiet" onClick={handoff}>{tr('交还 Agent', 'Return to Agent')}</Button>}
     </div>}
     <div ref={slot} className="task-browser-viewport">
@@ -140,5 +176,14 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
         </button>
       </div>}
     </div>
+    <BrowserCookieModal
+      open={cookieModalOpen}
+      browserId={browserId}
+      bridge={bridge}
+      currentUrl={url}
+      onClose={() => setCookieModalOpen(false)}
+      onReload={() => navigate(() => bridge.reload(browserId))}
+      onChanged={(list) => setCookieDomainCount(list.domains.length)}
+    />
   </div>;
 }

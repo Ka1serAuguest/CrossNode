@@ -2626,6 +2626,13 @@
               "profile_id": {
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "native_com",
+                  "cdp"
+                ]
               }
             },
             "required": [
@@ -2692,22 +2699,53 @@
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
               },
               "native": {
-                "type": "object",
-                "properties": {
-                  "cdp_url": {
-                    "type": "string",
-                    "maxLength": 64
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "bridge_mode": {
+                        "type": "string",
+                        "const": "native_com"
+                      },
+                      "native_url": {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      "target_hint": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                      }
+                    },
+                    "required": [
+                      "bridge_mode",
+                      "native_url",
+                      "target_hint"
+                    ],
+                    "additionalProperties": false
                   },
-                  "target_hint": {
-                    "type": "string",
-                    "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                  {
+                    "type": "object",
+                    "properties": {
+                      "bridge_mode": {
+                        "type": "string",
+                        "const": "cdp"
+                      },
+                      "cdp_url": {
+                        "type": "string",
+                        "maxLength": 64
+                      },
+                      "target_hint": {
+                        "type": "string",
+                        "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+                      }
+                    },
+                    "required": [
+                      "cdp_url",
+                      "target_hint"
+                    ],
+                    "additionalProperties": false
                   }
-                },
-                "required": [
-                  "cdp_url",
-                  "target_hint"
-                ],
-                "additionalProperties": false
+                ]
               },
               "service_id": {
                 "type": "string",

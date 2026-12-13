@@ -1,14 +1,54 @@
+export const NATIVE_WEB_PROFILE = 'native-web';
+
 export type NativeBounds = { x: number; y: number; width: number; height: number };
 export type NativeState = {
   browser_id: string; title: string; url: string; can_go_back: boolean; can_go_forward: boolean; loading: boolean;
 };
+export type CookieDomainSummary = {
+  domain: string;
+  count: number;
+  http_only_count: number;
+  secure_count: number;
+  session_count: number;
+};
+export type CookieListResult = {
+  total_cookies: number;
+  domains: CookieDomainSummary[];
+};
+export type NativeCookieInput = {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number;
+  http_only?: boolean;
+  secure?: boolean;
+  same_site?: 'none' | 'lax' | 'strict';
+};
+export type CookieImportResult = {
+  imported: number;
+  skipped: number;
+  domains: string[];
+};
+export type CookieClearResult = {
+  deleted: number;
+};
+export type NativeEnsureResult =
+  | { bridge_mode: 'native_com'; native_url: string; target_hint: string }
+  | { bridge_mode?: 'cdp'; cdp_url: string; target_hint: string };
+
 type Subscription<T> = (callback: (event: T) => void) => () => void;
 type Command = (id: string) => Promise<void>;
 export interface EmbeddedBrowser {
   ensure(input: {
-    browser_id: string; profile_id: string; user_data_dir: string; proxy_url: string;
-    initial_url?: string; bounds: NativeBounds;
-  }): Promise<{ cdp_url: string; target_hint: string }>;
+    browser_id: string;
+    profile_id: string;
+    user_data_dir: string;
+    proxy_url?: string | null;
+    bridge_mode?: 'native_com' | 'cdp';
+    initial_url?: string;
+    bounds: NativeBounds;
+  }): Promise<NativeEnsureResult>;
   setBounds(id: string, bounds: NativeBounds, visible: boolean): Promise<void>;
   setVisible(id: string, visible: boolean): Promise<void>;
   navigate(id: string, url: string): Promise<void>;
@@ -18,6 +58,9 @@ export interface EmbeddedBrowser {
   stop: Command;
   closePopup: Command;
   close: Command;
+  listCookies?(id: string): Promise<CookieListResult>;
+  importCookies?(id: string, cookies: NativeCookieInput[]): Promise<CookieImportResult>;
+  clearCookies?(id: string, domain?: string): Promise<CookieClearResult>;
   onState: Subscription<NativeState>;
   onPopup: Subscription<{ browser_id: string; open: boolean; url: string }>;
   onFocus: Subscription<{ browser_id: string }>;

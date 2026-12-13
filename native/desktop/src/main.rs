@@ -630,7 +630,10 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
             embedded_browser::embedded_browser_reload,
             embedded_browser::embedded_browser_stop,
             embedded_browser::embedded_browser_close_popup,
-            embedded_browser::embedded_browser_close
+            embedded_browser::embedded_browser_close,
+            embedded_browser::embedded_browser_list_cookies,
+            embedded_browser::embedded_browser_import_cookies,
+            embedded_browser::embedded_browser_clear_cookies
         ])
         .setup(move |app| {
         let _ = wake_app.set(app.handle().clone());
@@ -934,7 +937,10 @@ fn run(log_path: &mut Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>>
                     .permission("allow-embedded-browser-reload")
                     .permission("allow-embedded-browser-stop")
                     .permission("allow-embedded-browser-close-popup")
-                    .permission("allow-embedded-browser-close"))?;
+                    .permission("allow-embedded-browser-close")
+                    .permission("allow-embedded-browser-list-cookies")
+                    .permission("allow-embedded-browser-import-cookies")
+                    .permission("allow-embedded-browser-clear-cookies"))?;
                 app.add_capability(tauri::ipc::CapabilityBuilder::new("desktop-browser-dock")
                     .local(false).webview("main")
                     .remote(format!("{origin}/*"))

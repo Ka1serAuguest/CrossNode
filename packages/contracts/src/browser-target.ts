@@ -1,6 +1,7 @@
 /** Compatibility target for native sessions whose browser_open schema requires service_id. */
 export const PUBLIC_WEB_SERVICE_ID = '__crossnode_public_web__';
 export const WEB_AI_HUB_PROFILE = 'web-ai-hub';
+export const NATIVE_WEB_PROFILE = 'native-web';
 export const webAiHubSites = {
   grokbot: 'https://grok.com/',
   chatgpt: 'https://chatgpt.com/',

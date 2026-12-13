@@ -14,7 +14,7 @@ import {
   type TaskBrowserTool,
 } from './lib-task-browser-pref.ts';
 import { Icon } from './ui-icons.tsx';
-import { embeddedBrowser } from './lib-browser-native.ts';
+import { embeddedBrowser, NATIVE_WEB_PROFILE } from './lib-browser-native.ts';
 import { NativeEmbeddedBrowser, prepareEmbeddedBrowser } from './ui-browser-native.tsx';
 import type { TaskBrowserBase, TaskBrowserTarget } from './ui-browser-live.tsx';
 import { browserAddress } from './lib-browser-input.ts';
@@ -1655,10 +1655,14 @@ export function TaskBrowserWorkspace({
     const service = 'service_id' in source ? list?.services.find((item) => item.id === source.service_id) : undefined;
     const url = 'url' in source ? source.url : service?.url;
     const isLocalOrService = 'service_id' in source || isLoopbackAddress(url);
+    const effectiveSource =
+      'url' in source && !isLocalOrService && !source.profile_id && !source.profile_mode
+        ? { ...source, profile_mode: 'named' as const, profile_id: NATIVE_WEB_PROFILE }
+        : source;
     const label = ('service_id' in source ? (service?.label || source.service_id) : formatBrowserDestination(url)) || tr('网页', 'Web page');
     const entry: PendingBrowserOpen = {
       id,
-      ...source,
+      ...effectiveSource,
       label,
       isLocalOrService,
       status: 'opening',
@@ -1679,9 +1683,9 @@ export function TaskBrowserWorkspace({
         const panel = panelRef.current;
         const bridge = embeddedBrowser();
         let native: Awaited<ReturnType<typeof prepareEmbeddedBrowser>> | undefined;
-        if (bridge && !viewer && 'url' in source && !isLocalOrService) {
+        if (bridge && !viewer && 'url' in effectiveSource && !isLocalOrService) {
           try {
-            native = await prepareEmbeddedBrowser(base, id, source);
+            native = await prepareEmbeddedBrowser(base, id, effectiveSource);
           } catch {
             await bridge.close(id).catch(() => {});
             setFallbackTab(id);
@@ -1698,7 +1702,7 @@ export function TaskBrowserWorkspace({
             ...base,
             id: browserId,
             ...(attachment ? { native: attachment } : {}),
-            ...source,
+            ...effectiveSource,
             width: Math.max(320, Math.min(1600, Math.round(panel?.clientWidth ?? 900))),
             height: Math.max(240, Math.min(1200, Math.round((panel?.clientHeight ?? 900) - 176))),
             initial_snapshot: false,

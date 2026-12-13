@@ -4,7 +4,13 @@ import { rm } from 'node:fs/promises';
 import { CrossnodeError, type Grant } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { Host } from '../../p0-host/src/host.ts';
-import { nativeCdpPort, type NativeAttachment } from './browser-embedded.ts';
+import {
+  isNativeComAttachment,
+  nativeBridgePort,
+  nativeCdpPort,
+  type NativeAttachment,
+  type NativeBridgeMode,
+} from './browser-embedded.ts';
 import type { Browsers } from './browsers.ts';
 import type { Services } from './services.ts';
 import type { BrowserTaskTarget } from './task-browser-contracts.ts';
@@ -18,6 +24,7 @@ import {
   webAiRecipe,
 } from './browser-web-ai-hub.ts';
 import {
+  NATIVE_WEB_PROFILE,
   PUBLIC_WEB_SERVICE_ID,
   WEB_AI_HUB_PROFILE,
   type WebAiHubSiteKey,
@@ -876,14 +883,32 @@ export class TaskBrowsers {
     }
   }
   /** Opens a task browser and reports per-stage timing (names and milliseconds only). */
+  private nativeWebProfileId(projectId: string): string {
+    const existing = this.browsers.profiles
+      .list(projectId)
+      .find((profile) => profile.scope === 'named' && profile.name === NATIVE_WEB_PROFILE);
+    return (existing ?? this.browsers.profiles.createNamedProfile({ name: NATIVE_WEB_PROFILE, projectId })).id;
+  }
   private resolveProfile(host: Host, p: {
-    profile_id?: string; profile_mode?: 'project' | 'ephemeral' | 'named'; url?: string; service_id?: string;
+    profile_id?: string;
+    profile_mode?: 'project' | 'ephemeral' | 'named';
+    url?: string;
+    service_id?: string;
+    defaultNativeWeb?: boolean;
   }) {
     const project = host.config.workspace.id;
     if (p.profile_id && p.profile_mode && p.profile_mode !== 'named')
       fail('INVALID_REQUEST', 'Use named mode with a profile id.');
+    if (p.profile_mode === 'ephemeral') return null;
     if (p.profile_mode === 'project') return this.browsers.profiles.ensureProjectProfile(project).id;
-    if (!p.profile_id && p.profile_mode !== 'named') return null;
+    if (p.profile_id === NATIVE_WEB_PROFILE) {
+      if (p.service_id && p.service_id !== PUBLIC_WEB_SERVICE_ID)
+        fail('SCOPE_DENIED', 'The native-web alias is restricted to public websites.');
+      return this.nativeWebProfileId(project);
+    }
+    if (!p.profile_id && p.profile_mode !== 'named') {
+      return p.defaultNativeWeb ? this.nativeWebProfileId(project) : null;
+    }
     if (!p.profile_id || p.profile_id === WEB_AI_HUB_PROFILE) {
       if ((p.service_id && p.service_id !== PUBLIC_WEB_SERVICE_ID) || !webAiRecipe(p.url ?? ''))
         fail('SCOPE_DENIED', 'The web-ai-hub alias requires a Web AI Hub site.');
@@ -896,13 +921,18 @@ export class TaskBrowsers {
     return record.id;
   }
   async prepareNative(host: Host, target: BrowserTaskTarget, p: {
-    id: string; url: string; profile_mode?: 'named' | 'project' | 'ephemeral'; profile_id?: string;
+    id: string;
+    url: string;
+    profile_mode?: 'named' | 'project' | 'ephemeral';
+    profile_id?: string;
+    mode?: NativeBridgeMode;
   }) {
     this.assertTarget(host, target);
     publicBrowserTarget(p.url);
     if (this.db.prepare('SELECT 1 FROM task_browser_tabs WHERE browser_id=?').get(p.id))
       fail('VERSION_CONFLICT', 'Browser ID already exists.');
-    return this.browsers.prepareNative(host, target, p.id, this.resolveProfile(host, p));
+    const profileId = this.resolveProfile(host, { ...p, defaultNativeWeb: true });
+    return this.browsers.prepareNative(host, target, p.id, profileId, p.mode ?? 'native_com');
   }
   async open(
     host: Host,
@@ -957,7 +987,8 @@ export class TaskBrowsers {
   ): Promise<ReturnType<TaskBrowsers['tab']>> {
     this.assertTarget(host, target);
     if (p.native) {
-      nativeCdpPort(p.native.cdp_url);
+      if (isNativeComAttachment(p.native)) nativeBridgePort(p.native.native_url);
+      else nativeCdpPort(p.native.cdp_url);
       publicBrowserTarget(p.url ?? '');
       if (p.service_id || localPreview || ownerPreview || terminalOrigin)
         fail('SCOPE_DENIED', 'Embedded browsers are restricted to public websites.');
@@ -1033,7 +1064,7 @@ export class TaskBrowsers {
           ? 'Use an HTTP or HTTPS website URL without credentials.'
           : 'The task browser can only open its registered local service.',
       );
-    const profileId = this.resolveProfile(host, p);
+    const profileId = this.resolveProfile(host, { ...p, defaultNativeWeb: Boolean(p.native) });
     const digest = createHash('sha256')
       .update(
         JSON.stringify([

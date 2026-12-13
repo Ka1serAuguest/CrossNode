@@ -10,40 +10,173 @@ pub use win::*;
 #[cfg(windows)]
 mod win {
     use serde_json::{Value, json};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
     use std::result::Result;
+    use std::sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
     use std::{
         cell::{Cell, RefCell},
-        collections::HashMap,
         path::PathBuf,
         rc::{Rc, Weak},
         time::Duration,
     };
-    use tauri::{Emitter, WebviewWindow, WindowEvent};
+    use tauri::{Emitter, Manager, WebviewWindow, WindowEvent};
     use tokio::sync::{Mutex, oneshot};
     use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
     use windows::{
         Win32::{
             Foundation::{E_FAIL, HWND, RECT},
-            UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, HWND_TOP, SW_HIDE, SW_SHOWNA,
-                SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-                SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
-                WS_CLIPSIBLINGS,
+            System::Com::{IStream, STREAM_SEEK_SET},
+            UI::{
+                Shell::SHCreateMemStream,
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, HWND_TOP, SW_HIDE, SW_SHOWNA,
+                    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
+                    WS_CLIPSIBLINGS,
+                },
             },
         },
         core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result as ComResult, w},
     };
 
+    const AUTO_PNG_SOFT_LIMIT: usize = 384 * 1024;
+    const MAX_BRIDGE_HEADER_BYTES: usize = 32 * 1024;
+    const MAX_BRIDGE_BODY_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_BRIDGE_CONCURRENCY: usize = 32;
+    const MAX_IMPORT_COOKIES: usize = 5000;
+    const NATIVE_BRIDGE_FILE: &str = ".native-com-bridge.json";
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum BridgeMode {
+        NativeCom,
+        Cdp,
+    }
+
+    struct NativeComBridge {
+        port: u16,
+        info_path: PathBuf,
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl NativeComBridge {
+        fn start(root: PathBuf, window: WebviewWindow) -> Result<Arc<Self>, String> {
+            std::fs::create_dir_all(&root).map_err(err)?;
+            let (listener, port) = bind_unrestricted_loopback().map_err(err)?;
+            let token = format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            );
+            let info_path = root.join(NATIVE_BRIDGE_FILE);
+            let payload = json!({
+                "port": port,
+                "token": token,
+                "pid": std::process::id(),
+            });
+            std::fs::write(&info_path, payload.to_string()).map_err(err)?;
+
+            let stopped = Arc::new(AtomicBool::new(false));
+            let thread_stopped = stopped.clone();
+            let thread_token = Arc::new(token);
+            let active_conns = Arc::new(AtomicUsize::new(0));
+
+            std::thread::Builder::new()
+                .name("crossnode-native-com-bridge".into())
+                .spawn(move || {
+                    for incoming in listener.incoming() {
+                        if thread_stopped.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Ok(stream) = incoming else {
+                            if thread_stopped.load(Ordering::Acquire) {
+                                break;
+                            }
+                            continue;
+                        };
+                        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_BRIDGE_CONCURRENCY {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let mut s = stream;
+                            let _ = write_http_json(
+                                &mut s,
+                                503,
+                                "Service Unavailable",
+                                &json!({"ok": false, "error": "Bridge busy"}),
+                            );
+                            continue;
+                        }
+                        let win = window.clone();
+                        let tok = thread_token.clone();
+                        let counter = active_conns.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("crossnode-native-com-req".into())
+                            .spawn(move || {
+                                handle_bridge_connection(stream, &win, &tok);
+                                counter.fetch_sub(1, Ordering::AcqRel);
+                            });
+                    }
+                })
+                .map_err(err)?;
+
+            Ok(Arc::new(Self {
+                port,
+                info_path,
+                stopped,
+            }))
+        }
+
+        fn shutdown(&self) {
+            if !self.stopped.swap(true, Ordering::AcqRel) {
+                let _ = TcpStream::connect(("127.0.0.1", self.port));
+            }
+            let _ = std::fs::remove_file(&self.info_path);
+        }
+    }
+
+    impl Drop for NativeComBridge {
+        fn drop(&mut self) {
+            self.shutdown();
+        }
+    }
+
     pub struct EmbeddedBrowserManager {
         root: PathBuf,
         creating: Mutex<()>,
+        bridge: StdMutex<Option<Arc<NativeComBridge>>>,
     }
     impl EmbeddedBrowserManager {
         pub fn new(root: PathBuf) -> Self {
             Self {
                 root,
                 creating: Mutex::new(()),
+                bridge: StdMutex::new(None),
             }
+        }
+
+        fn ensure_bridge(&self, window: &WebviewWindow) -> Result<u16, String> {
+            let mut slot = self.bridge.lock().map_err(err)?;
+            if let Some(existing) = slot.as_ref()
+                && !existing.stopped.load(Ordering::Acquire)
+            {
+                return Ok(existing.port);
+            }
+            let bridge = NativeComBridge::start(self.root.clone(), window.clone())?;
+            let port = bridge.port;
+            *slot = Some(bridge);
+            Ok(port)
+        }
+
+        pub fn shutdown_bridge(&self) {
+            if let Ok(mut slot) = self.bridge.lock()
+                && let Some(bridge) = slot.take()
+            {
+                bridge.shutdown();
+            }
+            let _ = std::fs::remove_file(self.root.join(NATIVE_BRIDGE_FILE));
         }
     }
 
@@ -66,6 +199,171 @@ mod win {
                     .is_some_and(|s| !s.contains(['\n', '\r']) && port(s).is_some())
             })
     }
+
+    // Chromium blocks HTTP(S) connections to a fixed list of non-HTTP ports.
+    fn is_restricted_port(p: u16) -> bool {
+        matches!(
+            p,
+            0 | 1
+                | 7
+                | 9
+                | 11
+                | 13
+                | 15
+                | 17
+                | 19
+                | 20
+                | 21
+                | 22
+                | 23
+                | 25
+                | 37
+                | 42
+                | 43
+                | 53
+                | 69
+                | 77
+                | 79
+                | 87
+                | 95
+                | 101
+                | 102
+                | 103
+                | 104
+                | 109
+                | 110
+                | 111
+                | 113
+                | 115
+                | 117
+                | 119
+                | 123
+                | 135
+                | 137
+                | 139
+                | 143
+                | 161
+                | 179
+                | 389
+                | 427
+                | 465
+                | 512
+                | 513
+                | 514
+                | 515
+                | 526
+                | 530
+                | 531
+                | 532
+                | 540
+                | 548
+                | 554
+                | 556
+                | 563
+                | 587
+                | 601
+                | 636
+                | 989
+                | 990
+                | 993
+                | 995
+                | 1719
+                | 1720
+                | 1723
+                | 2049
+                | 3659
+                | 4045
+                | 4190
+                | 5060
+                | 5061
+                | 6000..=6063
+                | 6566
+                | 6665..=6669
+                | 6679
+                | 6697
+                | 10080
+        )
+    }
+
+    fn bind_unrestricted_loopback() -> std::io::Result<(TcpListener, u16)> {
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let listener = TcpListener::bind(("127.0.0.1", 0))?;
+            let bound_port = listener.local_addr()?.port();
+            if !is_restricted_port(bound_port) {
+                return Ok((listener, bound_port));
+            }
+            held.push(listener);
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "Unable to allocate an unrestricted loopback port",
+        ))
+    }
+
+    fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+        let max_len = a.len().max(b.len());
+        let mut diff = a.len() ^ b.len();
+        for i in 0..max_len {
+            let x = *a.get(i).unwrap_or(&0);
+            let y = *b.get(i).unwrap_or(&0);
+            diff |= (x ^ y) as usize;
+        }
+        diff == 0
+    }
+
+    fn verify_bearer_auth(header: Option<&str>, expected_token: &str) -> bool {
+        let Some(raw) = header else {
+            return false;
+        };
+        let Some(provided) = raw.trim().strip_prefix("Bearer ") else {
+            return false;
+        };
+        !expected_token.is_empty()
+            && constant_time_eq(provided.trim().as_bytes(), expected_token.as_bytes())
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(triple & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn normalize_cookie_domain(raw: &str) -> String {
+        raw.trim().trim_start_matches('.').to_ascii_lowercase()
+    }
+
+    fn cookie_domain_matches(cookie_domain: &str, target_domain: &str) -> bool {
+        let cookie_norm = normalize_cookie_domain(cookie_domain);
+        let target_norm = normalize_cookie_domain(target_domain);
+        if cookie_norm.is_empty() || target_norm.is_empty() {
+            return false;
+        }
+        cookie_norm == target_norm
+            || cookie_norm
+                .strip_suffix(&target_norm)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    }
+
     // Chromium has implicit direct routes to localhost and link-local destinations.
     // Apply this gate to every request source, including shared and service workers.
     fn public_url(value: &str, socket: bool) -> bool {
@@ -249,6 +547,7 @@ mod win {
     }
     struct Profile {
         id: String,
+        mode: BridgeMode,
         proxy: String,
         env: ICoreWebView2Environment,
     }
@@ -262,6 +561,7 @@ mod win {
         visible: Cell<bool>,
         loading: Cell<bool>,
         revision: Cell<u64>,
+        nav_waiters: RefCell<Vec<oneshot::Sender<()>>>,
     }
     impl Tab {
         // Async IPC calls can arrive out of order during a drag or a stage remount.
@@ -305,6 +605,66 @@ mod win {
             drop(old);
             self.popup_state("");
             self.layout()
+        }
+        fn notify_nav_completed(&self) {
+            let waiters = std::mem::take(&mut *self.nav_waiters.borrow_mut());
+            for tx in waiters {
+                let _ = tx.send(());
+            }
+        }
+        fn register_nav_waiter(&self) -> oneshot::Receiver<()> {
+            let (tx, rx) = oneshot::channel();
+            let mut waiters = self.nav_waiters.borrow_mut();
+            waiters.retain(|w| !w.is_closed());
+            waiters.push(tx);
+            rx
+        }
+        fn live_state_json(&self) -> ComResult<Value> {
+            unsafe {
+                let core = self.main.0.CoreWebView2()?;
+                let mut s = PWSTR::null();
+                core.Source(&mut s)?;
+                let url = take_pwstr(s);
+                let (mut back, mut forward) = (BOOL::default(), BOOL::default());
+                core.CanGoBack(&mut back)?;
+                core.CanGoForward(&mut forward)?;
+                let mut t = PWSTR::null();
+                core.DocumentTitle(&mut t)?;
+                let title = take_pwstr(t);
+                let (popup_open, popup_url) = if let Some(view) = self.popup.borrow().as_ref() {
+                    let mut p = PWSTR::null();
+                    let purl = view
+                        .0
+                        .CoreWebView2()
+                        .and_then(|c| {
+                            c.Source(&mut p)?;
+                            Ok(take_pwstr(p))
+                        })
+                        .unwrap_or_default();
+                    (true, purl)
+                } else {
+                    (false, String::new())
+                };
+                Ok(json!({
+                    "url": url,
+                    "title": title,
+                    "can_go_back": back.as_bool(),
+                    "can_go_forward": forward.as_bool(),
+                    "loading": self.loading.get(),
+                    "popup_open": popup_open,
+                    "popup_url": popup_url,
+                }))
+            }
+        }
+        fn target_core(&self, use_popup: bool) -> ComResult<ICoreWebView2> {
+            unsafe {
+                if use_popup
+                    && let Some(view) = self.popup.borrow().as_ref()
+                {
+                    return view.0.CoreWebView2();
+                }
+                self.main.0.CoreWebView2()
+            }
         }
         fn state(&self, core: &ICoreWebView2, popup: bool) -> ComResult<()> {
             unsafe {
@@ -453,6 +813,7 @@ mod win {
                             if let Some(tab) = weak.upgrade() {
                                 if $done && !popup {
                                     tab.loading.set(false);
+                                    tab.notify_nav_completed();
                                 }
                                 tab.state(&sender.ok_or(E_FAIL)?, popup)?;
                             }
@@ -505,6 +866,479 @@ mod win {
         Ok(())
     }
 
+    // ---- Native COM Bridge HTTP server & handlers ----
+
+    fn read_istream_all(stream: &IStream) -> ComResult<Vec<u8>> {
+        unsafe {
+            stream.Seek(0, STREAM_SEEK_SET, None)?;
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let mut read = 0u32;
+                let hr = stream.Read(
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    Some(&mut read),
+                );
+                if hr.is_err() {
+                    return Err(hr.into());
+                }
+                if read == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..read as usize]);
+                if out.len() > 16 * 1024 * 1024 {
+                    return Err(E_FAIL.into());
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn run_main_async<T: Send + 'static>(
+        window: &WebviewWindow,
+        timeout: Duration,
+        work: impl FnOnce(oneshot::Sender<Result<T, (u16, String)>>) + Send + 'static,
+    ) -> Result<T, (u16, String)> {
+        let (tx, rx) = oneshot::channel();
+        window
+            .run_on_main_thread(move || work(tx))
+            .map_err(|e| (500, err(e)))?;
+        tauri::async_runtime::block_on(async move {
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err((500, err("WebView2 callback closed"))),
+                Err(_) => Err((504, err("WebView2 operation timed out"))),
+            }
+        })
+    }
+
+    fn capture_tab_preview(
+        window: &WebviewWindow,
+        browser_id: String,
+        use_popup: bool,
+        format: COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT,
+    ) -> Result<Vec<u8>, (u16, String)> {
+        run_main_async(window, Duration::from_secs(15), move |tx| {
+            let Some(tab) = tab(&browser_id) else {
+                let _ = tx.send(Err((404, err("Tab not found"))));
+                return;
+            };
+            let core = match tab.target_core(use_popup) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(Err((500, err(e))));
+                    return;
+                }
+            };
+            let stream = unsafe { SHCreateMemStream(None) };
+            let Some(stream) = stream else {
+                let _ = tx.send(Err((500, err("SHCreateMemStream failed"))));
+                return;
+            };
+            let stream_cb = stream.clone();
+            let result = unsafe {
+                core.CapturePreview(
+                    format,
+                    &stream,
+                    &CapturePreviewCompletedHandler::create(Box::new(move |status| {
+                        let out = status
+                            .and_then(|_| read_istream_all(&stream_cb))
+                            .map_err(|e| (500, err(e)));
+                        let _ = tx.send(out);
+                        Ok(())
+                    })),
+                )
+            };
+            if let Err(e) = result {
+                // CapturePreview failed synchronously before taking ownership of handler;
+                // tx may have been moved into handler, so dropping it notifies caller.
+                let _ = e;
+            }
+        })
+    }
+
+    fn bridge_tab_state(window: &WebviewWindow, browser_id: String) -> Result<Value, (u16, String)> {
+        run_main_async(window, Duration::from_secs(5), move |tx| {
+            let out = match tab(&browser_id) {
+                Some(t) => t.live_state_json().map_err(|e| (500, err(e))),
+                None => Err((404, err("Tab not found"))),
+            };
+            let _ = tx.send(out);
+        })
+    }
+
+    fn dispatch_bridge_endpoint(
+        window: &WebviewWindow,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, (u16, String)> {
+        let browser_id = body["browser_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (400, err("Missing browser_id")))?
+            .to_owned();
+
+        match path {
+            "/v1/state" => bridge_tab_state(window, browser_id),
+            "/v1/navigate" => {
+                let url = body["url"]
+                    .as_str()
+                    .ok_or_else(|| (400, err("Missing url")))?
+                    .to_owned();
+                if !public_url(&url, false) && url != "about:blank" {
+                    return Err((400, err("Invalid navigation URL")));
+                }
+                let wait_ms = body["wait_ms"].as_u64().unwrap_or(15_000).clamp(100, 45_000);
+                let bid = browser_id.clone();
+                let nav_rx = run_main_async(window, Duration::from_secs(5), move |tx| {
+                    let Some(t) = tab(&bid) else {
+                        let _ = tx.send(Err((404, err("Tab not found"))));
+                        return;
+                    };
+                    let rx = t.register_nav_waiter();
+                    let nav = unsafe {
+                        t.main
+                            .0
+                            .CoreWebView2()
+                            .and_then(|c| c.Navigate(&HSTRING::from(url)))
+                    };
+                    let _ = tx.send(nav.map(|_| rx).map_err(|e| (500, err(e))));
+                })?;
+                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                    Duration::from_millis(wait_ms),
+                    nav_rx,
+                ));
+                bridge_tab_state(window, browser_id)
+            }
+            "/v1/nav" => {
+                let op = body["op"]
+                    .as_str()
+                    .ok_or_else(|| (400, err("Missing nav op")))?
+                    .to_owned();
+                if !matches!(op.as_str(), "back" | "forward" | "reload" | "stop") {
+                    return Err((400, err("Unsupported nav op")));
+                }
+                let wait_ms = body["wait_ms"].as_u64().unwrap_or(10_000).clamp(100, 30_000);
+                let bid = browser_id.clone();
+                let maybe_rx = run_main_async(window, Duration::from_secs(5), move |tx| {
+                    let Some(t) = tab(&bid) else {
+                        let _ = tx.send(Err((404, err("Tab not found"))));
+                        return;
+                    };
+                    let out = (|| -> ComResult<Option<oneshot::Receiver<()>>> {
+                        unsafe {
+                            let core = t.main.0.CoreWebView2()?;
+                            match op.as_str() {
+                                "back" => {
+                                    let mut can = BOOL::default();
+                                    core.CanGoBack(&mut can)?;
+                                    if can.as_bool() {
+                                        let rx = t.register_nav_waiter();
+                                        core.GoBack()?;
+                                        Ok(Some(rx))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                }
+                                "forward" => {
+                                    let mut can = BOOL::default();
+                                    core.CanGoForward(&mut can)?;
+                                    if can.as_bool() {
+                                        let rx = t.register_nav_waiter();
+                                        core.GoForward()?;
+                                        Ok(Some(rx))
+                                    } else {
+                                        Ok(None)
+                                    }
+                                }
+                                "reload" => {
+                                    let rx = t.register_nav_waiter();
+                                    core.Reload()?;
+                                    Ok(Some(rx))
+                                }
+                                "stop" => {
+                                    core.Stop()?;
+                                    t.loading.set(false);
+                                    t.notify_nav_completed();
+                                    Ok(None)
+                                }
+                                _ => Err(E_FAIL.into()),
+                            }
+                        }
+                    })()
+                    .map_err(|e| (500, err(e)));
+                    let _ = tx.send(out);
+                })?;
+                if let Some(rx) = maybe_rx {
+                    let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                        Duration::from_millis(wait_ms),
+                        rx,
+                    ));
+                }
+                bridge_tab_state(window, browser_id)
+            }
+            "/v1/eval" => {
+                let script = body["script"]
+                    .as_str()
+                    .ok_or_else(|| (400, err("Missing script")))?
+                    .to_owned();
+                let use_popup = body["use_popup"].as_bool().unwrap_or(false);
+                let result_json = run_main_async(window, Duration::from_secs(15), move |tx| {
+                    let Some(t) = tab(&browser_id) else {
+                        let _ = tx.send(Err((404, err("Tab not found"))));
+                        return;
+                    };
+                    let core = match t.target_core(use_popup) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = tx.send(Err((500, err(e))));
+                            return;
+                        }
+                    };
+                    let _ = unsafe {
+                        core.ExecuteScript(
+                            &HSTRING::from(script),
+                            &ExecuteScriptCompletedHandler::create(Box::new(
+                                move |status, data| {
+                                    let out = status.map(|_| data).map_err(|e| (500, err(e)));
+                                    let _ = tx.send(out);
+                                    Ok(())
+                                },
+                            )),
+                        )
+                    };
+                })?;
+                Ok(json!({ "result_json": result_json }))
+            }
+            "/v1/screenshot" => {
+                let format = body["format"].as_str().unwrap_or("auto");
+                let use_popup = body["use_popup"].as_bool().unwrap_or(false);
+                let (bytes, mime_type) = match format {
+                    "png" => (
+                        capture_tab_preview(
+                            window,
+                            browser_id,
+                            use_popup,
+                            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        )?,
+                        "image/png",
+                    ),
+                    "jpeg" => (
+                        capture_tab_preview(
+                            window,
+                            browser_id,
+                            use_popup,
+                            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                        )?,
+                        "image/jpeg",
+                    ),
+                    "auto" => {
+                        let png = capture_tab_preview(
+                            window,
+                            browser_id.clone(),
+                            use_popup,
+                            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                        )?;
+                        if png.len() > AUTO_PNG_SOFT_LIMIT {
+                            match capture_tab_preview(
+                                window,
+                                browser_id,
+                                use_popup,
+                                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
+                            ) {
+                                Ok(jpeg) if jpeg.len() < png.len() => (jpeg, "image/jpeg"),
+                                _ => (png, "image/png"),
+                            }
+                        } else {
+                            (png, "image/png")
+                        }
+                    }
+                    _ => return Err((400, err("Unsupported screenshot format"))),
+                };
+                let len = bytes.len();
+                Ok(json!({
+                    "base64": encode_base64(&bytes),
+                    "mime_type": mime_type,
+                    "bytes": len,
+                }))
+            }
+            "/v1/close" => {
+                run_main_async(window, Duration::from_secs(5), move |tx| {
+                    remove(&browser_id);
+                    let _ = tx.send(Ok(()));
+                })?;
+                Ok(json!({ "closed": true }))
+            }
+            _ => Err((404, err("Unknown endpoint"))),
+        }
+    }
+
+    fn status_text(code: u16) -> &'static str {
+        match code {
+            200 => "OK",
+            400 => "Bad Request",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            413 => "Payload Too Large",
+            503 => "Service Unavailable",
+            504 => "Gateway Timeout",
+            _ => "Internal Server Error",
+        }
+    }
+
+    fn write_http_json(
+        stream: &mut TcpStream,
+        code: u16,
+        reason: &str,
+        body: &Value,
+    ) -> std::io::Result<()> {
+        let payload = body.to_string();
+        let header = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(header.as_bytes())?;
+        stream.write_all(payload.as_bytes())?;
+        stream.flush()
+    }
+
+    fn handle_bridge_connection(
+        mut stream: TcpStream,
+        window: &WebviewWindow,
+        expected_token: &str,
+    ) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+        let Ok(cloned) = stream.try_clone() else {
+            return;
+        };
+        let mut reader = BufReader::new(cloned);
+
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_path = parts.next().unwrap_or("");
+        let path = raw_path.split('?').next().unwrap_or(raw_path);
+
+        let mut headers = HashMap::new();
+        let mut total_header_bytes = request_line.len();
+        loop {
+            let mut line = String::new();
+            let n = match reader.read_line(&mut line) {
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            total_header_bytes += n;
+            if total_header_bytes > MAX_BRIDGE_HEADER_BYTES {
+                let _ = write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "Headers too large"}),
+                );
+                return;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+
+        if !verify_bearer_auth(headers.get("authorization").map(String::as_str), expected_token) {
+            let _ = write_http_json(
+                &mut stream,
+                403,
+                "Forbidden",
+                &json!({"ok": false, "error": "Forbidden"}),
+            );
+            return;
+        }
+
+        if method != "POST" {
+            let _ = write_http_json(
+                &mut stream,
+                405,
+                "Method Not Allowed",
+                &json!({"ok": false, "error": "Method Not Allowed"}),
+            );
+            return;
+        }
+
+        let content_length: usize = match headers.get("content-length") {
+            Some(v) => match v.parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "Invalid Content-Length"}),
+                    );
+                    return;
+                }
+            },
+            None => 0,
+        };
+        if content_length > MAX_BRIDGE_BODY_BYTES {
+            let _ = write_http_json(
+                &mut stream,
+                413,
+                "Payload Too Large",
+                &json!({"ok": false, "error": "Payload Too Large"}),
+            );
+            return;
+        }
+
+        let body_value: Value = if content_length == 0 {
+            json!({})
+        } else {
+            let mut buf = vec![0u8; content_length];
+            if reader.read_exact(&mut buf).is_err() {
+                let _ = write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "Incomplete request body"}),
+                );
+                return;
+            }
+            match serde_json::from_slice(&buf) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "Invalid JSON body"}),
+                    );
+                    return;
+                }
+            }
+        };
+
+        match dispatch_bridge_endpoint(window, path, &body_value) {
+            Ok(data) => {
+                let _ = write_http_json(&mut stream, 200, "OK", &data);
+            }
+            Err((code, message)) => {
+                let _ = write_http_json(
+                    &mut stream,
+                    code,
+                    status_text(code),
+                    &json!({"ok": false, "error": message}),
+                );
+            }
+        }
+    }
+
     type Reply = oneshot::Sender<Result<String, String>>;
     fn target(tab: Rc<Tab>, reply: Reply) -> ComResult<()> {
         unsafe {
@@ -532,6 +1366,7 @@ mod win {
         id: String,
         bounds: Bounds,
         url: Option<String>,
+        mode: BridgeMode,
         reply: Reply,
     }
     impl Create {
@@ -539,6 +1374,7 @@ mod win {
             let parent = self.window.hwnd().map_err(|_| E_FAIL)?;
             let host = OwnedHwnd::create(parent)?;
             let host_handle = host.handle();
+            let mode = self.mode;
             unsafe {
                 profile.env.clone().CreateCoreWebView2Controller(
                     host_handle,
@@ -560,6 +1396,7 @@ mod win {
                                 visible: Cell::new(false),
                                 loading: Cell::new(false),
                                 revision: Cell::new(0),
+                                nav_waiters: RefCell::default(),
                             });
                             install(&tab, &tab.main, false)?;
                             tab.layout()?;
@@ -567,18 +1404,34 @@ mod win {
                                 tab.main.0.CoreWebView2()?.Navigate(&HSTRING::from(url))?;
                             }
                             TABS.with_borrow_mut(|tabs| tabs.insert(tab.id.clone(), tab.clone()));
-                            target(tab, self.reply)
+                            match mode {
+                                BridgeMode::NativeCom => {
+                                    let _ = self.reply.send(Ok(tab.id.clone()));
+                                    Ok(())
+                                }
+                                BridgeMode::Cdp => target(tab, self.reply),
+                            }
                         },
                     )),
                 )
             }
         }
         fn start(self, id: String, dir: PathBuf, proxy: String) -> ComResult<()> {
+            let mode = self.mode;
             if let Some(existing) = tab(&self.id) {
-                if existing.profile.id != id || existing.profile.proxy != proxy {
+                if existing.profile.id != id
+                    || existing.profile.mode != mode
+                    || existing.profile.proxy != proxy
+                {
                     return Err(E_FAIL.into());
                 }
-                return target(existing, self.reply);
+                return match mode {
+                    BridgeMode::NativeCom => {
+                        let _ = self.reply.send(Ok(existing.id.clone()));
+                        Ok(())
+                    }
+                    BridgeMode::Cdp => target(existing, self.reply),
+                };
             }
             let shared = TABS.with_borrow(|tabs| {
                 tabs.values()
@@ -586,29 +1439,37 @@ mod win {
                     .map(|t| t.profile.clone())
             });
             if let Some(profile) = shared {
-                if profile.proxy != proxy {
+                if profile.mode != mode || profile.proxy != proxy {
                     return Err(E_FAIL.into());
                 }
                 return self.controller(profile);
             }
-            let mut args =
-                "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1".to_owned();
-            if !proxy.is_empty() {
-                // Direct socket paths (including WebSocket) may skip WebResourceRequested.
-                // Only the proxy endpoint needs a local resolution. It pins public DNS itself.
-                let endpoint = proxy
-                    .trim_start_matches("http://")
-                    .replace("localhost", "127.0.0.1");
-                args += &format!(
-                    r#" --host-resolver-rules="MAP {endpoint} {endpoint}, MAP * ~NOTFOUND""#
-                );
-                args += &format!(
-                    " --proxy-server=http://{endpoint} --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
-                );
-            }
+            let args = match mode {
+                BridgeMode::NativeCom => String::new(),
+                BridgeMode::Cdp => {
+                    let mut args =
+                        "--remote-debugging-port=0 --remote-debugging-address=127.0.0.1".to_owned();
+                    if !proxy.is_empty() {
+                        // Direct socket paths (including WebSocket) may skip WebResourceRequested.
+                        // Only the proxy endpoint needs a local resolution. It pins public DNS itself.
+                        let endpoint = proxy
+                            .trim_start_matches("http://")
+                            .replace("localhost", "127.0.0.1");
+                        args += &format!(
+                            r#" --host-resolver-rules="MAP {endpoint} {endpoint}, MAP * ~NOTFOUND""#
+                        );
+                        args += &format!(
+                            " --proxy-server=http://{endpoint} --disable-quic --force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+                        );
+                    }
+                    args
+                }
+            };
             unsafe {
                 let options = CoreWebView2EnvironmentOptions::default();
                 options.set_additional_browser_arguments(args);
+                options.set_allow_single_sign_on_using_os_primary_account(false);
+                options.set_are_browser_extensions_enabled(false);
                 options.set_enable_tracking_prevention(false);
                 let options: ICoreWebView2EnvironmentOptions = options.into();
                 CreateCoreWebView2EnvironmentWithOptions(
@@ -620,6 +1481,7 @@ mod win {
                             status?;
                             self.controller(Rc::new(Profile {
                                 id,
+                                mode,
                                 proxy,
                                 env: env.ok_or(E_FAIL)?,
                             }))
@@ -630,10 +1492,10 @@ mod win {
         }
     }
     fn owner(webview: &tauri::Webview) -> Result<WebviewWindow, String> {
-        use tauri::Manager;
         crate::browser_dock::owner_shell(webview.app_handle(), webview, "main")
     }
     #[tauri::command(rename_all = "snake_case")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn embedded_browser_ensure(
         webview: tauri::Webview,
         manager: tauri::State<'_, EmbeddedBrowserManager>,
@@ -643,6 +1505,7 @@ mod win {
         proxy_url: Option<String>,
         initial_url: Option<String>,
         bounds: Value,
+        bridge_mode: Option<String>,
     ) -> Result<Value, String> {
         let window = owner(&webview)?;
         let valid = |s: &str| {
@@ -651,10 +1514,26 @@ mod win {
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         };
+        let mode = match bridge_mode.as_deref() {
+            Some("native_com") => BridgeMode::NativeCom,
+            Some("cdp") => BridgeMode::Cdp,
+            None => {
+                if proxy_url.as_deref().is_some_and(|s| !s.is_empty()) {
+                    BridgeMode::Cdp
+                } else {
+                    BridgeMode::NativeCom
+                }
+            }
+            Some(_) => return Err(err("Invalid bridge mode")),
+        };
+        let proxy_valid = match mode {
+            BridgeMode::NativeCom => proxy_url.as_deref().is_none_or(|s| s.is_empty()),
+            BridgeMode::Cdp => proxy_url.as_deref().is_some_and(loopback),
+        };
         if !valid(&profile_id)
             || !valid(&browser_id)
             || user_data_dir != manager.root.join(&profile_id)
-            || proxy_url.as_deref().is_none_or(|s| !loopback(s))
+            || !proxy_valid
             || initial_url
                 .as_deref()
                 .is_some_and(|s| !public_url(s, false))
@@ -663,25 +1542,42 @@ mod win {
         }
         let bounds = Bounds::parse(&bounds)?;
         let _guard = manager.creating.lock().await;
+        let native_port = if mode == BridgeMode::NativeCom {
+            Some(manager.ensure_bridge(&window)?)
+        } else {
+            None
+        };
         let (reply, rx) = oneshot::channel();
         let create = Create {
             window: window.clone(),
             id: browser_id.clone(),
             bounds,
             url: initial_url,
+            mode,
             reply,
         };
         let files = [
             user_data_dir.join("EBWebView").join("DevToolsActivePort"),
             user_data_dir.join("DevToolsActivePort"),
         ];
+        let proxy_str = match mode {
+            BridgeMode::NativeCom => String::new(),
+            BridgeMode::Cdp => proxy_url.unwrap_or_default(),
+        };
         window
             .run_on_main_thread(move || {
-                let _ = create.start(profile_id, user_data_dir, proxy_url.unwrap_or_default());
+                let _ = create.start(profile_id, user_data_dir, proxy_str);
             })
             .map_err(err)?;
         let startup = async {
             let target_hint = rx.await.map_err(err)??;
+            if let Some(port_num) = native_port {
+                return Ok(json!({
+                    "bridge_mode": "native_com",
+                    "native_url": format!("http://127.0.0.1:{port_num}"),
+                    "target_hint": target_hint,
+                }));
+            }
             loop {
                 let active = files
                     .iter()
@@ -696,7 +1592,13 @@ mod win {
         };
         let result = tokio::time::timeout(Duration::from_secs(15), startup)
             .await
-            .unwrap_or_else(|_| Err(err("CDP startup timed out")));
+            .unwrap_or_else(|_| {
+                Err(err(if mode == BridgeMode::NativeCom {
+                    "WebView2 startup timed out"
+                } else {
+                    "CDP startup timed out"
+                }))
+            });
         if result.is_err() {
             let _ = window.run_on_main_thread(move || remove(&browser_id));
         }
@@ -812,8 +1714,352 @@ mod win {
             .run_on_main_thread(move || remove(&browser_id))
             .map_err(err)
     }
+
+    // ---- Opt-in ICoreWebView2CookieManager commands (strictly user-triggered) ----
+
+    #[derive(Default)]
+    struct DomainCookieCounts {
+        count: usize,
+        http_only_count: usize,
+        secure_count: usize,
+        session_count: usize,
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn embedded_browser_list_cookies(
+        webview: tauri::Webview,
+        browser_id: String,
+    ) -> Result<Value, String> {
+        let window = owner(&webview)?;
+        let (tx, rx) = oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let Some(t) = tab(&browser_id) else {
+                    let _ = tx.send(Err(err("Closed")));
+                    return;
+                };
+                let start = (|| -> ComResult<()> {
+                    unsafe {
+                        let core = t.main.0.CoreWebView2()?;
+                        let mgr = core.cast::<ICoreWebView2_2>()?.CookieManager()?;
+                        mgr.GetCookies(
+                            w!(""),
+                            &GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+                                let out = status.map_err(err).and_then(|_| {
+                                    let Some(list) = list else {
+                                        return Ok(json!({ "total_cookies": 0, "domains": [] }));
+                                    };
+                                    let mut count = 0u32;
+                                    list.Count(&mut count).map_err(err)?;
+                                    let mut by_domain: BTreeMap<String, DomainCookieCounts> =
+                                        BTreeMap::new();
+                                    let mut total = 0usize;
+                                    for i in 0..count {
+                                        let Ok(cookie) = list.GetValueAtIndex(i) else {
+                                            continue;
+                                        };
+                                        let mut dom = PWSTR::null();
+                                        if cookie.Domain(&mut dom).is_err() {
+                                            continue;
+                                        }
+                                        let domain = normalize_cookie_domain(&take_pwstr(dom));
+                                        if domain.is_empty() {
+                                            continue;
+                                        }
+                                        let mut http_only = BOOL::default();
+                                        let mut secure = BOOL::default();
+                                        let mut session = BOOL::default();
+                                        let _ = cookie.IsHttpOnly(&mut http_only);
+                                        let _ = cookie.IsSecure(&mut secure);
+                                        let _ = cookie.IsSession(&mut session);
+                                        let entry = by_domain.entry(domain).or_default();
+                                        entry.count += 1;
+                                        if http_only.as_bool() {
+                                            entry.http_only_count += 1;
+                                        }
+                                        if secure.as_bool() {
+                                            entry.secure_count += 1;
+                                        }
+                                        if session.as_bool() {
+                                            entry.session_count += 1;
+                                        }
+                                        total += 1;
+                                    }
+                                    let mut domains: Vec<Value> = by_domain
+                                        .into_iter()
+                                        .map(|(domain, c)| {
+                                            json!({
+                                                "domain": domain,
+                                                "count": c.count,
+                                                "http_only_count": c.http_only_count,
+                                                "secure_count": c.secure_count,
+                                                "session_count": c.session_count,
+                                            })
+                                        })
+                                        .collect();
+                                    domains.sort_by(|a, b| {
+                                        let ca = a["count"].as_u64().unwrap_or(0);
+                                        let cb = b["count"].as_u64().unwrap_or(0);
+                                        cb.cmp(&ca).then_with(|| {
+                                            a["domain"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .cmp(b["domain"].as_str().unwrap_or(""))
+                                        })
+                                    });
+                                    Ok(json!({
+                                        "total_cookies": total,
+                                        "domains": domains,
+                                    }))
+                                });
+                                let _ = tx.send(out);
+                                Ok(())
+                            })),
+                        )
+                    }
+                })();
+                if let Err(e) = start {
+                    // Handler wasn't invoked; channel drops if moved.
+                    let _ = e;
+                }
+            })
+            .map_err(err)?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| err("Listing cookies timed out"))?
+            .map_err(err)?
+    }
+
+    struct ImportCookie {
+        name: String,
+        value: String,
+        domain: String,
+        path: String,
+        expires: Option<f64>,
+        http_only: Option<bool>,
+        secure: Option<bool>,
+        same_site: Option<COREWEBVIEW2_COOKIE_SAME_SITE_KIND>,
+    }
+
+    fn parse_same_site(raw: Option<&str>) -> Option<COREWEBVIEW2_COOKIE_SAME_SITE_KIND> {
+        let lower = raw?.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "none" | "no_restriction" => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE),
+            "strict" => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_STRICT),
+            "lax" | "unspecified" => Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_LAX),
+            _ => None,
+        }
+    }
+
+    fn parse_import_cookie(item: &Value) -> Option<ImportCookie> {
+        let name = item["name"].as_str()?.trim();
+        if name.is_empty() || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let value = item["value"].as_str()?;
+        let domain_raw = item["domain"].as_str()?.trim();
+        let norm_domain = normalize_cookie_domain(domain_raw);
+        if norm_domain.is_empty()
+            || domain_raw
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b'/' || b == b':')
+        {
+            return None;
+        }
+        let domain = if domain_raw.starts_with('.') {
+            format!(".{norm_domain}")
+        } else {
+            norm_domain
+        };
+        let path_raw = item["path"].as_str().unwrap_or("/").trim();
+        let path = if path_raw.is_empty() || !path_raw.starts_with('/') {
+            "/".to_owned()
+        } else {
+            path_raw.to_owned()
+        };
+        let expires = item["expires"]
+            .as_f64()
+            .filter(|n| n.is_finite() && *n > 0.0);
+        let http_only = item["http_only"].as_bool();
+        let secure = item["secure"].as_bool();
+        let same_site = parse_same_site(item["same_site"].as_str());
+        Some(ImportCookie {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            domain,
+            path,
+            expires,
+            http_only,
+            secure,
+            same_site,
+        })
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn embedded_browser_import_cookies(
+        webview: tauri::Webview,
+        browser_id: String,
+        cookies: Value,
+    ) -> Result<Value, String> {
+        let list = cookies
+            .as_array()
+            .ok_or_else(|| err("Expected a JSON array of cookies"))?;
+        if list.len() > MAX_IMPORT_COOKIES {
+            return Err(err("Too many cookies in a single import"));
+        }
+        let mut parsed = Vec::with_capacity(list.len());
+        let mut initial_skipped = 0usize;
+        for item in list {
+            if let Some(c) = parse_import_cookie(item) {
+                parsed.push(c);
+            } else {
+                initial_skipped += 1;
+            }
+        }
+        let window = owner(&webview)?;
+        let (tx, rx) = oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let out = (|| -> Result<Value, String> {
+                    let t = tab(&browser_id).ok_or_else(|| err("Closed"))?;
+                    unsafe {
+                        let core = t.main.0.CoreWebView2().map_err(err)?;
+                        let mgr = core
+                            .cast::<ICoreWebView2_2>()
+                            .map_err(err)?
+                            .CookieManager()
+                            .map_err(err)?;
+                        let mut imported = 0usize;
+                        let mut skipped = initial_skipped;
+                        let mut domains = BTreeSet::new();
+                        for item in parsed {
+                            let created = mgr.CreateCookie(
+                                &HSTRING::from(&item.name),
+                                &HSTRING::from(&item.value),
+                                &HSTRING::from(&item.domain),
+                                &HSTRING::from(&item.path),
+                            );
+                            let Ok(cookie) = created else {
+                                skipped += 1;
+                                continue;
+                            };
+                            if let Some(exp) = item.expires {
+                                let _ = cookie.SetExpires(exp);
+                            }
+                            if let Some(ho) = item.http_only {
+                                let _ = cookie.SetIsHttpOnly(ho);
+                            }
+                            let is_same_site_none =
+                                item.same_site == Some(COREWEBVIEW2_COOKIE_SAME_SITE_KIND_NONE);
+                            if let Some(sec) = item.secure {
+                                let _ = cookie.SetIsSecure(sec || is_same_site_none);
+                            } else if is_same_site_none {
+                                let _ = cookie.SetIsSecure(true);
+                            }
+                            if let Some(ss) = item.same_site {
+                                let _ = cookie.SetSameSite(ss);
+                            }
+                            if mgr.AddOrUpdateCookie(&cookie).is_ok() {
+                                imported += 1;
+                                domains.insert(normalize_cookie_domain(&item.domain));
+                            } else {
+                                skipped += 1;
+                            }
+                        }
+                        Ok(json!({
+                            "imported": imported,
+                            "skipped": skipped,
+                            "domains": domains.into_iter().collect::<Vec<_>>(),
+                        }))
+                    }
+                })();
+                let _ = tx.send(out);
+            })
+            .map_err(err)?;
+        tokio::time::timeout(Duration::from_secs(15), rx)
+            .await
+            .map_err(|_| err("Importing cookies timed out"))?
+            .map_err(err)?
+    }
+
+    #[tauri::command(rename_all = "snake_case")]
+    pub async fn embedded_browser_clear_cookies(
+        webview: tauri::Webview,
+        browser_id: String,
+        domain: Option<String>,
+    ) -> Result<Value, String> {
+        let target_domain = domain
+            .as_deref()
+            .map(normalize_cookie_domain)
+            .filter(|s| !s.is_empty());
+        let window = owner(&webview)?;
+        let (tx, rx) = oneshot::channel();
+        window
+            .run_on_main_thread(move || {
+                let Some(t) = tab(&browser_id) else {
+                    let _ = tx.send(Err(err("Closed")));
+                    return;
+                };
+                let start = (|| -> ComResult<()> {
+                    unsafe {
+                        let core = t.main.0.CoreWebView2()?;
+                        let mgr = core.cast::<ICoreWebView2_2>()?.CookieManager()?;
+                        let mgr_cb = mgr.clone();
+                        mgr.GetCookies(
+                            w!(""),
+                            &GetCookiesCompletedHandler::create(Box::new(move |status, list| {
+                                let out = status.map_err(err).and_then(|_| {
+                                    let Some(list) = list else {
+                                        if target_domain.is_none() {
+                                            mgr_cb.DeleteAllCookies().map_err(err)?;
+                                        }
+                                        return Ok(json!({ "deleted": 0 }));
+                                    };
+                                    let mut count = 0u32;
+                                    list.Count(&mut count).map_err(err)?;
+                                    if let Some(ref filter) = target_domain {
+                                        let mut deleted = 0usize;
+                                        for i in 0..count {
+                                            let Ok(cookie) = list.GetValueAtIndex(i) else {
+                                                continue;
+                                            };
+                                            let mut dom = PWSTR::null();
+                                            if cookie.Domain(&mut dom).is_err() {
+                                                continue;
+                                            }
+                                            let dom_str = take_pwstr(dom);
+                                            if cookie_domain_matches(&dom_str, filter)
+                                                && mgr_cb.DeleteCookie(&cookie).is_ok()
+                                            {
+                                                deleted += 1;
+                                            }
+                                        }
+                                        Ok(json!({ "deleted": deleted }))
+                                    } else {
+                                        mgr_cb.DeleteAllCookies().map_err(err)?;
+                                        Ok(json!({ "deleted": count }))
+                                    }
+                                });
+                                let _ = tx.send(out);
+                                Ok(())
+                            })),
+                        )
+                    }
+                })();
+                if let Err(e) = start {
+                    let _ = e;
+                }
+            })
+            .map_err(err)?;
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .map_err(|_| err("Clearing cookies timed out"))?
+            .map_err(err)?
+    }
+
     pub fn watch_main(window: &WebviewWindow) {
-        window.on_window_event(|event| match event {
+        let cleanup_window = window.clone();
+        window.on_window_event(move |event| match event {
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 let tabs = TABS.with_borrow(|tabs| tabs.values().cloned().collect::<Vec<_>>());
                 for t in tabs {
@@ -828,7 +2074,12 @@ mod win {
                     }
                 }
             }
-            WindowEvent::Destroyed => drop(TABS.with_borrow_mut(std::mem::take)),
+            WindowEvent::Destroyed => {
+                drop(TABS.with_borrow_mut(std::mem::take));
+                if let Some(manager) = cleanup_window.try_state::<EmbeddedBrowserManager>() {
+                    manager.shutdown_bridge();
+                }
+            }
             _ => (),
         });
     }
@@ -885,6 +2136,65 @@ mod win {
             ] {
                 assert!(!public_url(bad, false))
             }
+        }
+        #[test]
+        fn native_com_bearer_token_auth() {
+            let token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            let good = format!("Bearer {token}");
+            assert!(verify_bearer_auth(Some(&good), token));
+            assert!(!verify_bearer_auth(None, token));
+            assert!(!verify_bearer_auth(Some(""), token));
+            assert!(!verify_bearer_auth(Some(token), token));
+            assert!(!verify_bearer_auth(Some(&format!("Basic {token}")), token));
+            assert!(!verify_bearer_auth(
+                Some(&format!("Bearer {}0", &token[..token.len() - 1])),
+                token
+            ));
+            assert!(!verify_bearer_auth(
+                Some(&format!("Bearer {token}extra")),
+                token
+            ));
+            assert!(!verify_bearer_auth(Some("Bearer "), ""));
+        }
+        #[test]
+        fn restricted_chromium_ports_filtered() {
+            for blocked in [0, 22, 25, 135, 2049, 5060, 6000, 6030, 6063, 6665, 6669, 10080] {
+                assert!(
+                    is_restricted_port(blocked),
+                    "expected port {blocked} to be restricted"
+                );
+            }
+            for allowed in [80, 443, 3000, 8080, 12345, 49152, 59999] {
+                assert!(
+                    !is_restricted_port(allowed),
+                    "expected port {allowed} to be allowed"
+                );
+            }
+            let (listener, bound) = bind_unrestricted_loopback().unwrap();
+            assert!(!is_restricted_port(bound));
+            drop(listener);
+        }
+        #[test]
+        fn cookie_domain_matching_semantics() {
+            assert!(cookie_domain_matches(".chatgpt.com", "chatgpt.com"));
+            assert!(cookie_domain_matches("chatgpt.com", ".ChatGPT.COM"));
+            assert!(cookie_domain_matches("auth.chatgpt.com", "chatgpt.com"));
+            assert!(cookie_domain_matches(".sub.chatgpt.com", ".chatgpt.com"));
+            assert!(!cookie_domain_matches("evilchatgpt.com", "chatgpt.com"));
+            assert!(!cookie_domain_matches("chatgpt.com.evil.org", "chatgpt.com"));
+            assert!(!cookie_domain_matches("", "chatgpt.com"));
+            assert!(!cookie_domain_matches("chatgpt.com", ""));
+        }
+        #[test]
+        fn base64_encoder_matches_rfc4648() {
+            assert_eq!(encode_base64(b""), "");
+            assert_eq!(encode_base64(b"f"), "Zg==");
+            assert_eq!(encode_base64(b"fo"), "Zm8=");
+            assert_eq!(encode_base64(b"foo"), "Zm9v");
+            assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+            assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+            assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+            assert_eq!(encode_base64(&[0x89, 0x50, 0x4e, 0x47]), "iVBORw==");
         }
     }
 }

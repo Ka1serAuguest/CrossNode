@@ -43,11 +43,17 @@ export const taskBrowserProcedures = {
     id, url: z.string().min(1).max(2000),
     profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
     profile_id: id.optional(),
+    mode: z.enum(['native_com', 'cdp']).optional(),
   }),
   'task_browsers.open': scope
     .extend({
       id,
-      native: z.object({ cdp_url: z.string().max(64), target_hint: id }).strict().optional(),
+      native: z
+        .union([
+          z.object({ bridge_mode: z.literal('native_com'), native_url: z.string().max(64), target_hint: id }).strict(),
+          z.object({ bridge_mode: z.literal('cdp').optional(), cdp_url: z.string().max(64), target_hint: id }).strict(),
+        ])
+        .optional(),
       service_id: id.optional(),
       profile_mode: z.enum(['named', 'project', 'ephemeral']).optional(),
       profile_id: id.optional(),
