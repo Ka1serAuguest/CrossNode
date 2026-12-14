@@ -93,7 +93,7 @@
 }
 
 .ctx-seg {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 2px;
   height: 100%;
   background: var(--graphite);
@@ -480,7 +480,7 @@
   color: var(--ink-3);
 }
 
-/* ---------- Sidebar footer: room until auto-compact and a compact action ---------- */
+/* ---------- Context footer and status popover ---------- */
 
 .ctx-footer {
   display: flex;
@@ -490,6 +490,36 @@
   margin-top: 4px;
   padding-top: 10px;
   border-top: 1px solid var(--line);
+}
+
+.dashboard-auto-compact {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.dashboard-auto-compact .dashboard-usage-row {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content max-content;
+  align-items: center;
+  column-gap: 10px;
+}
+
+.dashboard-auto-compact > summary {
+  cursor: pointer;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dashboard-auto-compact[open] > summary {
+  margin-bottom: 8px;
+}
+
+.ctx-footer-model {
+  flex: none;
+  color: var(--ink-3);
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .ctx-footer-text {

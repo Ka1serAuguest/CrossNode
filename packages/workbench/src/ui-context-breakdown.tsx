@@ -13,6 +13,7 @@ import {
   formatContextShare,
   messagePartLabel,
   orderContextBreakdownCategories,
+  type AutoCompactWindowOption,
   type ContextBreakdownModel,
   type ContextBreakdownSegment,
   type ContextMessageMixSegment,
@@ -40,9 +41,42 @@ export interface ContextBreakdownPanelProps {
   breakdown?: DashboardContextBreakdown | null;
   usedTokens?: number | null;
   windowTokens?: number | null;
+  autoCompact?: AutoCompactWindowOption | null;
   stale?: boolean;
   /** Rendered under the table, e.g. tokens until auto-compact and a compact action. */
   footer?: (model: ContextBreakdownModel) => ReactNode;
+}
+
+export function ContextFooter({
+  untilAutoCompact,
+  windowTokens,
+  modelWindowTokens,
+}: {
+  untilAutoCompact: number | null;
+  windowTokens: number | null;
+  modelWindowTokens: number | null;
+}) {
+  if (untilAutoCompact === null && !modelWindowTokens) return null;
+  const ratio = untilAutoCompact !== null && windowTokens ? untilAutoCompact / windowTokens : null;
+  const level =
+    ratio === null ? undefined : ratio < 0.05 ? 'full' : ratio < 0.15 ? 'high' : undefined;
+  return (
+    <div className="ctx-footer">
+      <span className="ctx-footer-text" data-level={level}>
+        {untilAutoCompact !== null
+          ? t(
+              `距自动压缩还剩 ${formatCompactTokens(untilAutoCompact)}`,
+              `${formatCompactTokens(untilAutoCompact)} until auto-compact`,
+            )
+          : null}
+      </span>
+      {modelWindowTokens ? (
+        <span className="ctx-footer-model">
+          {t(`模型窗口 ${formatCompactTokens(modelWindowTokens)}`, `${formatCompactTokens(modelWindowTokens)} model`)}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 type DetailGroup = {
@@ -63,6 +97,7 @@ export function ContextBreakdownPanel({
   breakdown = null,
   usedTokens = null,
   windowTokens = null,
+  autoCompact,
   stale = false,
   footer,
 }: ContextBreakdownPanelProps) {
@@ -71,8 +106,8 @@ export function ContextBreakdownPanel({
   const [openDetail, setOpenDetail] = useState<string | null>(null);
 
   const model = useMemo(
-    () => buildContextBreakdownModel({ breakdown, usedTokens, windowTokens }),
-    [breakdown, usedTokens, windowTokens],
+    () => buildContextBreakdownModel({ breakdown, usedTokens, windowTokens, autoCompact }),
+    [breakdown, usedTokens, windowTokens, autoCompact],
   );
   const {
     categories,
@@ -87,6 +122,13 @@ export function ContextBreakdownPanel({
     reserveCategories,
     deferredCategories,
   } = model;
+
+  const windowTitle = model.usingCustomThreshold && model.modelWindowTokens
+    ? t(
+        `按自动压缩阈值 ${formatCompactTokens(denominator, locale)} 计算 · 模型窗口 ${formatCompactTokens(model.modelWindowTokens, locale)}`,
+        `Capped at ${formatCompactTokens(denominator, locale)} for auto-compact · ${formatCompactTokens(model.modelWindowTokens, locale)} model`,
+      )
+    : undefined;
 
   // Largest first, like the bar reads left to right; reserve segments stay at the end.
   const byTokens = (a: { tokens: number }, b: { tokens: number }) => b.tokens - a.tokens;
@@ -254,14 +296,19 @@ export function ContextBreakdownPanel({
       <header
         className="ctx-head"
         title={
-          estimated
+          model.usingCustomThreshold
             ? t(
-                '分类由 Crossnode 估算，总量以 Provider 上报为准。',
-                'Categories are estimated by Crossnode; the total follows the provider report.',
+                '按自动压缩阈值估算剩余空间和缓冲区。',
+                'Free space and buffer are estimated from the auto-compact threshold.',
               )
-            : breakdown
-              ? t('分类由 Provider 原生上报。', 'Categories are reported natively by the provider.')
-              : undefined
+            : estimated
+              ? t(
+                  '分类由 Crossnode 估算，总量以 Provider 上报为准。',
+                  'Categories are estimated by Crossnode. The total follows the provider report.',
+                )
+              : breakdown
+                ? t('分类由 Provider 原生上报。', 'Categories are reported natively by the provider.')
+                : undefined
         }
       >
         {percent !== null ? (
@@ -271,7 +318,7 @@ export function ContextBreakdownPanel({
           </span>
         ) : null}
         {estimated ? <span className="ctx-basis">{t('估算', 'Estimated')}</span> : null}
-        <span className="ctx-used">
+        <span className="ctx-used" title={windowTitle}>
           {used === null
             ? t('用量未上报', 'Usage not reported')
             : `${formatCompactTokens(used, locale)}${denominator === null ? '' : ` / ${formatCompactTokens(denominator, locale)}`}`}
@@ -363,7 +410,13 @@ export function ContextBreakdownPanel({
           )}
         </p>
       )}
-      {footer?.(model)}
+      {footer ? footer(model) : model.usingCustomThreshold && (
+        <ContextFooter
+          untilAutoCompact={model.untilAutoCompact}
+          windowTokens={model.denominator}
+          modelWindowTokens={model.modelWindowTokens}
+        />
+      )}
     </div>
   );
 }

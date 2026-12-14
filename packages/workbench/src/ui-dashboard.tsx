@@ -13,14 +13,15 @@ import { useFeature } from './lib-caps.ts';
 import { MascotBadge } from './ui-dashboard-speed.tsx';
 import {
   dashboardQuotaScopeChanged,
-  formatCompactTokens,
-  formatDashboardNumber,
+  contextMeterValues,
+  resolveEffectiveContextWindow,
+  type AutoCompactWindowOption,
   mergeDashboardReading,
   staleDashboardReading,
-  validDashboardNumber,
   type DashboardReading,
 } from './lib-dashboard-reading.ts';
 import {
+  AutoCompactDetails,
   DashboardCacheSection,
   DashboardQuotaSection,
   DashboardSpeedSection,
@@ -36,6 +37,7 @@ export interface DashboardMember {
   sessionId?: string | null;
 }
 interface DashboardProps {
+  autoCompact?: AutoCompactWindowOption | null;
   projectId: string;
   contextRequest?: number;
   conversationId?: string;
@@ -81,40 +83,15 @@ export type ContextMeterSummary = {
 /** Pure context-meter projection aligned with DashboardSurface calculations and bilingual wording. */
 export function summarizeDashboardContext(
   data: DashboardReading | undefined,
-  opts?: { active?: boolean; loading?: boolean },
+  opts?: { active?: boolean; loading?: boolean; autoCompact?: AutoCompactWindowOption | null },
 ): ContextMeterSummary {
   const context = data?.context;
-  const contextKnown = context?.quality !== 'unavailable';
-  const reportedPercent =
-    contextKnown && validDashboardNumber(context?.used_percent) ? context.used_percent : null;
-  const derivedPercent =
-    contextKnown &&
-    reportedPercent === null &&
-    validDashboardNumber(context?.used_tokens) &&
-    validDashboardNumber(context?.window_tokens) &&
-    context.window_tokens > 0
-      ? Math.min(100, (context.used_tokens / context.window_tokens) * 100)
-      : null;
-  const percent = reportedPercent ?? derivedPercent;
-  const percentText = percent !== null ? `${formatDashboardNumber(percent)}%` : '—';
-  const usedText =
-    contextKnown && validDashboardNumber(context?.used_tokens)
-      ? formatCompactTokens(context.used_tokens)
-      : '—';
-  const capacityText = validDashboardNumber(context?.window_tokens)
-    ? formatCompactTokens(context.window_tokens)
-    : '—';
-  const tokenText =
-    (contextKnown && validDashboardNumber(context?.used_tokens)) ||
-    validDashboardNumber(context?.window_tokens)
-      ? `${usedText} / ${capacityText}`
-      : '';
+  const contextWindow = resolveEffectiveContextWindow(context?.window_tokens, opts?.autoCompact);
+  const { percent, percentText, tokenText, usedText, capacityText, hasValue } =
+    contextMeterValues(context, contextWindow);
   const level: ContextMeterSummary['level'] =
     percent === null ? 'unknown' : percent >= 90 ? 'full' : percent >= 70 ? 'warn' : 'ok';
   const stale = Boolean(context?.stale);
-  const hasValue = Boolean(
-    contextKnown && (percent !== null || validDashboardNumber(context?.used_tokens)),
-  );
   const initialContextPhase = data?.context_phase;
   const contextCompaction =
     !hasValue && (context?.reason === 'compacting' || context?.reason === 'compacted')
@@ -189,6 +166,7 @@ function DashboardSurface({
   members = [],
   defaultProfileId,
   contextRequest = 0,
+  autoCompact,
   provider,
   active = false,
 }: DashboardProps) {
@@ -415,6 +393,7 @@ function DashboardSurface({
 
   const now = Date.now();
   const derived = useDashboardDerived(data, {
+    autoCompact,
     provider,
     active,
     now,
@@ -455,7 +434,9 @@ function DashboardSurface({
   } = derived;
   // The ring is context usage; the prompt-cache hit rate lives in the expanded panel.
   const contextTitle = hasContextBarReading
-    ? [tr('上下文占用', 'Context usage'), contextTokenText, contextNote].filter(Boolean).join('\n')
+    ? [tr('上下文占用', 'Context usage'), contextTokenText, derived.contextWindowNote, contextNote]
+        .filter(Boolean)
+        .join('\n')
     : tr('上下文占用：完成一轮后显示', 'Context usage: shows after the first completed turn');
 
   const [springExpanding, setSpringExpanding] = useState(false);
@@ -827,6 +808,7 @@ function DashboardSurface({
           {() => (
             <div className="dashboard-usage-panel">
               <div className="dashboard-panel-body">
+                <AutoCompactDetails derived={derived} />
                 <DashboardCacheSection derived={derived} showEmpty />
                 {showQuota && (
                   <DashboardQuotaSection

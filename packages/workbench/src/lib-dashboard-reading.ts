@@ -556,7 +556,69 @@ export interface ContextMessageMixSegment {
   width: number;
 }
 
+export type AutoCompactWindowOption = {
+  mode: 'default' | 'off' | 'window';
+  window_tokens?: number | null;
+};
+
+export interface EffectiveContextWindow {
+  modelWindowTokens: number | null;
+  effectiveWindowTokens: number | null;
+  usingCustomThreshold: boolean;
+}
+
+// Keep in sync with AutoCompactController in coordinator/src/auto-compact.ts.
+export const HOST_AUTO_COMPACT_TRIGGER_RATIO = 0.95;
+
+export function resolveEffectiveContextWindow(
+  modelWindowTokens: number | null | undefined,
+  autoCompact?: AutoCompactWindowOption | null,
+): EffectiveContextWindow {
+  const modelWindow = finite(modelWindowTokens) && modelWindowTokens > 0
+    ? Math.round(modelWindowTokens)
+    : null;
+  const customThreshold =
+    autoCompact?.mode === 'window' && finite(autoCompact.window_tokens) && autoCompact.window_tokens >= 16_000
+      ? Math.round(autoCompact.window_tokens)
+      : null;
+  const usingCustomThreshold =
+    customThreshold !== null && (modelWindow === null || customThreshold < modelWindow);
+  return {
+    modelWindowTokens: modelWindow,
+    effectiveWindowTokens: usingCustomThreshold ? customThreshold : modelWindow,
+    usingCustomThreshold,
+  };
+}
+
+export function contextMeterValues(
+  context: DashboardReading['context'] | undefined,
+  { effectiveWindowTokens, usingCustomThreshold }: EffectiveContextWindow,
+) {
+  const known = context?.quality !== 'unavailable';
+  const used = known && finite(context?.used_tokens) ? context.used_tokens : null;
+  // Provider percentages refer to the native window only.
+  const reportedPercent = !usingCustomThreshold && known && finite(context?.used_percent)
+    ? context.used_percent
+    : null;
+  const derivedPercent = used !== null && effectiveWindowTokens && effectiveWindowTokens > 0
+    ? Math.min(100, (used / effectiveWindowTokens) * 100)
+    : null;
+  const percent = reportedPercent ?? derivedPercent;
+  const usedText = formatCompactTokens(used);
+  const capacityText = formatCompactTokens(effectiveWindowTokens);
+  return {
+    percent,
+    percentText: percent === null ? '—' : formatDashboardNumber(percent, usingCustomThreshold ? 0 : 1) + '%',
+    usedText,
+    capacityText,
+    tokenText: used !== null || effectiveWindowTokens !== null ? usedText + ' / ' + capacityText : '',
+    hasValue: percent !== null || used !== null,
+  };
+}
+
 export interface ContextBreakdownModel {
+  modelWindowTokens: number | null;
+  usingCustomThreshold: boolean;
   categories: DashboardContextCategory[];
   used: number | null;
   denominator: number | null;
@@ -572,7 +634,7 @@ export interface ContextBreakdownModel {
   reserveCategories: DashboardContextCategory[];
   /** Loaded on demand; listed but never counted against the window. */
   deferredCategories: DashboardContextCategory[];
-  /** Tokens left before auto-compact triggers, when the provider reports its buffer. */
+  /** Tokens left before auto-compact triggers, for a custom threshold or provider-reported buffer. */
   untilAutoCompact: number | null;
 }
 
@@ -581,10 +643,32 @@ export function buildContextBreakdownModel(input: {
   breakdown?: DashboardContextBreakdown | null;
   usedTokens?: number | null;
   windowTokens?: number | null;
+  autoCompact?: AutoCompactWindowOption | null;
 }): ContextBreakdownModel {
   const { breakdown = null, usedTokens = null, windowTokens = null } = input;
   const reported = breakdown?.categories ?? [];
-  const categories = orderContextBreakdownCategories(reported);
+  const { modelWindowTokens, effectiveWindowTokens, usingCustomThreshold } =
+    resolveEffectiveContextWindow(windowTokens, input.autoCompact);
+  const used = finite(usedTokens) ? Math.round(usedTokens) : null;
+  let customRemaining: number | null = null;
+  let rows = reported;
+  if (usingCustomThreshold && effectiveWindowTokens !== null) {
+    rows = reported.filter(({ kind }) => kind !== 'free' && kind !== 'buffer');
+    const usedTotal = used ?? rows.reduce(
+      (sum, { kind, tokens }) => kind === 'used' && finite(tokens) ? sum + tokens : sum,
+      0,
+    );
+    const triggerAt = Math.floor(effectiveWindowTokens * HOST_AUTO_COMPACT_TRIGGER_RATIO);
+    customRemaining = Math.max(0, triggerAt - usedTotal);
+    const bufferTokens = Math.max(0, effectiveWindowTokens - Math.max(triggerAt, usedTotal));
+    if (customRemaining > 0) {
+      rows.push({ id: 'free', tokens: customRemaining, kind: 'free', quality: 'estimated' });
+    }
+    if (bufferTokens > 0) {
+      rows.push({ id: 'autocompact_buffer', tokens: bufferTokens, kind: 'buffer', quality: 'estimated' });
+    }
+  }
+  const categories = orderContextBreakdownCategories(rows);
   const nonDeferredTotal = categories.reduce(
     (sum, category) =>
       category.kind === 'deferred'
@@ -592,10 +676,8 @@ export function buildContextBreakdownModel(input: {
         : sum + (validDashboardNumber(category.tokens) ? category.tokens : 0),
     0,
   );
-  const modelWindow =
-    validDashboardNumber(windowTokens) && windowTokens > 0 ? Math.round(windowTokens) : null;
-  const used = validDashboardNumber(usedTokens) ? Math.round(usedTokens) : null;
-  const denominator = modelWindow ?? (nonDeferredTotal > 0 ? Math.round(nonDeferredTotal) : null);
+  const denominator = effectiveWindowTokens ?? (nonDeferredTotal > 0 ? Math.round(nonDeferredTotal) : null);
+  const barDenominator = Math.max(denominator ?? 0, nonDeferredTotal);
   const percent =
     used !== null && denominator && denominator > 0
       ? Math.min(100, Math.round((used / denominator) * 100))
@@ -610,10 +692,7 @@ export function buildContextBreakdownModel(input: {
     )
     .map((category) => ({
       category,
-      width:
-        denominator && denominator > 0
-          ? Math.max(0, Math.min(100, (category.tokens / denominator) * 100))
-          : 0,
+      width: barDenominator > 0 ? (category.tokens / barDenominator) * 100 : 0,
     }));
 
   const allEstimated =
@@ -667,7 +746,7 @@ export function buildContextBreakdownModel(input: {
   const deferredCategories = categories.filter((category) => category.kind === 'deferred');
   const buffer = categories.find((category) => category.kind === 'buffer');
   const free = categories.find((category) => category.kind === 'free');
-  const untilAutoCompact =
+  const reportedRemaining =
     buffer && validDashboardNumber(buffer.tokens) && buffer.tokens > 0 && free && validDashboardNumber(free.tokens)
       ? Math.max(0, Math.round(free.tokens))
       : null;
@@ -685,6 +764,8 @@ export function buildContextBreakdownModel(input: {
     usedCategories,
     reserveCategories,
     deferredCategories,
-    untilAutoCompact,
+    modelWindowTokens,
+    usingCustomThreshold,
+    untilAutoCompact: customRemaining ?? reportedRemaining,
   };
 }

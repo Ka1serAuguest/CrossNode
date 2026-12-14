@@ -8,8 +8,7 @@ import {
 } from 'react';
 import { useFeature } from './lib-caps.ts';
 import { t as tr } from './lib-i18n.ts';
-import { formatCompactTokens } from './lib-dashboard-reading.ts';
-import { ContextBreakdownPanel } from './ui-context-breakdown.tsx';
+import { ContextBreakdownPanel, ContextFooter } from './ui-context-breakdown.tsx';
 import { useActiveDashboardSnapshot } from './lib-dashboard-share.ts';
 import { finite, useDashboardDerived } from './ui-dashboard-sections.tsx';
 import { Icon } from './ui-icons.tsx';
@@ -71,6 +70,7 @@ export function OverviewContextSection({
   });
   const derived = useDashboardDerived(data, {
     provider: host?.provider ?? undefined,
+    autoCompact: host?.autoCompact?.option ?? null,
     active: Boolean(host?.active),
     loading: !data,
     unscoped: !host?.conversationId && !host?.teamConversationId,
@@ -112,6 +112,9 @@ export function OverviewContextSection({
       <button
         type="button"
         className="overview-section-head overview-context-toggle"
+        title={derived.usingCustomThreshold
+          ? [contextTokenText, derived.contextWindowNote].filter(Boolean).join(' · ')
+          : undefined}
         aria-expanded={expanded}
         onClick={toggle}
       >
@@ -137,8 +140,15 @@ export function OverviewContextSection({
                 breakdown={context?.breakdown ?? null}
                 usedTokens={context?.used_tokens ?? null}
                 windowTokens={windowTokens}
+                autoCompact={host?.autoCompact?.option ?? null}
                 stale={contextStale}
-                footer={(model) => <ContextFooter untilAutoCompact={model.untilAutoCompact} windowTokens={windowTokens} />}
+                footer={(model) => (
+                  <ContextFooter
+                    untilAutoCompact={model.untilAutoCompact}
+                    windowTokens={derived.effectiveWindowTokens}
+                    modelWindowTokens={derived.usingCustomThreshold ? derived.modelWindowTokens : null}
+                  />
+                )}
               />
             ) : hasReading ? (
               <div
@@ -164,6 +174,7 @@ export function OverviewContextSection({
                     <i style={{ width: `${Math.max(0, Math.min(100, contextPercent))}%` }} />
                   </div>
                 ) : null}
+                {derived.contextWindowNote && <p className="overview-context-note">{derived.contextWindowNote}</p>}
               </div>
             ) : null}
             {contextNote || !hasReading ? (
@@ -175,25 +186,6 @@ export function OverviewContextSection({
         ) : null}
       </SmoothHeight>
     </section>
-  );
-}
-
-function ContextFooter({ untilAutoCompact, windowTokens }: { untilAutoCompact: number | null; windowTokens: number | null }) {
-  if (untilAutoCompact === null) return null;
-  const ratio = untilAutoCompact !== null && windowTokens ? untilAutoCompact / windowTokens : null;
-  const level =
-    ratio === null ? undefined : ratio < 0.05 ? 'full' : ratio < 0.15 ? 'high' : undefined;
-  return (
-    <div className="ctx-footer">
-      <span className="ctx-footer-text" data-level={level}>
-        {untilAutoCompact !== null
-          ? tr(
-              `距自动压缩还剩 ${formatCompactTokens(untilAutoCompact)}`,
-              `${formatCompactTokens(untilAutoCompact)} until auto-compact`,
-            )
-          : null}
-      </span>
-    </div>
   );
 }
 

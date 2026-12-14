@@ -11,6 +11,9 @@ import {
 import { antigravityCompactQuotaSegments } from './lib-antigravity-quota.ts';
 import { clawdMood, clawdRelativeSpeed, clawdStride, speedMascot } from './lib-clawd.ts';
 import {
+  contextMeterValues,
+  resolveEffectiveContextWindow,
+  type AutoCompactWindowOption,
   CONTEXT_PROVIDER_NAMES,
   formatCompactTokens,
   formatDashboardNumber,
@@ -68,6 +71,7 @@ export interface DashboardQuotaStatus {
 }
 
 export interface DashboardDerivedInput {
+  autoCompact?: AutoCompactWindowOption | null;
   /** Known conversation provider before the first snapshot arrives. */
   provider?: string;
   /** The conversation view knows whether the current turn is still active. */
@@ -98,6 +102,7 @@ export function useDashboardDerived(
 ) {
   const {
     provider,
+    autoCompact,
     active = false,
     now = Date.now(),
     stale = false,
@@ -116,32 +121,21 @@ export function useDashboardDerived(
   const isAntigravity = effectiveProvider === 'antigravity';
   const isCodex = effectiveProvider === 'codex';
 
-  const contextKnown = context?.quality !== 'unavailable';
-  const reportedPercent =
-    contextKnown && finite(context?.used_percent) ? context.used_percent : null;
-  const derivedPercent =
-    contextKnown &&
-    reportedPercent === null &&
-    finite(context?.used_tokens) &&
-    finite(context?.window_tokens) &&
-    context.window_tokens > 0
-      ? Math.min(100, (context.used_tokens / context.window_tokens) * 100)
-      : null;
-  const contextPercent = reportedPercent ?? derivedPercent;
-  const contextPercentText =
-    contextPercent !== null ? `${formatDashboardNumber(contextPercent)}%` : '—';
-  const contextUsedText =
-    contextKnown && finite(context?.used_tokens) ? formatCompactTokens(context.used_tokens) : '—';
-  const contextCapacityText = finite(context?.window_tokens)
-    ? formatCompactTokens(context.window_tokens)
-    : '—';
-  const contextTokenText =
-    (contextKnown && finite(context?.used_tokens)) || finite(context?.window_tokens)
-      ? `${contextUsedText} / ${contextCapacityText}`
-      : '';
+  const contextWindow = resolveEffectiveContextWindow(context?.window_tokens, autoCompact);
+  const {
+    percent: contextPercent,
+    percentText: contextPercentText,
+    tokenText: contextTokenText,
+    hasValue: contextHasValue,
+  } = contextMeterValues(context, contextWindow);
+  const modelCapacity = contextWindow.usingCustomThreshold && contextWindow.modelWindowTokens
+    ? formatCompactTokens(contextWindow.modelWindowTokens)
+    : null;
+  const contextWindowNote = modelCapacity
+    ? tr(`自动压缩阈值 · 模型窗口 ${modelCapacity}`, `Auto-compact threshold · ${modelCapacity} model`)
+    : null;
   const contextLevel = contextPercent === null ? 'unknown' : quotaLevel(contextPercent);
   const contextStale = stale || !!context?.stale;
-  const contextHasValue = contextKnown && (contextPercent !== null || finite(context?.used_tokens));
   const initialContextPhase = data?.context_phase;
   const contextCompaction =
     !contextHasValue && (context?.reason === 'compacting' || context?.reason === 'compacted')
@@ -349,6 +343,9 @@ export function useDashboardDerived(
     now,
     data,
     context,
+    ...contextWindow,
+    contextWindowNote,
+    autoCompact: autoCompact ?? null,
     speed,
     quota,
     model: effectiveModel,
@@ -403,6 +400,19 @@ export function useDashboardDerived(
 
 export type DashboardDerived = ReturnType<typeof useDashboardDerived>;
 
+/** Keep the status popover compact while making custom-window details available on demand. */
+export function AutoCompactDetails({ derived }: { derived: DashboardDerived }) {
+  if (!derived.usingCustomThreshold || derived.contextPercent === null) return null;
+  return (
+    <details className="dashboard-auto-compact">
+      <summary title={derived.contextWindowNote ?? undefined}>
+        {tr('上下文', 'Context')} {derived.contextPercentText} · {derived.contextTokenText}
+      </summary>
+      <DashboardContextSection derived={derived} />
+    </details>
+  );
+}
+
 export interface DashboardContextSectionProps {
   derived: DashboardDerived;
   variant?: 'popover' | 'sidebar';
@@ -430,6 +440,7 @@ export function DashboardContextSection({ derived, variant = 'popover' }: Dashbo
             breakdown={context?.breakdown ?? null}
             usedTokens={context?.used_tokens ?? null}
             windowTokens={context?.window_tokens ?? null}
+            autoCompact={derived.autoCompact}
             stale={contextStale}
           />
           {contextNote && <p className="dashboard-note">{contextNote}</p>}
@@ -459,6 +470,7 @@ export function DashboardContextSection({ derived, variant = 'popover' }: Dashbo
             </strong>
             <span className="dashboard-usage-row-meta">{contextTokenText}</span>
           </div>
+          {derived.contextWindowNote && <p className="dashboard-note">{derived.contextWindowNote}</p>}
           {contextNote && <p className="dashboard-note">{contextNote}</p>}
         </>
       )}

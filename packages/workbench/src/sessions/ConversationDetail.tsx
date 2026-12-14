@@ -5538,6 +5538,7 @@ export function ConversationDetail({
                 toolbarEnd={
                   <>
                     <SessionDashboard
+                      autoCompact={overviewAutoCompactOption}
                       projectId={project.id}
                       conversationId={c.id}
                       contextRequest={contextRequest}

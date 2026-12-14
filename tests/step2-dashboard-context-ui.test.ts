@@ -9,6 +9,8 @@ import {
   CONTEXT_PROVIDER_NAMES,
   contextCategoryDescription,
   contextCategoryLabel,
+  contextMeterValues,
+  resolveEffectiveContextWindow,
   formatCompactTokens,
   formatContextShare,
   initializingContextNote,
@@ -163,6 +165,101 @@ test('all 7 providers have display names, bilingual init notes, and calibrated c
     }
   } finally {
     setLocale('zh-CN');
+  }
+});
+
+const customWindow = { mode: 'window', window_tokens: 400_000 } as const;
+
+test('effective context window caps only valid thresholds below the native capacity', () => {
+  assert.deepEqual(resolveEffectiveContextWindow(1_000_000, customWindow), {
+    modelWindowTokens: 1_000_000, effectiveWindowTokens: 400_000, usingCustomThreshold: true,
+  });
+  for (const window_tokens of [200_000, 400_000]) {
+    assert.deepEqual(resolveEffectiveContextWindow(200_000, { mode: 'window', window_tokens }), {
+      modelWindowTokens: 200_000, effectiveWindowTokens: 200_000, usingCustomThreshold: false,
+    });
+  }
+  for (const option of [
+    null, { mode: 'default' }, { mode: 'off', window_tokens: 400_000 },
+    { mode: 'window', window_tokens: 15_999.9 }, { mode: 'window', window_tokens: NaN },
+  ] as const) {
+    assert.deepEqual(resolveEffectiveContextWindow(1_000_000, option), {
+      modelWindowTokens: 1_000_000, effectiveWindowTokens: 1_000_000, usingCustomThreshold: false,
+    });
+  }
+  for (const capacity of [null, 0, Infinity]) {
+    assert.deepEqual(resolveEffectiveContextWindow(capacity, customWindow), {
+      modelWindowTokens: null, effectiveWindowTokens: 400_000, usingCustomThreshold: true,
+    });
+  }
+  assert.equal(resolveEffectiveContextWindow(null, { mode: 'window', window_tokens: 16_000 }).effectiveWindowTokens, 16_000);
+});
+
+test('dashboard meter replaces the native percentage only for an effective custom cap', () => {
+  const context = {
+    ...makeSnapshot().context, used_tokens: 253_000, window_tokens: 1_000_000, used_percent: 25.3,
+  };
+  const cap = resolveEffectiveContextWindow(context.window_tokens, customWindow);
+  const meter = contextMeterValues(context, cap);
+  assert.equal(meter.percent, (253_000 / 400_000) * 100);
+  assert.equal(meter.percentText, '63%');
+  assert.equal(meter.tokenText, '253K / 400K');
+  assert.equal(contextMeterValues({ ...context, used_tokens: null }, cap).percent, null);
+  assert.equal(contextMeterValues({ ...context, quality: 'unavailable' }, cap).percent, null);
+  const native = resolveEffectiveContextWindow(context.window_tokens, null);
+  assert.equal(contextMeterValues({ ...context, used_percent: 26 }, native).percent, 26);
+  assert.equal(contextMeterValues(context, native).tokenText, '253K / 1M');
+});
+
+function customBreakdown(usedTokens: number | null, messages = usedTokens ?? 253_000) {
+  return buildContextBreakdownModel({
+    usedTokens, windowTokens: 1_000_000, autoCompact: customWindow,
+    breakdown: {
+      basis: 'native',
+      categories: [
+        { id: 'messages', kind: 'used', quality: 'reported', tokens: messages },
+        { id: 'free', kind: 'free', quality: 'reported', tokens: 697_000 },
+        { id: 'autocompact_buffer', kind: 'buffer', quality: 'reported', tokens: 50_000 },
+        { id: 'deferred_mcp_tools', kind: 'deferred', quality: 'reported', tokens: 80_000 },
+      ],
+    },
+  });
+}
+
+test('custom breakdown replaces native reserves and excludes deferred tools from the trigger', () => {
+  const model = customBreakdown(253_000);
+  assert.equal(model.denominator, 400_000);
+  assert.equal(model.percent, 63);
+  assert.equal(model.usingCustomThreshold, true);
+  assert.equal(model.modelWindowTokens, 1_000_000);
+  assert.equal(model.untilAutoCompact, 127_000);
+  assert.deepEqual(model.reserveCategories, [
+    { id: 'autocompact_buffer', kind: 'buffer', quality: 'estimated', tokens: 20_000 },
+    { id: 'free', kind: 'free', quality: 'estimated', tokens: 127_000 },
+  ]);
+  assert.equal(model.deferredCategories.length, 1);
+  assert.equal(customBreakdown(null).untilAutoCompact, 127_000);
+  assert.equal(customBreakdown(null).percent, null);
+  assert.equal(customBreakdown(253_000, 252_000).untilAutoCompact, 127_000);
+  assert.equal(buildContextBreakdownModel({
+    autoCompact: { mode: 'window', window_tokens: 16_001 }, usedTokens: 1,
+  }).untilAutoCompact, 15_199);
+});
+
+test('custom breakdown reaches zero at the trigger and stays within the bar past capacity', () => {
+  for (const used of [253_000, 380_000, 390_000, 400_000, 450_000]) {
+    const model = customBreakdown(used);
+    const width = model.segments.reduce((total, segment) => total + segment.width, 0);
+    assert.ok(Math.abs(width - 100) < 0.001);
+    if (used < 380_000) continue;
+    assert.equal(model.untilAutoCompact, 0);
+    assert.equal(model.reserveCategories.some(row => row.kind === 'free'), false);
+    if (used >= 400_000) {
+      assert.equal(model.percent, 100);
+      assert.equal(model.reserveCategories.length, 0);
+    } else {
+      assert.equal(model.reserveCategories[0]?.tokens, 400_000 - used);
+    }
   }
 });
 
