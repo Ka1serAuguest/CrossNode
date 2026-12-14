@@ -520,6 +520,8 @@ type KnownResults = {
     ui_font_family: string | null;
     mono_font_family: string | null;
   };
+  'system.minimax_plan_quota.get': import('../../agent-host/src/quota-minimax.ts').MiniMaxPlanStatus;
+  'system.minimax_plan_quota.set': import('../../agent-host/src/quota-minimax.ts').MiniMaxPlanStatus;
   'system.fonts.list': {
     fonts: string[];
     source: 'macos' | 'windows' | 'linux' | 'unavailable';

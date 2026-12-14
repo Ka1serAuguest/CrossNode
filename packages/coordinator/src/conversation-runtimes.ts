@@ -3855,8 +3855,10 @@ export class ConversationRuntimes {
       const closed = new Promise<void>((resolve) => execution.child.once('close', () => resolve()));
       try {
         const boot = await runtimeBootIdentity();
+        if (!boot)
+          fail('RUNTIME_BOOT_IDENTITY_UNAVAILABLE', 'Could not observe local host boot identity to record the owned runtime process.');
         const supervisor = execution.child.pid ? await startedSupervisor(recoveryInput, execution.child.pid) : null;
-        if (!boot || !supervisor || supervisor.pid !== execution.child.pid ||
+        if (!supervisor || supervisor.pid !== execution.child.pid ||
             !samePath(supervisor.executable, localAgentSupervisorPath()) || execution.child.exitCode !== null)
           throw new Error('Could not record the owned runtime process.');
         const owner: LocalRuntimeOwner = { version: 1, directory: entry.directory, provider: entry.provider,

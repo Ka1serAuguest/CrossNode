@@ -64,22 +64,24 @@ test('Depth-scoped Swarm tool filtering & legacy ToolScope backward compatibilit
   const legacyTools = filterAgentToolNames(legacy);
   assert.equal(legacyTools.some((t) => t.startsWith('swarm_')), false);
 
-  // Coordinator (depth 0) gets all 12 swarm_* tools even when permission_mode is read_only
+  // Coordinator (depth 0) gets all 13 swarm_* tools even when permission_mode is read_only
   const coordScope = parseToolScope(
     baseScope({ permission_mode: 'read_only', modes: ['read'], swarm_role: 'coordinator', swarm_depth: 0 }),
   );
   assert.ok(coordScope);
   const coordSwarm = filterAgentToolNames(coordScope).filter((t) => t.startsWith('swarm_'));
-  assert.equal(coordSwarm.length, 12);
+  const workerTools = ['swarm_status', 'swarm_post', 'swarm_read_board', 'swarm_inspect_evidence',
+    'swarm_models', 'swarm_spawn', 'swarm_switch_model', 'swarm_cancel_turn', 'swarm_kill', 'swarm_schedule'];
+  assert.deepEqual(coordSwarm.sort(), [...workerTools, 'swarm_overview_update', 'swarm_land_plan', 'swarm_land_execute'].sort());
   assert.ok(coordSwarm.includes('swarm_overview_update'));
   assert.ok(coordSwarm.includes('swarm_land_plan'));
   assert.ok(coordSwarm.includes('swarm_spawn'));
 
-  // Worker depth 1 gets 9 tools (no overview/landing)
+  // Worker depth 1 gets 10 tools (no overview/landing)
   const w1Scope = parseToolScope(baseScope({ swarm_role: 'worker', swarm_depth: 1 }));
   assert.ok(w1Scope);
   const w1Swarm = filterAgentToolNames(w1Scope).filter((t) => t.startsWith('swarm_'));
-  assert.equal(w1Swarm.length, 9);
+  assert.deepEqual(w1Swarm.sort(), workerTools.sort());
   assert.ok(w1Swarm.includes('swarm_spawn'));
   assert.equal(w1Swarm.includes('swarm_overview_update'), false);
   assert.equal(w1Swarm.includes('swarm_land_plan'), false);
@@ -337,7 +339,10 @@ test('Antigravity Swarm PreToolUse hook blocks subagents/workflows/ask_question 
   assert.equal(coordMcpLessSubagent.exitCode, 0);
   assert.equal(coordMcpLessSubagent.decision, 'deny', 'Coordinator still blocks MCP-less built-in subagents');
 
-  for (const blocked of ['define_subagent', 'send_message', 'manage_subagents', 'run_workflow', 'schedule', 'swarm']) {
+  const reply = await invokeHook(coordHook.hookScript, 'send_message', {});
+  assert.equal(reply.exitCode, 0);
+  assert.equal(reply.decision, 'allow');
+  for (const blocked of ['define_subagent', 'manage_subagents', 'run_workflow', 'schedule', 'swarm']) {
     const res = await invokeHook(coordHook.hookScript, blocked, {});
     assert.equal(res.exitCode, 0);
     assert.equal(res.decision, 'deny', `Coordinator must still block conflicting orchestration tool ${blocked}`);

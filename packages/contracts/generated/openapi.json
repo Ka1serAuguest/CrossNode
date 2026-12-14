@@ -977,6 +977,12 @@
                     "$ref": "#/components/schemas/system.preferences.set"
                   },
                   {
+                    "$ref": "#/components/schemas/system.minimax_plan_quota.get"
+                  },
+                  {
+                    "$ref": "#/components/schemas/system.minimax_plan_quota.set"
+                  },
+                  {
                     "$ref": "#/components/schemas/system.fonts.list"
                   },
                   {
@@ -21179,6 +21185,85 @@
           }
         }
       },
+      "system.minimax_plan_quota.get": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "system.minimax_plan_quota.get"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+          }
+        }
+      },
+      "system.minimax_plan_quota.set": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "system.minimax_plan_quota.set"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "site": {
+                "type": "string",
+                "enum": [
+                  "cn",
+                  "io"
+                ]
+              },
+              "key": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "pattern": "^[^\\r\\n]*$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "key"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
       "system.fonts.list": {
         "type": "object",
         "required": [
@@ -29971,6 +30056,8 @@
     "system.update.status",
     "system.preferences.get",
     "system.preferences.set",
+    "system.minimax_plan_quota.get",
+    "system.minimax_plan_quota.set",
     "system.fonts.list",
     "events.state",
     "system.diagnostics",

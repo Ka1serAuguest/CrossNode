@@ -256,6 +256,11 @@ export const procedures = {
         value.mono_font_family !== undefined,
       { message: 'Provide a preference to update.' },
     ),
+  'system.minimax_plan_quota.get': z.object({}).strict(),
+  'system.minimax_plan_quota.set': z.object({
+    site: z.enum(['cn', 'io']).optional(),
+    key: z.string().max(4096).regex(/^[^\r\n]*$/).nullable(),
+  }).strict().refine(p => !p.key?.trim() || !!p.site, { message: 'Select the M Plan region.' }),
   'system.fonts.list': z.object({ refresh: z.boolean().optional() }).strict(),
   'events.state': z
     .object({

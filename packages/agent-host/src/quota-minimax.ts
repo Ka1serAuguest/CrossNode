@@ -1,16 +1,78 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { DashboardQuota } from '../../contracts/src/dashboard.ts';
 import { unavailableQuota, type QuotaReaderResult } from './quota-reader-contract.ts';
 
-type Plan = { site: 'cn' | 'io'; key: string };
+export type MiniMaxPlanSite = 'cn' | 'io';
+type Plan = { site: MiniMaxPlanSite; key: string };
+export type MiniMaxPlanStatus =
+  | { configured: false; source: 'none' }
+  | { configured: true; source: 'env' | 'file'; site: MiniMaxPlanSite; masked: string };
 
-// Keep subscription keys separate from the API/OAuth credentials used by mcode.
-// The two sites have independent credentials. Never retry a key on the other site.
-export function minimaxPlan(env: NodeJS.ProcessEnv = process.env): Plan | undefined {
-  const domestic = env.CROSSNODE_MINIMAX_CN_QUOTA_KEY?.trim();
-  const global = env.CROSSNODE_MINIMAX_QUOTA_KEY?.trim();
-  if (domestic) return { site: 'cn', key: domestic };
-  if (global) return { site: 'io', key: global };
+export function minimaxPlanFilePath(homeDir = os.homedir()): string {
+  return path.join(homeDir, '.crossnode', 'minimax-quota.json');
+}
+
+function validPlan(value: unknown): value is Plan {
+  return record(value) && (value.site === 'cn' || value.site === 'io') &&
+    typeof value.key === 'string' && !!value.key.trim() && !/[\r\n]/.test(value.key);
+}
+
+function planFile(filePath: string) {
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error('Expected a regular M Plan file, not a symlink or directory.');
+  return stat;
+}
+
+// Keep subscription keys separate from mcode credentials and never try a key on the other site.
+function resolvePlan(env?: NodeJS.ProcessEnv, filePath?: string) {
+  const vars = env ?? process.env;
+  const domestic = vars.CROSSNODE_MINIMAX_CN_QUOTA_KEY?.trim();
+  const global = vars.CROSSNODE_MINIMAX_QUOTA_KEY?.trim();
+  if (domestic) return { source: 'env', plan: { site: 'cn', key: domestic } } as const;
+  if (global) return { source: 'env', plan: { site: 'io', key: global } } as const;
+  if (env !== undefined && filePath === undefined) return;
+  try {
+    const file = filePath ?? minimaxPlanFilePath();
+    const stat = planFile(file);
+    if (!stat || stat.size > 4096) return;
+    const value: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (validPlan(value)) return { source: 'file', plan: { site: value.site, key: value.key.trim() } } as const;
+  } catch { /* Missing or invalid local settings leave quota unconfigured. */ }
+}
+
+export function minimaxPlan(env?: NodeJS.ProcessEnv, filePath?: string): Plan | undefined {
+  return resolvePlan(env, filePath)?.plan;
+}
+
+export function readMinimaxPlanStatus(env?: NodeJS.ProcessEnv, filePath?: string): MiniMaxPlanStatus {
+  const resolved = resolvePlan(env, filePath);
+  if (!resolved) return { configured: false, source: 'none' };
+  const { source, plan: { site, key } } = resolved;
+  const masked = key.length > 8 ? key.slice(0, 4) + '…' + key.slice(-4) : '••••';
+  return { configured: true, source, site, masked };
+}
+
+export function writeMinimaxPlanKey(site: MiniMaxPlanSite, key: string, filePath = minimaxPlanFilePath()) {
+  if (!validPlan({ site, key })) throw new Error('Invalid M Plan region or key.');
+  const data = JSON.stringify({ site, key: key.trim() });
+  if (Buffer.byteLength(data) > 4096) throw new Error('M Plan key is too long.');
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  planFile(filePath);
+  const temp = filePath + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(temp, data, { mode: 0o600, flag: 'wx' });
+    fs.renameSync(temp, filePath);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+export function clearMinimaxPlanKey(filePath = minimaxPlanFilePath()) {
+  if (planFile(filePath)) fs.unlinkSync(filePath);
 }
 
 export function minimaxPlanIdentity(plan: Plan | undefined): string {

@@ -1,11 +1,70 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { minimaxPlan, minimaxPlanIdentity, readMiniMaxQuota, parseMiniMaxWindows } from '../packages/agent-host/src/quota-minimax.ts';
+import * as fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { procedures } from '../packages/coordinator/src/contracts.ts';
+import {
+  clearMinimaxPlanKey, minimaxPlan, minimaxPlanFilePath, minimaxPlanIdentity, parseMiniMaxWindows,
+  readMiniMaxQuota, readMinimaxPlanStatus, writeMinimaxPlanKey,
+} from '../packages/agent-host/src/quota-minimax.ts';
 import { quotaReaderResultSchema } from '../packages/agent-host/src/quota-reader-contract.ts';
 import { dshQuotaTarget, parseCommandCodeQuota } from '../packages/agent-host/src/quota-dsh.ts';
 import { minimaxWeeklyFirst, quotaCompactSegments, quotaDisplayViews } from '../packages/workbench/src/lib-quota-presentation.ts';
 import { shouldShowQuotaSection } from '../packages/workbench/src/lib-dashboard-reading.ts';
 import { agentEnvironment } from '../packages/agent-host/src/runtime-settings.ts';
+
+test('local M Plan settings update immediately, mask keys, prefer environment and clear cleanly', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'minimax-plan-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = minimaxPlanFilePath(home);
+  assert.equal(file, path.join(home, '.crossnode', 'minimax-quota.json'));
+  const env = { CROSSNODE_MINIMAX_QUOTA_KEY: 'global', CROSSNODE_MINIMAX_CN_QUOTA_KEY: 'china' };
+  const key = 'sk-cn-private-7890';
+  writeMinimaxPlanKey('cn', key, file);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(minimaxPlan({}, file), { site: 'cn', key });
+  assert.deepEqual(readMinimaxPlanStatus({}, file), { configured: true, source: 'file', site: 'cn', masked: 'sk-c…7890' });
+  assert.deepEqual(minimaxPlan(env, file), { site: 'cn', key: 'china' });
+  assert.deepEqual(readMinimaxPlanStatus({ CROSSNODE_MINIMAX_QUOTA_KEY: 'global' }, file),
+    { configured: true, source: 'env', site: 'io', masked: '••••' });
+  writeMinimaxPlanKey('io', 'replacement', file);
+  assert.deepEqual(minimaxPlan({}, file), { site: 'io', key: 'replacement' });
+  for (const invalid of ['', '  ', 'key\nvalue', 'a'.repeat(4096)]) {
+    assert.throws(() => writeMinimaxPlanKey('cn', invalid, file));
+    assert.equal(minimaxPlan({}, file)?.key, 'replacement');
+  }
+  clearMinimaxPlanKey(file);
+  clearMinimaxPlanKey(file);
+  assert.deepEqual(readMinimaxPlanStatus({}, file), { configured: false, source: 'none' });
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), []);
+});
+
+test('local M Plan rejects invalid files and refuses to read, overwrite or clear a symlink', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'minimax-link-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const file = path.join(home, 'plan.json');
+  for (const value of [{ site: 'other', key: 'key' }, { site: 'io', key: 'x\r' },
+    { site: 'cn', key: ' ' }, { site: 'cn', key: 'a'.repeat(4096) }]) {
+    fs.writeFileSync(file, JSON.stringify(value));
+    assert.equal(minimaxPlan({}, file), undefined);
+  }
+  writeMinimaxPlanKey('cn', 'original', file);
+  const link = path.join(home, 'link.json');
+  fs.symlinkSync(file, link, 'file');
+  assert.equal(minimaxPlan({}, link), undefined);
+  assert.throws(() => writeMinimaxPlanKey('io', 'replacement', link), /symlink/);
+  assert.throws(() => clearMinimaxPlanKey(link), /symlink/);
+  assert.equal(minimaxPlan({}, file)?.key, 'original');
+});
+
+test('M Plan RPC requires a site for saves and permits clearing without a site', () => {
+  const schema = procedures['system.minimax_plan_quota.set'];
+  assert.equal(schema.safeParse({ key: 'private' }).success, false);
+  assert.equal(schema.safeParse({ site: 'io', key: 'private' }).success, true);
+  assert.equal(schema.safeParse({ key: null }).success, true);
+  assert.equal(schema.safeParse({ site: 'cn', key: 'a\nb' }).success, false);
+});
 
 const now = Date.parse('2026-12-12T08:00:00Z');
 const general = {

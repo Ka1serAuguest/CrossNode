@@ -178,6 +178,16 @@ function configProblems(d: Draft): string[] {
   if (keys.length > 64) out.push(agentT("环境变量引用最多 64 个", "At most 64 environment variable references"));
   for (const key of keys) {
     const upper = key.toUpperCase();
+    const envName = upper.split('=', 1)[0].trim();
+    if (envName === 'CROSSNODE_MINIMAX_CN_QUOTA_KEY' || envName === 'CROSSNODE_MINIMAX_QUOTA_KEY') {
+      out.push(agentT('M Plan 余量密钥不是档案环境变量引用。请在此移除该项，在下方“配置 M Plan 余量”中保存密钥，或设置系统环境变量。',
+        'This M Plan key is not a profile environment reference. Remove it here and save the key under “Set up M Plan quota” below or set it as an OS environment variable.'));
+      break;
+    }
+    if (key.includes('=')) {
+      out.push(agentT('环境变量引用只填变量名，请移除 =值。', 'Environment references take variable names only. Remove =value.'));
+      break;
+    }
     if (
       !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(key) ||
       /^(LD_|DYLD_|CROSSNODE_)/.test(upper) ||

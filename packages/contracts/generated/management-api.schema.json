@@ -253,6 +253,8 @@
           "system.update.status",
           "system.preferences.get",
           "system.preferences.set",
+          "system.minimax_plan_quota.get",
+          "system.minimax_plan_quota.set",
           "system.fonts.list",
           "events.state",
           "system.diagnostics",
@@ -14890,6 +14892,41 @@
           ]
         }
       },
+      "additionalProperties": false
+    },
+    "system.minimax_plan_quota.get": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "system.minimax_plan_quota.set": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "site": {
+          "type": "string",
+          "enum": [
+            "cn",
+            "io"
+          ]
+        },
+        "key": {
+          "anyOf": [
+            {
+              "type": "string",
+              "maxLength": 4096,
+              "pattern": "^[^\\r\\n]*$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "key"
+      ],
       "additionalProperties": false
     },
     "system.fonts.list": {

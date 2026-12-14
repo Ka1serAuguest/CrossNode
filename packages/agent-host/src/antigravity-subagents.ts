@@ -335,10 +335,10 @@ function hookAllowlist(allowedMcpServers: readonly string[], options: HookOption
   const swarmUnattended = options.swarm?.unattended === true;
   const builtins = [
     ...SAFE_ANTIGRAVITY_BUILTINS.filter(tool => {
-      if (swarmWorker && tool === 'invoke_subagent') {
+      if (swarmWorker && (tool === 'invoke_subagent' || tool === 'send_message')) {
         return false;
       }
-      if (swarmEnforced && (tool === 'define_subagent' || tool === 'send_message' || tool === 'manage_subagents')) {
+      if (swarmEnforced && (tool === 'define_subagent' || tool === 'manage_subagents')) {
         return false;
       }
       if (swarmUnattended && tool === 'ask_question') {
@@ -490,7 +490,7 @@ export async function prepareAntigravityCrossnodeHook(
     `const SWARM_ENFORCED = ${JSON.stringify(swarmEnforced)};`,
     `const SWARM_WORKER = ${JSON.stringify(swarmWorker)};`,
     `const SWARM_UNATTENDED = ${JSON.stringify(swarmUnattended)};`,
-    `const SWARM_DENIED_TOOLS = new Set(['define_subagent', 'send_message', 'manage_subagents', 'run_workflow', 'schedule', 'swarm']);`,
+    `const SWARM_DENIED_TOOLS = new Set(['define_subagent', ...(SWARM_WORKER ? ['send_message'] : []), 'manage_subagents', 'run_workflow', 'schedule', 'swarm']);`,
     `const POLICY_FILE = ${JSON.stringify(policyFile)};`,
     `const TOOL_REDIRECT_REASONS = ${JSON.stringify(buildEmbeddedRedirectReasonMap())};`,
     `const DENY_DEFAULT = 'Native local tools are disabled in Crossnode; use Crossnode MCP tools instead.';`,

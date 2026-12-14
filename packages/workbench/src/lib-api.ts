@@ -146,6 +146,7 @@ export interface Intent {
 const INTENTS_KEY = 'crossnode.intents.v1';
 /** Credentials and large binary payloads never go to localStorage. */
 const SECRET_METHODS = new Set<Procedure>([
+  'system.minimax_plan_quota.set',
   'nodes.connect',
   'nodes.onboarding.start',
   // Node share bundles may carry an encrypted SSH password, passphrase, or private credentials.

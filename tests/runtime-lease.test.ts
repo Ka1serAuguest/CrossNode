@@ -1,9 +1,47 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
+import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { acquireRuntimeLease, releaseRuntimeLease, type RuntimeBootIdentity } from '../packages/agent-host/src/runtime-lease.ts';
+
+test('Windows retries failed boot probes, falls back for broken helpers and caches success',
+  { skip: process.platform !== 'win32' }, async () => {
+    const helper = `
+      export const hasWindowsSysHelper = () => true;
+      let attempts = 0;
+      export async function sysHelperBootInfo() {
+        if (++attempts === 2) return { boot: 'invalid' };
+        throw Error('cold start');
+      }`;
+    const shell = `
+      let calls = 0;
+      export function execFile(command, args, options, callback) {
+        calls++;
+        if (calls === 1 || calls > 3) return callback(Error('unavailable'));
+        callback(null, { stdout: JSON.stringify({
+          machine: '0123456789abcdef', boot: '2025-01-0' + calls + 'T00:00:00Z'
+        }) });
+      }`;
+    const hooks = registerHooks({
+      resolve(specifier, context, next) {
+        const mock = specifier.endsWith('/windows-syshelper.ts') ? helper : specifier === 'node:child_process' ? shell : null;
+        return mock ? { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(mock) } : next(specifier, context);
+      },
+    });
+    try {
+      const load = (id: number) => import('../packages/agent-host/src/runtime-lease.ts?probe=' + id);
+      const first = await load(1);
+      assert.deepEqual(await Promise.all([first.runtimeBootIdentity(), first.runtimeBootIdentity()]), [null, null]);
+      const boot = await first.runtimeBootIdentity();
+      assert.equal(boot?.id, '2025-01-02T00:00:00Z');
+      assert.equal(await first.runtimeBootIdentity(), boot);
+      assert.equal((await (await load(2)).runtimeBootIdentity())?.id, '2025-01-03T00:00:00Z');
+    } finally {
+      hooks.deregister();
+    }
+  });
 
 const marker = 'crossnode-dsh-controlled-home-v1\n';
 const boot = (id: string, started = Date.now() - 600_000): RuntimeBootIdentity =>

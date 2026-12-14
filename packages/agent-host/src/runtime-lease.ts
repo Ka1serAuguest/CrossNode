@@ -69,31 +69,39 @@ export function inheritRuntimeBootIdentity(value: unknown, localWorker: boolean)
   return true;
 }
 
-function observeWindowsBoot(): Promise<RuntimeBootIdentity | null> {
-  return windowsObservation ??= (async () => {
+function parseWindowsBootObservation(observation: { boot?: unknown; machine?: unknown; drives?: unknown } | null): RuntimeBootIdentity | null {
+  if (!observation) return null;
+  const value = observation.boot;
+  if (typeof value !== 'string' || typeof observation.machine !== 'string' || !/^[a-f0-9-]{16,80}$/i.test(observation.machine)) return null;
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/.test(value)) return null;
+  const started = Date.parse(value);
+  if (!Number.isFinite(started) || started <= 0 || started > Date.now()) return null;
+  if (Array.isArray(observation.drives) && observation.drives.length < 100)
+    windowsDrives = new Map(observation.drives.filter((drive: any) => /^[a-z]:$/i.test(drive?.DeviceID)
+      && Number.isInteger(drive?.DriveType)).map((drive: any) => [drive.DeviceID.toUpperCase(), drive.DriveType]));
+  return { source: 'windows', machine_id: observation.machine.toLowerCase(), id: value, started_at: new Date(started).toISOString() };
+}
+
+async function observeWindowsBoot(): Promise<RuntimeBootIdentity | null> {
+  const probe = windowsObservation ??= (async () => {
+    if (hasWindowsSysHelper()) {
+      try {
+        const boot = parseWindowsBootObservation(await sysHelperBootInfo());
+        if (boot) return boot;
+      } catch { /* Fall back to the same OS observations via PowerShell. */ }
+    }
     try {
-      let observation: { boot?: unknown; machine?: unknown; drives?: unknown };
-      if (hasWindowsSysHelper()) {
-        observation = await sysHelperBootInfo();
-      } else {
-        // Fixed OS binary and fixed data-only command: no PATH lookup or user input.
-        const { stdout } = await execute('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
-          '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-          "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $ErrorActionPreference='Stop'; $boot=(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture); $machine=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid; $drives=@(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop | Select-Object DeviceID,DriveType); @{boot=$boot;machine=$machine;drives=$drives}|ConvertTo-Json -Depth 3 -Compress",
-        ], { windowsHide: true, timeout: 5000, maxBuffer: 4096, encoding: 'utf8' });
-        observation = JSON.parse(stdout.trim());
-      }
-      const value = observation.boot;
-      if (typeof value !== 'string' || typeof observation.machine !== 'string' || !/^[a-f0-9-]{16,80}$/i.test(observation.machine)) return null;
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/.test(value)) return null;
-      const started = Date.parse(value);
-      if (!Number.isFinite(started) || started <= 0 || started > Date.now()) return null;
-      if (Array.isArray(observation.drives) && observation.drives.length < 100)
-        windowsDrives = new Map(observation.drives.filter((drive: any) => /^[a-z]:$/i.test(drive?.DeviceID)
-          && Number.isInteger(drive?.DriveType)).map((drive: any) => [drive.DeviceID.toUpperCase(), drive.DriveType]));
-      return { source: 'windows', machine_id: observation.machine.toLowerCase(), id: value, started_at: new Date(started).toISOString() };
+      // Fixed OS binary and fixed data-only command: no PATH lookup or user input.
+      const { stdout } = await execute('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe', [
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $OutputEncoding=[Console]::OutputEncoding; $ErrorActionPreference='Stop'; $boot=(Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime.ToUniversalTime().ToString('o',[Globalization.CultureInfo]::InvariantCulture); $machine=(Get-ItemProperty -LiteralPath 'Registry::HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid -ErrorAction Stop).MachineGuid; $drives=@(Get-CimInstance -ClassName Win32_LogicalDisk -ErrorAction Stop | Select-Object DeviceID,DriveType); @{boot=$boot;machine=$machine;drives=$drives}|ConvertTo-Json -Depth 3 -Compress",
+      ], { windowsHide: true, timeout: 8000, maxBuffer: 4096, encoding: 'utf8' });
+      return parseWindowsBootObservation(JSON.parse(stdout.trim()));
     } catch { return null; }
   })();
+  const result = await probe;
+  if (!result && windowsObservation === probe) windowsObservation = undefined;
+  return result;
 }
 
 /** Native read-only kernel/IOKit observations, never an uptime approximation.
@@ -125,8 +133,8 @@ export function darwinRuntimeFileSystemIsLocal(real: string, mounts: string): bo
 }
 
 /** No process IDs or wall-clock estimates are used as evidence of a reboot. */
-export function runtimeBootIdentity(): Promise<RuntimeBootIdentity | null> {
-  bootIdentity ??= (async () => {
+export async function runtimeBootIdentity(): Promise<RuntimeBootIdentity | null> {
+  const probe = bootIdentity ??= (async (): Promise<RuntimeBootIdentity | null> => {
     try {
       if (process.platform === 'linux') {
         const [id, stat, machine] = await Promise.all([
@@ -156,7 +164,9 @@ export function runtimeBootIdentity(): Promise<RuntimeBootIdentity | null> {
     } catch { /* Unavailable boot evidence never authorizes lock recovery. */ }
     return null;
   })();
-  return bootIdentity;
+  const result = await probe;
+  if (!result && bootIdentity === probe) bootIdentity = undefined;
+  return result;
 }
 
 /** A local-looking drive letter may map to a network share, so paths alone are insufficient. */

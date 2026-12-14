@@ -113,7 +113,7 @@ export class WorkbenchPreferences {
       notify_approvals: approvals?.value !== '0',
       memory_enabled: memory?.value !== '0',
       usage_limit_auto_continue: usageLimitAutoContinue?.value !== '0',
-      interleaved_progress_commentary: commentary?.value === '1',
+      interleaved_progress_commentary: commentary?.value !== '0',
       swarm_auto_bootstrap,
       last_route,
       reply_font_style: replyFontStyle?.value === 'sans' ? 'sans' : 'serif',

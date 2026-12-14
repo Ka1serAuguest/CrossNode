@@ -254,6 +254,23 @@ test('ACP permission denial records the blocked tool and decision without raw in
 
 const bridge = { mcpServers: [{ name: 'crossnode', command: process.execPath, args: [], env: [] }] };
 
+test('Swarm permits coordinator subagent replies and denies worker send_message in both guards', async t => {
+  const f = await fixture(t);
+  for (const role of ['coordinator', 'worker'] as const) {
+    const worker = role === 'worker';
+    const swarm = { role, depth: worker ? 1 as const : 0 as const, unattended: worker, worktree_jailed_writes: false };
+    const { hookScript } = await prepareAntigravityCrossnodeHook(f.directory, ['crossnode'], { swarm });
+    const result = spawnSync(process.execPath, [hookScript], {
+      input: JSON.stringify({ toolCall: { name: 'send_message', args: {} } }), encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).decision, worker ? 'deny' : 'allow');
+    const bypassed = createAntigravityToolObserver(['crossnode'], { swarm });
+    assert.equal(bypassed('child', { ...toolStart, name: 'send_message' }), false);
+    assert.equal(bypassed('child', toolEnd), worker);
+  }
+});
+
 test('ACP observer and installed hook agree on scoped exceptions and denied tools', async t => {
   const f = await fixture(t);
   const options = { webSearch: 'disabled' as const, subagentPolicy: 'off' as const,

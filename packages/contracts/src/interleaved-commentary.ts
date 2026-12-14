@@ -1,9 +1,11 @@
 /** Shared user-visible progress guidance. Keep compaction and control prompts untouched. */
 export const INTERLEAVED_COMMENTARY_POLICY =
-  'Before multi-step investigation, coding, or a long operation, give one brief opening sentence. ' +
-  'At milestones, phase changes, or errors, share one or two short progress sentences as you work, ' +
-  'using the commentary channel when available. Focus on results and next steps. ' +
-  'Avoid repetitive updates and never expose private reasoning. Skip routine progress for simple replies.';
+  'Users cannot see internal thinking or raw tool payloads while tools run. ' +
+  'For any multi-step investigation, coding task, or long operation, send one brief visible sentence ' +
+  'before or alongside the first batch of tool calls explaining what you are checking or doing. ' +
+  'Never run dozens of tool calls in silence. At key discoveries, phase changes, or errors, ' +
+  'share one or two short visible sentences about results and next steps. Use the commentary channel when available. ' +
+  'Skip routine progress only for simple one- or two-step replies. Never expose private reasoning.';
 
 export function withInterleavedCommentary(prompt: string, enabled = true): string {
   if (!enabled || prompt.includes('[Crossnode progress guidance]')) return prompt;

@@ -2471,6 +2471,8 @@ export class Backend {
         'system.preferences.get',
         'system.preferences.set',
         'system.fonts.list',
+        'system.minimax_plan_quota.get',
+        'system.minimax_plan_quota.set',
         'nodes.pool.get',
         'scheduler.status',
         'agent_profiles.list',

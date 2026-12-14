@@ -17,9 +17,9 @@ test('locale preference persists across database restart and validates supported
  const base=await fs.mkdtemp(path.join(os.tmpdir(),'crossnode-locale-'));const file=path.join(base,'preferences.sqlite');
  t.after(async()=>{const resolved=await fs.realpath(base);assert.ok(path.basename(resolved).startsWith('crossnode-locale-'));assert.equal(path.dirname(resolved),await fs.realpath(os.tmpdir()));await fs.rm(resolved,{recursive:true});});
  let db=new DatabaseSync(file);let prefs=new WorkbenchPreferences(db);
- assert.deepEqual(prefs.get(),{locale:'zh-CN',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:false,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('en');db.close();
- db=new DatabaseSync(file);prefs=new WorkbenchPreferences(db);assert.deepEqual(prefs.get(),{locale:'en',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:false,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('zh-TW');db.close();
- db=new DatabaseSync(file);prefs=new WorkbenchPreferences(db);assert.deepEqual(prefs.get(),{locale:'zh-TW',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:false,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('zh-CN');db.close();
+ assert.deepEqual(prefs.get(),{locale:'zh-CN',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:true,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('en');db.close();
+ db=new DatabaseSync(file);prefs=new WorkbenchPreferences(db);assert.deepEqual(prefs.get(),{locale:'en',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:true,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('zh-TW');db.close();
+ db=new DatabaseSync(file);prefs=new WorkbenchPreferences(db);assert.deepEqual(prefs.get(),{locale:'zh-TW',last_route:null,notify_mode:'background',notify_approvals:true,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:true,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null});prefs.set('zh-CN');db.close();
  assert.equal(procedures['system.preferences.set'].safeParse({locale:'zh-TW'}).success,true);
  assert.equal(procedures['system.preferences.set'].safeParse({locale:'fr'}).success,false);
  assert.equal(procedures['system.preferences.set'].safeParse({locale:'en',model:'changed'}).success,false);
@@ -63,7 +63,7 @@ test('legacy title preferences are ignored and cannot be enabled through the API
   assert.equal(procedures['system.preferences.set'].safeParse({smart_titles:true}).success,false);
   const route={project_id:'project-a',view:'sessions' as const,item:'chat-a'};
   assert.deepEqual(prefs.set('en',route,'always',false),{
-   locale:'en',last_route:route,notify_mode:'always',notify_approvals:false,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:false,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null,
+   locale:'en',last_route:route,notify_mode:'always',notify_approvals:false,memory_enabled:true,usage_limit_auto_continue:true,interleaved_progress_commentary:true,swarm_auto_bootstrap:'on_user_request',reply_font_style:'serif',local_font_family:null,ui_font_family:null,mono_font_family:null,
   });
   assert.equal(db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('smart_titles')?.value,'1');
  } finally { db.close(); }
