@@ -21,6 +21,7 @@ import { BrowserStreams } from './browser-stream.ts';
 import { TerminalStreams } from './terminal-stream.ts';
 import { WorkbenchWsTransport } from './ws-transport.ts';
 import { ProjectImagePreviews, projectImagePreviewSchema } from './project-image-previews.ts';
+import { buildLocalFontsCss, resolveLocalFontFile } from './local-fonts.ts';
 import { chatDraftKeyPattern, chatSendKeyPattern, chatSendPrefix, chatStorageElementId, chatStorageEndpoint, durableChatSendMethods } from './chat-storage-contract.ts';
 import { bootstrapElementId } from './bootstrap-contract.ts';
 import type { ProtectedArchive } from '../platform/src/protected-pack.ts';
@@ -622,6 +623,61 @@ export class WorkbenchServer {
           );
           res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': asset.bytes.length });
           res.end(asset.bytes);
+          return;
+        }
+        if (url.pathname === '/api/v1/local-fonts.css' && (req.method === 'GET' || req.method === 'HEAD')) {
+          const stateDir = path.dirname(this.backend.root);
+          const css = Buffer.from(await buildLocalFontsCss(stateDir), 'utf8');
+          res.writeHead(200, {
+            'Content-Type': 'text/css; charset=utf-8',
+            'Content-Length': css.length,
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end(req.method === 'HEAD' ? undefined : css);
+          return;
+        }
+        if (url.pathname.startsWith('/api/v1/local-fonts/') && (req.method === 'GET' || req.method === 'HEAD')) {
+          let filename = '';
+          try {
+            filename = decodeURIComponent(url.pathname.slice('/api/v1/local-fonts/'.length));
+          } catch {
+            fail('NOT_FOUND', 'Unknown local font.');
+          }
+          const stateDir = path.dirname(this.backend.root);
+          const resolved = await resolveLocalFontFile(stateDir, filename);
+          if (!resolved) fail('NOT_FOUND', 'Local font not found.');
+          res.setHeader('Content-Type', resolved.spec.mime);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          res.setHeader('ETag', resolved.etag);
+          if (etagMatches(req.headers['if-none-match'], resolved.etag)) {
+            res.writeHead(304);
+            res.end();
+            return;
+          }
+          res.setHeader('Content-Length', resolved.size);
+          res.writeHead(200);
+          if (req.method === 'HEAD') {
+            res.end();
+            return;
+          }
+          const stream = createReadStream(resolved.fullPath);
+          const destroyStream = () => {
+            if (!stream.destroyed) stream.destroy();
+          };
+          req.once('aborted', destroyStream);
+          res.once('close', destroyStream);
+          res.once('error', destroyStream);
+          stream.once('error', () => {
+            if (!res.writableEnded && !res.destroyed) res.destroy();
+          });
+          stream.once('close', () => {
+            req.off('aborted', destroyStream);
+            res.off('close', destroyStream);
+            res.off('error', destroyStream);
+          });
+          stream.pipe(res);
           return;
         }
         if (url.pathname.startsWith('/api/')) {

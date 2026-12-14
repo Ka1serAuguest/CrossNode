@@ -36,10 +36,10 @@
   --r-s: 8px;
   --r-m: 12px;
   --r-l: 18px;
-  --sans-base: 'Figtree Variable', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Source Han Sans SC',
+  --sans-base: 'Anthropic Sans CJK', 'Figtree Variable', 'HarmonyOS Sans SC', 'MiSans', 'PingFang SC', 'Source Han Sans SC',
     'Noto Sans CJK SC', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
   --sans: var(--sans-base);
-  --serif: 'Source Serif 4 Variable', Georgia, 'Times New Roman', 'Songti SC', 'Noto Serif CJK SC',
+  --serif: 'Anthropic Serif CJK', 'Anthropic Serif CJK Upright', 'Source Serif 4 Variable', Georgia, 'Times New Roman', 'Songti SC', 'Noto Serif CJK SC',
     'Source Han Serif SC', 'PingFang SC', 'Microsoft YaHei', serif;
   --mono-base: 'Geist Mono Variable', 'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas,
     'Liberation Mono', monospace;
@@ -51,10 +51,10 @@
 
 :root[lang='zh-TW'],
 :root[data-locale='zh-TW'] {
-  --sans-base: 'Figtree Variable', 'PingFang TC', 'Noto Sans CJK TC', 'Noto Sans TC', 'Source Han Sans TC',
+  --sans-base: 'Anthropic Sans CJK', 'Figtree Variable', 'PingFang TC', 'Noto Sans CJK TC', 'Noto Sans TC', 'Source Han Sans TC',
     'Microsoft JhengHei UI', 'Microsoft JhengHei', 'PingFang SC', 'Microsoft YaHei', system-ui,
     sans-serif;
-  --serif: 'Source Serif 4 Variable', Georgia, 'Times New Roman', 'Songti TC', 'Noto Serif CJK TC',
+  --serif: 'Anthropic Serif CJK', 'Anthropic Serif CJK Upright', 'Source Serif 4 Variable', Georgia, 'Times New Roman', 'Songti TC', 'Noto Serif CJK TC',
     'Noto Serif TC', 'Source Han Serif TC', 'PMingLiU', 'PingFang TC', 'Microsoft JhengHei', serif;
 }
 
