@@ -1,3 +1,4 @@
+import { actionVisual, type BrowserVisualStepInput } from './browser-visual-overlay.ts';
 import { inspectUploadFile, SECRET_UPLOAD_BASENAME_RE, uploadMimeTypes } from '../../p0-host/src/browser-upload.ts';
 export { SECRET_UPLOAD_BASENAME_RE, inferUploadMimeType } from '../../p0-host/src/browser-upload.ts';
 import { Files } from '../../p0-host/src/files.ts';
@@ -64,6 +65,11 @@ export interface BrowserActionStepInput {
 }
 
 export interface BrowserActionExecutionContext {
+  visual?: {
+    showVisualCursor(input: BrowserVisualStepInput): Promise<number>;
+    showThinkingCursor(): Promise<void>;
+  };
+  visualDeadline?: number;
   page: Page;
   ax: BrowserAxTracker;
   observer: BrowserObserver;
@@ -143,7 +149,7 @@ const MAX_EVAL_JSON_BYTES = 64 * 1024;
 type ResolvedTarget =
   | { kind: 'element'; handle: ElementHandle<Element>; center?: { x: number; y: number } }
   | { kind: 'locator'; locator: Locator }
-  | { kind: 'point'; point: { x: number; y: number } };
+  | { kind: 'point'; point: Pick<BrowserVisualStepInput, 'targetBox'> & { x: number; y: number } };
 
 const recipeFallbackMap = new WeakMap<object, WebAiRecipeFallbackGuidance>();
 
@@ -362,10 +368,49 @@ async function resolveTarget(
   );
 }
 
+async function glide(
+  ctx: BrowserActionExecutionContext, step: BrowserActionStepInput, target?: ResolvedTarget, release = false,
+) {
+  if (!ctx.visual) return;
+  let point: Pick<BrowserVisualStepInput, 'x' | 'y' | 'targetBox'> = {};
+  let name: string | undefined;
+  if (target?.kind === 'point') point = target.point;
+  else if (target) {
+    const element = target.kind === 'element' ? target.handle : target.locator;
+    const timeout = Math.max(1, (ctx.visualDeadline ?? Date.now()) - Date.now());
+    try {
+      if (await element.isVisible()) await element.scrollIntoViewIfNeeded({ timeout });
+      const box = await element.boundingBox({ timeout });
+      if (box && box.width && box.height) {
+        const info = await ctx.page.evaluate(`(() => {
+          const el = document.elementFromPoint(${box.x + box.width / 2}, ${box.y + box.height / 2});
+          const button = el?.closest('button,a,[role=button]');
+          return {
+            name: (el?.getAttribute('aria-label') || button?.getAttribute('aria-label') || button?.textContent || '').trim().slice(0,12),
+            radius: el ? parseFloat(getComputedStyle(button || el).borderRadius) || 0 : 0
+          };
+        })()`) as { name: string; radius: number };
+        name = info.name;
+        point = { x: box.x + box.width / 2, y: box.y + box.height / 2,
+          targetBox: { left: box.x, top: box.y, width: box.width, height: box.height, radius: info.radius } };
+      }
+    } catch { /* The action retains its own target checks. */ }
+  }
+  const ms = await ctx.visual.showVisualCursor({ ...actionVisual(step, name), ...point, ...(release ? { ripple: true } : {}) });
+  const delay = Math.min(ms, (ctx.visualDeadline ?? Date.now()) - Date.now());
+  if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+  ctx.assertControl?.();
+}
+
+function visualCenter(box: { x: number; y: number; width: number; height: number }) {
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2,
+    targetBox: { left: box.x, top: box.y, width: box.width, height: box.height } };
+}
+
 async function resolveCenter(
   ctx: BrowserActionExecutionContext,
   spec: { ref?: string; selector?: string; point?: { x: number; y: number } },
-): Promise<{ x: number; y: number }> {
+): Promise<Extract<ResolvedTarget, { kind: 'point' }>['point']> {
   const target = await resolveTarget(ctx, spec, true);
   if (target.kind === 'point') return target.point;
   if (target.kind === 'element') {
@@ -373,7 +418,7 @@ async function resolveCenter(
       await target.handle.scrollIntoViewIfNeeded().catch(() => {});
       const box = await target.handle.boundingBox();
       if (box && box.width > 0 && box.height > 0) {
-        return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+        return visualCenter(box);
       }
       if (target.center) return target.center;
       fail('ELEMENT_NOT_ACTIONABLE', 'Target element has no visible bounding box.');
@@ -386,7 +431,7 @@ async function resolveCenter(
   if (!box || box.width <= 0 || box.height <= 0) {
     fail('ELEMENT_NOT_ACTIONABLE', 'Target element has no visible bounding box.');
   }
-  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  return visualCenter(box);
 }
 
 function classifyActionFailure(error: unknown, dispatched: boolean): never {
@@ -524,6 +569,7 @@ async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActi
   if (!handle) fail('ELEMENT_NOT_ACTIONABLE', 'Missing upload target.');
   progress('uploading');
   try {
+    await glide(ctx, step, { kind: 'element', handle });
     assertCurrent();
     if (mode === 'auto' || mode === 'input') {
       const input = await handle.evaluateHandle(el => {
@@ -543,6 +589,7 @@ async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActi
         if (field) {
           await field.setInputFiles(await recheckPaths(), { timeout });
           progress('done');
+          await ctx.visual?.showVisualCursor({ mode: 'upload', label: '已上传' });
           return;
         }
       } finally {
@@ -569,8 +616,10 @@ async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActi
       });
     }
     progress('done');
+    await ctx.visual?.showVisualCursor({ mode: 'upload', label: '已上传' });
   } catch (error) {
     progress('error');
+    await ctx.visual?.showVisualCursor({ mode: 'upload', label: '上传失败', targetBox: null });
     throw error;
   } finally {
     await handle.dispose().catch(() => {});
@@ -655,6 +704,7 @@ async function writeText(ctx: BrowserActionExecutionContext, step: BrowserAction
   if (target.kind === 'point') fail('INVALID_REQUEST', 'Expected a text field.');
   const field: ElementHandle<Element> = target.kind === 'element' ? target.handle : await target.locator.elementHandle({ timeout });
   try {
+    await glide(ctx, step, { kind: 'element', handle: field });
     const editable = await field.evaluate(el => el instanceof HTMLElement && el.isContentEditable);
     if (!editable) {
       if (step.action === 'fill') return await field.fill(value, { timeout });
@@ -755,6 +805,7 @@ export async function executeBrowserStep(
   step: BrowserActionStepInput,
 ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
   const timeout = step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5000);
+  if (ctx.visual) ctx = { ...ctx, visualDeadline: Date.now() + timeout };
   let dispatched = false;
   let handleToDispose: ElementHandle<Element> | undefined;
 
@@ -762,6 +813,7 @@ export async function executeBrowserStep(
     if (step.action === 'dialog') {
       dispatched = true;
       await ctx.observer.resolveDialog(step.accept !== false, step.value);
+      await ctx.visual?.showThinkingCursor();
       return;
     }
 
@@ -773,6 +825,7 @@ export async function executeBrowserStep(
     }
 
     if (step.action === 'wait_for') {
+      await glide(ctx, step);
       if (step.wait_state === 'stable') return await waitForStable(ctx, step, timeout);
       if (step.wait_state === 'network_idle') {
         await ctx.page.waitForLoadState('networkidle', { timeout });
@@ -838,7 +891,15 @@ export async function executeBrowserStep(
         }
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, Math.min(timeout, 15000)));
+      let wait: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await raceWithDialog(ctx.observer, () => new Promise<void>(resolve => {
+          wait = setTimeout(resolve, Math.min(timeout, 15000));
+        }), timeout);
+      } finally {
+        clearTimeout(wait);
+      }
+      if (ctx.observer.getPendingDialog()) fail('BROWSER_DIALOG_PENDING', 'Resolve the dialog before waiting.');
       return;
     }
 
@@ -847,6 +908,7 @@ export async function executeBrowserStep(
       const dy = step.delta_y ?? 480;
       if (step.ref || step.selector || step.point) {
         const center = await resolveCenter(ctx, step);
+        await glide(ctx, step, { kind: 'point', point: center });
         dispatched = true;
         await raceWithDialog(
           ctx.observer,
@@ -857,6 +919,7 @@ export async function executeBrowserStep(
           timeout,
         );
       } else {
+        await glide(ctx, step);
         dispatched = true;
         await raceWithDialog(ctx.observer, () => ctx.page.mouse.wheel(dx, dy), timeout);
       }
@@ -865,6 +928,7 @@ export async function executeBrowserStep(
 
     if (step.action === 'drag') {
       const from = await resolveCenter(ctx, step);
+      await glide(ctx, step, { kind: 'point', point: from });
       const to = await resolveCenter(ctx, {
         ref: step.target_ref,
         selector: step.target_selector,
@@ -876,8 +940,14 @@ export async function executeBrowserStep(
         async () => {
           await ctx.page.mouse.move(from.x, from.y);
           await ctx.page.mouse.down();
-          await ctx.page.mouse.move(to.x, to.y, { steps: 10 });
-          await ctx.page.mouse.up();
+          try {
+            await Promise.all([
+              glide(ctx, step, { kind: 'point', point: to }, true),
+              ctx.page.mouse.move(to.x, to.y, { steps: 10 }),
+            ]);
+          } finally {
+            await ctx.page.mouse.up();
+          }
         },
         timeout,
       );
@@ -892,6 +962,8 @@ export async function executeBrowserStep(
 
     if (step.action === 'click' || step.action === 'dblclick') {
       const target = await resolveTarget(ctx, step, true);
+      if (target.kind === 'element') handleToDispose = target.handle;
+      await glide(ctx, step, target);
       const clickOpts = {
         button: step.button ?? 'left',
         clickCount: step.action === 'dblclick' ? 2 : (step.click_count ?? 1),
@@ -912,7 +984,6 @@ export async function executeBrowserStep(
           timeout,
         );
       } else if (target.kind === 'element') {
-        handleToDispose = target.handle;
         await target.handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(ctx.observer, () => target.handle.click(clickOpts), timeout);
@@ -926,11 +997,12 @@ export async function executeBrowserStep(
 
     if (step.action === 'hover') {
       const target = await resolveTarget(ctx, step, true);
+      if (target.kind === 'element') handleToDispose = target.handle;
+      await glide(ctx, step, target);
       if (target.kind === 'point') {
         dispatched = true;
         await raceWithDialog(ctx.observer, () => ctx.page.mouse.move(target.point.x, target.point.y), timeout);
       } else if (target.kind === 'element') {
-        handleToDispose = target.handle;
         await target.handle.scrollIntoViewIfNeeded({ timeout: Math.min(timeout, 2000) }).catch(() => {});
         dispatched = true;
         await raceWithDialog(
@@ -954,6 +1026,7 @@ export async function executeBrowserStep(
       dispatched = true;
       await raceWithDialog(ctx.observer, async () => {
         if (step.action === 'type' && !step.ref && !step.selector) {
+          await glide(ctx, step);
           const value = (step.value ?? '').replace(/\r\n?/g, '\n');
           if (value.includes('\n')) await ctx.page.keyboard.insertText(value);
           else if (value) await ctx.page.keyboard.type(value);
@@ -966,9 +1039,10 @@ export async function executeBrowserStep(
 
     if (step.action === 'select') {
       const target = await resolveTarget(ctx, step, false);
+      if (target.kind === 'element') handleToDispose = target.handle;
+      await glide(ctx, step, target);
       const val = step.value ?? '';
       if (target.kind === 'element') {
-        handleToDispose = target.handle;
         dispatched = true;
         await raceWithDialog(ctx.observer, () => target.handle.selectOption(val, { timeout }), timeout);
       } else if (target.kind === 'locator') {
@@ -980,8 +1054,9 @@ export async function executeBrowserStep(
 
     if (step.action === 'check' || step.action === 'uncheck') {
       const target = await resolveTarget(ctx, step, false);
+      if (target.kind === 'element') handleToDispose = target.handle;
+      await glide(ctx, step, target);
       if (target.kind === 'element') {
-        handleToDispose = target.handle;
         dispatched = true;
         await raceWithDialog(
           ctx.observer,
@@ -1004,8 +1079,9 @@ export async function executeBrowserStep(
       const combo = step.modifiers?.length ? `${step.modifiers.join('+')}+${key}` : key;
       if (step.ref || step.selector) {
         const target = await resolveTarget(ctx, step, false);
+        if (target.kind === 'element') handleToDispose = target.handle;
+        await glide(ctx, step, target);
         if (target.kind === 'element') {
-          handleToDispose = target.handle;
           dispatched = true;
           await raceWithDialog(ctx.observer, () => target.handle.press(combo, { timeout }), timeout);
         } else if (target.kind === 'locator') {
@@ -1013,6 +1089,7 @@ export async function executeBrowserStep(
           await raceWithDialog(ctx.observer, () => target.locator.press(combo, { timeout }), timeout);
         }
       } else {
+        await glide(ctx, step);
         dispatched = true;
         await raceWithDialog(ctx.observer, () => ctx.page.keyboard.press(combo), timeout);
       }
@@ -1021,6 +1098,7 @@ export async function executeBrowserStep(
   } catch (error) {
     classifyActionFailure(error, dispatched);
   } finally {
+    if (step.action === 'wait_for' && !ctx.observer.getPendingDialog()) await ctx.visual?.showThinkingCursor();
     if (handleToDispose) {
       await handleToDispose.dispose().catch(() => {});
     }

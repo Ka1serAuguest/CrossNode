@@ -1,4 +1,4 @@
-import { snapshotPriorityElements } from './browser-snapshot-priority.ts';
+import { snapshotPriorityScript } from './browser-snapshot-priority.ts';
 import { randomUUID } from 'node:crypto';
 import { diffArrays } from 'diff';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
@@ -1268,8 +1268,12 @@ export class BrowserAxTracker {
     // Keep page-side element references bounded to the same window as the host.
     const storageKey = `__cnAxFallback_${params.snapshotId % MAX_RETAINED_SNAPSHOTS}`;
 
-    const pinned = params.prioritySelectors?.length
-      ? await region.evaluateHandle(snapshotPriorityElements, params.prioritySelectors)
+    const priority = params.prioritySelectors?.length
+      ? await page.evaluateHandle<(root: Element, selectors: string[]) => Set<Element>>(snapshotPriorityScript)
+      : undefined;
+    const pinned = priority
+      ? await region.evaluateHandle((root, { find, selectors }) => find(root, selectors),
+          { find: priority, selectors: params.prioritySelectors ?? [] }).finally(() => priority.dispose())
       : undefined;
     const collected = await region.evaluate(
       (root, args) => {

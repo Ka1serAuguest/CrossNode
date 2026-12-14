@@ -176,6 +176,7 @@ function loopbackOrigin(origin: string) {
 
 export class Host {
   browserTargetInfo?: (browserId: string) => { url: string; origin: string; navigation_mode: string; title?: string } | null;
+  onBrowserUploadPending?: (grant: Grant, browserId: string) => void;
   browserUploadScopeKey?: (grant: Grant) => string | null;
   private uploadGrants = new Map<string, BrowserUploadSessionGrant>();
 
@@ -3083,6 +3084,8 @@ export class Host {
         approvalExtra,
       );
       this.store.requestApproval(record.operation.id, hash(canonical(envelope)), envelope);
+      if (envelope.approval_reason === 'browser_upload' && envelope.browser_upload)
+        this.onBrowserUploadPending?.(grant, envelope.browser_upload.browser_id);
       return this.evidence(this.store.get(record.operation.id, grant.id));
     }
     if (checkoutMutation) this.checkoutBusy.set(ctx.physical_key, record.operation.id);

@@ -6,7 +6,7 @@ import {
   embeddedBrowser, nativeOccluded, nativePlacement, nativeViewport, syncNativeSlot, type NativeState,
 } from './lib-browser-native.ts';
 import type { BrowserViewportPresetId } from './lib-browser-stream.ts';
-import { BrowserModeBadge, BrowserUploadGrantPills, BrowserToolbar, BrowserViewportPresets, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
+import { BrowserModeBadge, BrowserUploadProgressBadge, useBrowserControllerName, BrowserUploadGrantPills, BrowserToolbar, BrowserViewportPresets, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
 import { BrowserCookieModal } from './ui-browser-cookie-modal.tsx';
 import type { TaskBrowserBase } from './ui-browser-live.tsx';
 import { Button } from './ui-kit.tsx';
@@ -56,6 +56,8 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   const [cookieModalOpen, setCookieModalOpen] = useState(false);
   const [cookieDomainCount, setCookieDomainCount] = useState(0);
   const hasCookieApi = Boolean(bridge.listCookies);
+  const agentActive = control?.mode === 'agent' && Boolean(control.controller_session_id);
+  const controllerName = useBrowserControllerName(control?.controller_session_id);
   const owned = control?.mode === 'owner' && control.owner_id === owner;
   const url = state?.url || initialState?.url || '';
   const params = useRef({ ...base, browser_id: browserId, owner_id: owner });
@@ -151,6 +153,7 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   };
   const showChrome = !appWindow || appUrlOpen;
   return <div ref={panel} tabIndex={-1} className="task-browser-live" data-presentation="native"
+    data-agent-active={agentActive ? '1' : undefined}
     data-app-window={appWindow ? '1' : undefined}
     onKeyDown={event => handleBrowserPaneShortcut(event, addressInput)}>
     {showChrome && <BrowserToolbar address={editing ? address : url} currentUrl={url} inputRef={addressInput}
@@ -163,9 +166,10 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
       onReload={() => navigate(() => bridge.reload(browserId))}
       onStop={() => navigate(() => bridge.stop(browserId))}
       onSubmit={raw => { setEditing(false); navigate(() => bridge.navigate(browserId, browserAddress(raw, url))); }} />}
-    {(owned || showChrome || error || hasCookieApi) && <div className="task-browser-control">
+    {(owned || agentActive || showChrome || error || hasCookieApi) && <div className="task-browser-control">
       <BrowserUploadGrantPills projectId={base.project_id} conversationId={base.target.id} url={url} />
-      <BrowserModeBadge mode={control?.mode ?? 'idle'} />
+      <BrowserModeBadge mode={control?.mode === 'agent' && !agentActive ? 'idle' : control?.mode ?? 'idle'} controllerName={controllerName} />
+      <BrowserUploadProgressBadge upload={control?.upload} />
       <span className="task-browser-controller" title={state?.title}>{error ? tr('浏览器连接异常', 'Browser connection interrupted') : state?.title}</span>
       {hasCookieApi && <button
         type="button"

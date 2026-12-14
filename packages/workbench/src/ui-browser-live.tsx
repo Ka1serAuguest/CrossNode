@@ -3,7 +3,6 @@ import { t as tr, useLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { client, newId, read, toApiError, type Data } from './lib-api.ts';
 import { Button } from './ui-kit.tsx';
-import { providerLabel } from './lib-labels.ts';
 import {
   appendBrowserInput, browserAddress, browserButton, browserKey, browserPoint, browserRectToCanvas, browserWheel,
   type BrowserInput, type BrowserImageGeometry, type CapturedBrowserInput,
@@ -18,7 +17,7 @@ import type { ChatAttachment } from './lib-chat-attachments.ts';
 import {
   BrowserElementPickBar,
   BrowserFailureBanner,
-  BrowserModeBadge,
+  BrowserModeBadge, BrowserUploadProgressBadge, useBrowserControllerName,
   BrowserPopupBanner,
   BrowserUploadGrantPills, BrowserToolbar,
   BrowserViewportPresets,
@@ -68,6 +67,7 @@ function sameLiveState(a: LiveState, b: LiveState): boolean {
     a.owner_id !== b.owner_id ||
     a.owner_control_mode !== b.owner_control_mode ||
     a.controller_session_id !== b.controller_session_id ||
+    a.upload?.state !== b.upload?.state || a.upload?.total !== b.upload?.total ||
     a.page_revision !== b.page_revision ||
     a.viewport_epoch !== b.viewport_epoch ||
     a.width !== b.width ||
@@ -168,7 +168,7 @@ export function LiveBrowser({
   const [pageVisible, setPageVisible] = useState(document.visibilityState === 'visible');
   const [address, setAddress] = useState(initialState?.display_url ?? initialState?.url ?? '');
   const [addressEditing, setAddressEditing] = useState(false);
-  const [controllerName, setControllerName] = useState('Agent');
+  const controllerName = useBrowserControllerName(state?.controller_session_id);
   const [localLoading, setLocalLoading] = useState(false);
   const [dismissedFailureAt, setDismissedFailureAt] = useState('');
   const [localDismissedPopups, setLocalDismissedPopups] = useState<Set<string>>(() => new Set());
@@ -288,19 +288,7 @@ export function LiveBrowser({
     const notice = stateRef.current?.popup_notice;
     if (notice && popupNoticeId === notice.id) onPopupNoticeRef.current?.(notice);
   }, [popupNoticeId]);
-  useEffect(() => {
-    const sessionId = state?.controller_session_id;
-    if (!sessionId) { setControllerName('Agent'); return; }
-    const controller = new AbortController();
-    void (async () => {
-      const session = await read('sessions.get', { session_id: sessionId }, controller.signal);
-      let name = providerLabel[session.provider] ?? 'Agent';
-      const profileId = session.agent_profile?.profile_id;
-      if (profileId) name = (await read('agent_profiles.get', { id: profileId }, controller.signal)).name;
-      if (!controller.signal.aborted) setControllerName(name);
-    })().catch(() => { if (!controller.signal.aborted) setControllerName('Agent'); });
-    return () => controller.abort();
-  }, [state?.controller_session_id]);
+
 
   useEffect(() => {
     if (!pageVisible || !active) return;
@@ -1253,6 +1241,7 @@ export function LiveBrowser({
       : null;
 
   return <div className="task-browser-live" data-presentation="stream"
+    data-agent-active={controlMode === 'agent' ? '1' : undefined}
     data-app-window={appWindow ? '1' : undefined}
     onKeyDown={(event) => {
       if (event.key === 'Escape' && (picking || picked)) {
@@ -1307,6 +1296,7 @@ export function LiveBrowser({
       </span>
       <BrowserUploadGrantPills projectId={base.project_id} conversationId={base.target.id} url={state?.url || shownUrl} />
       <BrowserModeBadge mode={controlMode} controllerName={controllerName} />
+      <BrowserUploadProgressBadge upload={state?.upload} />
       <span className="task-browser-controller">
         {!agentEnabled && controlMode !== 'owner' ? tr("Agent 访问已关闭", "Agent access off") : ''}
       </span>

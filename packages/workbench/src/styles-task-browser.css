@@ -165,7 +165,28 @@
 .task-browser-mode > i { width: 6px; height: 6px; border-radius: 50%; background: var(--ink-3); }
 .task-browser-mode[data-mode='owner'] { color: var(--ink); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--persimmon) 45%, var(--line)); background: color-mix(in srgb, var(--persimmon) 8%, var(--paper)); }
 .task-browser-mode[data-mode='owner'] > i { background: var(--persimmon); }
-.task-browser-mode[data-mode='agent'] > i { background: var(--moss); }
+.task-browser-mode[data-mode='agent'], .task-browser-upload-progress {
+  background: color-mix(in srgb, #3b82f6 10%, var(--paper));
+  color: color-mix(in srgb, #3b82f6 66%, var(--ink));
+}
+.task-browser-mode-spinner {
+  width: 11px; height: 11px; border: 1.5px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: browser-agent-spin .8s linear infinite;
+}
+.task-browser-upload-progress { padding: 3px 7px; border-radius: 8px; font-size: 11.5px; white-space: nowrap; }
+.task-browser-upload-progress[data-state='error'] { color: var(--persimmon); animation: browser-upload-error 3s forwards; }
+.task-browser-live[data-agent-active='1'] { position: relative; }
+.task-browser-live[data-agent-active='1']::after {
+  content: ''; position: absolute; inset: 0; z-index: 2; pointer-events: none;
+  background: linear-gradient(90deg, #6366f1, #38bdf8, #6366f1) top / 200% 2px no-repeat;
+  box-shadow: inset 0 0 14px #3b82f622; animation: browser-agent-glow 3s ease-in-out infinite;
+}
+@keyframes browser-agent-spin { to { transform: rotate(360deg); } }
+@keyframes browser-agent-glow { 50% { background-position: 100% 0; opacity: .62; } }
+@keyframes browser-upload-error { 90% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .task-browser-mode-spinner, .task-browser-live[data-agent-active='1']::after { animation: none; }
+}
 .task-browser-mode[data-mode='taking_over'] > i { background: var(--saffron); }
 .task-browser-start { display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; min-height: 0; overflow-y: auto; gap: 12px; padding: 28px 20px; }
 .task-browser-start-mark { width: 48px; height: 48px; background: var(--paper-2); border: 1px solid var(--line); border-radius: 14px; display: grid; place-items: center; color: var(--persimmon); }

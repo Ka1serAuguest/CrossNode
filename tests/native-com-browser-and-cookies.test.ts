@@ -803,7 +803,7 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   });
   assert.equal(mockTab.cursorState, 'shown');
   assert.ok(mockTab.cursorEvents.some((e) => e.kind === 'show' && e.label === '点击'));
-  assert.ok(mockTab.cursorEvents.some((e) => e.kind === 'show' && e.label === '输入'));
+  assert.ok(mockTab.cursorEvents.some((e) => e.kind === 'show' && e.label === '正在输入…'));
 
   // Evaluate (sync + async Promise polling!)
   const evalSync = await callAgent('browser_eval', {
@@ -1054,6 +1054,7 @@ test('NativeComDriver maps press chords and sends structured /v1/input actions f
     height: 800,
   });
   const noop = () => {};
+  driver.observe({ session_id: 'agent-input' });
 
   await driver.executeStep({ action: 'click', ref: 'e1', button: 'right' }, noop);
   await driver.executeStep({ action: 'dblclick', point: { x: 75, y: 95 } }, noop);
@@ -1066,7 +1067,7 @@ test('NativeComDriver maps press chords and sends structured /v1/input actions f
   await driver.executeStep({ action: 'press', value: 'Control+a' }, noop);
 
   const tab = bridge.tabs.get('tab-input')!;
-  assert.equal(tab.evalHistory.length, 8, 'One evaluation per pointer action plus the drag end cursor');
+  assert.equal(tab.evalHistory.length, 10, 'One evaluation per action plus the drag end cursor');
   for (const script of tab.evalHistory.filter(script => script.includes('function viewportCenter(el)'))) {
     assert.ok(script.includes('__crossnodeAgentCursor'), 'Location and cursor must share one evaluation');
   }
@@ -1095,7 +1096,7 @@ test('NativeComDriver maps press chords and sends structured /v1/input actions f
   ]);
 
   const labels = tab.cursorEvents.filter((e) => e.kind === 'show').map((e) => e.label);
-  for (const expectedLabel of ['点击', '双击', '悬停', '拖拽', '滚动', '输入']) {
+  for (const expectedLabel of ['点击', '双击', '悬停', '拖拽中…', '向下滚动', '正在输入…', '按键']) {
     assert.ok(labels.includes(expectedLabel), `Expected visual cursor label "${expectedLabel}"`);
   }
 

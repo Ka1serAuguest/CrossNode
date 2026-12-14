@@ -1,4 +1,6 @@
-import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
+import type { BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
+import { providerLabel } from './lib-labels.ts';
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
 import { t as tr } from './lib-i18n.ts';
 import { createComposerKeys } from './lib-composer-keys.ts';
 import { mutate, newId, read } from './lib-api.ts';
@@ -637,13 +639,43 @@ export function BrowserViewportPresets({
 
 export type BrowserControlMode = 'owner' | 'agent' | 'taking_over' | 'idle';
 
+export function useBrowserControllerName(sessionId?: string | null) {
+  const [controllerName, setControllerName] = useState('Agent');
+  useEffect(() => {
+    if (!sessionId) { setControllerName('Agent'); return; }
+    const controller = new AbortController();
+    void (async () => {
+      const session = await read('sessions.get', { session_id: sessionId }, controller.signal);
+      let name = providerLabel[session.provider] ?? 'Agent';
+      const profileId = session.agent_profile?.profile_id;
+      if (profileId) {
+        try { name = (await read('agent_profiles.get', { id: profileId }, controller.signal)).name.trim() || name; }
+        catch { /* Keep the provider label when the profile is unavailable. */ }
+      }
+      if (!controller.signal.aborted) setControllerName(name.slice(0, 20));
+    })().catch(() => { if (!controller.signal.aborted) setControllerName('Agent'); });
+    return () => controller.abort();
+  }, [sessionId]);
+  return controllerName;
+}
+
+export function BrowserUploadProgressBadge({ upload }: { upload?: BrowserUploadProgress | null }) {
+  if (!upload || upload.state === 'done') return null;
+  return <span className="task-browser-upload-progress" data-state={upload.state} role="status">
+    {upload.state === 'error' ? tr('上传失败', 'Upload failed')
+      : tr('正在上传 {n} 个文件…', 'Uploading {n} files…', { n: String(upload.total) })}
+  </span>;
+}
+
 /** Who drives the page right now. Hidden while nobody holds control. */
 export function BrowserModeBadge({
   mode,
-  controllerName,
+  controllerName, upload, thinking,
 }: {
   mode: BrowserControlMode;
   controllerName?: string;
+  upload?: BrowserUploadProgress | null;
+  thinking?: boolean;
 }) {
   if (mode === 'idle') return null;
   const text =
@@ -651,11 +683,13 @@ export function BrowserModeBadge({
       ? tr('你正在控制', 'You are in control')
       : mode === 'taking_over'
         ? tr('正在切换控制', 'Switching control')
-        : tr('{name} 控制中', '{name} in control', { name: controllerName || 'Agent' });
+        : thinking ? tr('{name} 思考中…', '{name} thinking…', { name: controllerName || 'Agent' })
+        : tr('{name} 正在操作', '{name} active', { name: controllerName || 'Agent' });
   return (
     <span className="task-browser-mode" data-mode={mode}>
-      <i aria-hidden="true" />
+      {mode === 'agent' ? <span className="task-browser-mode-spinner" aria-hidden="true" /> : <i aria-hidden="true" />}
       {text}
+      <BrowserUploadProgressBadge upload={upload} />
     </span>
   );
 }
@@ -669,7 +703,7 @@ export function BrowserUploadGrantPills({ projectId, conversationId, url }: {
   const source = useLiveResource('upload-grants:' + projectId + ':' + conversationId, signal =>
     read('approvals.browser_upload_grants.list', scope, signal));
   useVisiblePoll(() => source.reload(false), 2500);
-  const grant = source.data?.grants.find(item => item.origin === origin);
+  const grant = source.data?.grants?.find(item => item.origin === origin);
   if (!grant) return null;
   const label = tr('撤销此站点的上传授权', 'Revoke upload access for this site');
   return <span className="browser-upload-grant" title={grant.allowed_dirs.join('\n')}>

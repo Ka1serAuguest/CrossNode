@@ -1461,7 +1461,7 @@ export class Browsers {
         priority_selectors: recipeSelectors(initialRecipe, parsed.selector),
         diff: parsed.diff,
         include_hidden: parsed.include_hidden,
-      });
+      }, Boolean(actor));
       this.rememberUrl(surface);
       const currentState = driver.state();
       const diagnostics = driver.diagnostics();
@@ -1554,6 +1554,7 @@ export class Browsers {
     };
     const existingDialog = surface.observer.getPendingDialog();
     if (existingDialog) return buildDialogSnapshot(existingDialog);
+    if (actor) await surface.interaction.showVisualCursor({ mode: 'reading', label: '正在读取页面…' });
     let offDialog: (() => void) | undefined;
     const dialogRace = new Promise<{ kind: 'dialog'; dialog: NonNullable<ReturnType<BrowserObserver['getPendingDialog']>> }>((resolve) => {
       offDialog = surface.observer.onDialogOpened((dialog) => resolve({ kind: 'dialog', dialog }));
@@ -1661,6 +1662,7 @@ export class Browsers {
     await surface.interaction.runAction(actor, async () => {
       try {
         await surface.page.goto(target.href, { waitUntil: 'domcontentloaded' });
+        if (actor) await surface.interaction.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
       } catch {
         const netMsg = surface.network?.failure()?.message ?? surface.sharedProxyReg?.failure()?.message;
         fail(
@@ -1834,6 +1836,7 @@ export class Browsers {
               target_selector: p.selector,
               target_ref: p.ref,
             });
+            await surface.interaction.showAttentionCursor('等待发送确认…');
             result.blocked_for_confirmation = true;
             result.action_executed = false;
             result.attention = blockedAttention;
@@ -1855,6 +1858,7 @@ export class Browsers {
               observer: surface.observer,
               docEpoch: () => surface.interaction.getDocEpoch(),
               ...upload,
+              visual: actor ? surface.interaction : undefined,
               onUpload: progress => surface.interaction.setUpload(progress),
               assertControl: () => surface.interaction.assertAutomation(epoch),
               ...(recipe ? { webAiRecipe: recipe } : {}),
@@ -2045,6 +2049,7 @@ export class Browsers {
                   target_selector: step.selector,
                   target_ref: step.ref,
                 });
+                await surface.interaction.showAttentionCursor('等待发送确认…');
                 outcomes.push({
                   index,
                   action: step.action,
@@ -2074,6 +2079,7 @@ export class Browsers {
                   observer: surface.observer,
                   docEpoch: () => surface.interaction.getDocEpoch(),
                   ...upload,
+                  visual: actor ? surface.interaction : undefined,
                   onUpload: progress => surface.interaction.setUpload(progress),
                   assertControl: () => surface.interaction.assertAutomation(controlEpoch),
                   ...(recipe ? { webAiRecipe: recipe } : {}),
@@ -2197,6 +2203,7 @@ export class Browsers {
           'browser_eval is disabled on send-confirmation-guarded Web AI sites; use browser_snapshot and browser_action.',
         );
       }
+      if (actor && !surface.observer.getPendingDialog()) await surface.interaction.showVisualCursor({ mode: 'reading', label: '检查页面…' });
       return executeBrowserEval(surface.page, input, surface.observer);
     });
     const state = surface.interaction.state();
@@ -2391,6 +2398,21 @@ export class Browsers {
   async disconnectOwner(host: Host, id: string, ownerId: string) {
     return this.get(host, id).interaction.disconnectOwner(ownerId);
   }
+  async releaseSession(sessionId: string): Promise<void> {
+    await Promise.allSettled(Array.from(this.live.values(), async surface => {
+      const driver = surface.nativeCom ?? surface.interaction;
+      if (driver.state().controller_session_id === sessionId) await driver.releaseAgent(sessionId);
+    }));
+  }
+
+  async indicateAgent(host: Host, id: string, actor: BrowserActor, attention = false) {
+    const surface = this.get(host, id);
+    const driver = surface.nativeCom ?? surface.interaction;
+    driver.observe(actor);
+    if (attention) await driver.showAttentionCursor('等待上传授权…');
+    else await driver.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
+  }
+
   async screenshot(
     host: Host,
     id: string,
@@ -2462,31 +2484,36 @@ export class Browsers {
     let mimeType: 'image/png' | 'image/jpeg' = 'image/png';
     let compressed = false;
     const docEpoch = observed.doc_epoch ?? surface.interaction.getDocEpoch();
-    if (useSmart) {
-      const captured = await captureSmartScreenshot(
-        surface.page,
-        surface.ax,
-        docEpoch,
-        effectiveOptions,
-        MAX_BYTES,
-      );
-      bytes = captured.bytes;
-      mimeType = captured.mime_type;
-      compressed = captured.compressed;
-    } else {
-      bytes = await surface.interaction.screenshot();
-      if (bytes.byteLength > MAX_BYTES) {
+    await surface.interaction.hideVisualCursorForScreenshot();
+    try {
+      if (useSmart) {
         const captured = await captureSmartScreenshot(
           surface.page,
           surface.ax,
           docEpoch,
-          { format: 'auto' },
+          effectiveOptions,
           MAX_BYTES,
         );
         bytes = captured.bytes;
         mimeType = captured.mime_type;
         compressed = captured.compressed;
+      } else {
+        bytes = await surface.interaction.screenshot();
+        if (bytes.byteLength > MAX_BYTES) {
+          const captured = await captureSmartScreenshot(
+            surface.page,
+            surface.ax,
+            docEpoch,
+            { format: 'auto' },
+            MAX_BYTES,
+          );
+          bytes = captured.bytes;
+          mimeType = captured.mime_type;
+          compressed = captured.compressed;
+        }
       }
+    } finally {
+      await surface.interaction.restoreVisualCursorAfterScreenshot();
     }
     const ext = mimeType === 'image/jpeg' ? '.jpg' : '.png';
     const artifact = await this.artifacts.capture(host, 'browser/' + id + ext, bytes);

@@ -1,10 +1,10 @@
-// Runs in the page in both WebView2 and Playwright. Keep this function self-contained.
-export function snapshotPriorityElements(root: Element, selectors: string[]): Set<Element> {
-  const pinned = new Set<Element>();
+// Shared page source must stay independent of host bundler helpers.
+export const snapshotPriorityScript = `((root, selectors) => {
+  const pinned = new Set();
   if (!selectors.length) return pinned;
   const interactive = 'button,a[href],textarea,select,input:not([type=hidden]),[contenteditable]:not([contenteditable=false]),[role=button],[role=textbox],[tabindex]:not([tabindex="-1"])';
 
-  function find(scope: Element | ShadowRoot, selector: string): Element | undefined {
+  function find(scope, selector) {
     for (const el of scope.querySelectorAll(selector)) {
       const box = el.getBoundingClientRect();
       if (getComputedStyle(el).visibility !== 'visible' || el.closest('[hidden],[aria-hidden=true]')) continue;
@@ -25,7 +25,7 @@ export function snapshotPriorityElements(root: Element, selectors: string[]): Se
 
   for (const selector of selectors) {
     if (pinned.size >= 6) break;
-    let match: Element | undefined;
+    let match;
     try {
       match = find(root, selector);
     } catch {
@@ -41,4 +41,4 @@ export function snapshotPriorityElements(root: Element, selectors: string[]): Se
     }
   }
   return pinned;
-}
+})`;

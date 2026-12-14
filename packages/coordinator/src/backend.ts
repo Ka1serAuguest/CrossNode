@@ -1314,6 +1314,7 @@ export class Backend {
       this.workspaces.policyGet(projectId).primary_write_policy;
     this.checkoutStatusCache = new CheckoutStatusCache(this.db);
     this.browsers = new Browsers(this.artifacts, this.db, host.config.state_dir);
+    this.sessions.onSessionClosed = sessionId => this.browsers.releaseSession(sessionId);
     this.taskBrowsers = new TaskBrowsers(this.db, this.browsers, this.services);
     this.taskBrowsers.isControlPort = (port) => [...this.hosts.values()].some(host => {
       const address = host.server?.address();
@@ -1708,7 +1709,10 @@ export class Backend {
         host: (id) => this.requireOpen(id),
         refreshDshConfiguration: (profileId) => this.refreshOwnerDshConfiguration(profileId),
         checkExtensions: (input) => { this.extensions.resolveTurn(input); },
-        closeSessionExtensions: (sessionId) => this.extensions.closeSession(sessionId, true),
+        closeSessionExtensions: (sessionId) => {
+          void this.browsers.releaseSession(sessionId);
+          return this.extensions.closeSession(sessionId, true);
+        },
         closeSidecarRuntime: (conversationId) =>
           this.sessions.conversationRuntimes.closeConversation(conversationId),
         event: (kind, payload) => {
@@ -3714,6 +3718,24 @@ export class Backend {
       tool === 'mcp_call'
         ? this.extensions.invokeApproved(grant, tool, args)
         : host.scopedResourceTool!(grant, tool, args);
+    const browserActor = (session_id: string) => {
+      let label = 'AI';
+      try {
+        const session = this.sessions.get(session_id);
+        const providers: Record<string, string> = {
+          antigravity: 'Gemini', gemini: 'Gemini', claude: 'Claude', codex: 'Codex',
+          minimax: 'MiniMax', dsh: 'DeepSeek', deepseek: 'DeepSeek', grok: 'Grok',
+        };
+        label = providers[session.provider] ?? session.provider;
+        const id = session.agent_profile?.profile_id;
+        if (id) label = this.agentProfiles.get(id).name.trim() || label;
+      } catch { /* A missing display profile does not affect tool access. */ }
+      return { session_id, label: label.slice(0, 20) };
+    };
+    host.onBrowserUploadPending = (grant, id) => {
+      if (this.taskBrowsers.canAccess(host, grant, id))
+        void this.browsers.indicateAgent(host, id, browserActor(grant.session_id), true).catch(() => {});
+    };
     host.browserTargetInfo = id => this.browsers.targetInfo(host, id);
     host.browserUploadScopeKey = grant => this.taskBrowsers.targetForGrant(host, grant)?.id ?? null;
     host.scopedResourceTool = async (grant, tool, args, beforeAction, options) => {
@@ -3751,6 +3773,7 @@ export class Backend {
           args as Parameters<TaskBrowsers['agentOpen']>[2],
           beforeAction,
         );
+        await this.browsers.indicateAgent(host, opened.browser_id, browserActor(grant.session_id)).catch(() => {});
         if (!this.sessions.conversationRuntimes.refreshToolCatalogForSession(grant.session_id)) {
           const convRow = this.db
             .prepare('SELECT conversation_id FROM conversation_turns WHERE id=?')
@@ -4011,7 +4034,7 @@ export class Backend {
         grant.id === 'local-owner'
           ? undefined
           : {
-              session_id: grant.session_id,
+              ...browserActor(grant.session_id),
               expected_revision: args.expected_revision as number | undefined,
               approvedUploadPaths: options?.approvedUploadPaths,
               protectedDirs: [host.config.state_dir],
@@ -4322,6 +4345,7 @@ export class Backend {
           session_id: sessionId,
           error: publicError(error),
         });
+        void this.browsers.releaseSession(sessionId);
         await this.extensions.closeSession(sessionId, true);
         if (this.sessions.live.has(sessionId)) await this.sessions.cancel(sessionId);
       }

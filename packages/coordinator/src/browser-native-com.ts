@@ -1,10 +1,16 @@
+import {
+  buildVisualCursorUpdateScript, buildVisualCursorDismissScript,
+  buildVisualCursorHideForScreenshotScript, buildVisualCursorRestoreAfterScreenshotScript,
+  shouldUseFastCursor, type BrowserVisualStepInput,
+  actionVisual, buildLocatedVisualCursorScript, type BrowserVisualTargetBox,
+} from './browser-visual-overlay.ts';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { ownerUploadPayload, resolveUploadPaths, type UploadContext } from './browser-actions.ts';
 import type { BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
 import type { StageFiles } from './browser-live.ts';
 import { webAiRecipe } from './browser-web-ai-hub.ts';
-import { snapshotPriorityElements } from './browser-snapshot-priority.ts';
+import { snapshotPriorityScript } from './browser-snapshot-priority.ts';
 import { spawnSync } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
@@ -16,13 +22,12 @@ import { CrossnodeError, id as idSchema } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { BrowserActionStepInput, BrowserBatchStepOutcome, BrowserEvalInput, BrowserEvalResult, BrowserScreenshotOptions } from './browser-actions.ts';
 import type { BrowserAxElement } from './browser-ax.ts';
-import type { BrowserActor, BrowserLiveFrame, BrowserLiveState } from './browser-live.ts';
+import { AGENT_LEASE_MS, type BrowserActor, type BrowserLiveFrame, type BrowserLiveState } from './browser-live.ts';
 import { publicBrowserTarget } from './browser-network.ts';
 import type { BrowserDiagnosticsSummary } from './browser-observer.ts';
 
 const OWNER_LEASE_MS = 30_000;
 const AUTOMATIC_OWNER_IDLE_MS = 2_500;
-const AGENT_LEASE_MS = 10_000;
 const MAX_EVAL_JSON_BYTES = 64 * 1024;
 const MAX_SCREENSHOT_BYTES = 1024 * 1024;
 const MAX_BRIDGE_RESPONSE_BYTES = 16 * 1024 * 1024;
@@ -523,7 +528,7 @@ function buildSnapshotScript(options: {
       treeLines.push(indent + line);
     }
 
-    const pinned = (${snapshotPriorityElements.toString()})(rootEl, cfg.prioritySelectors);
+    const pinned = (${snapshotPriorityScript})(rootEl, cfg.prioritySelectors);
     const regularBudget = Math.max(0, cfg.maxElements - pinned.size);
     let regularCount = 0;
     function walk(node, depth) {
@@ -711,145 +716,6 @@ function buildSomOverlayScript(enable: boolean): string {
   })()`;
 }
 
-/** Builds a lightweight Shadow-DOM-isolated AGY/CC visual agent cursor & ripple overlay script. */
-function buildAgentCursorScript(label: string, ripple: boolean): string {
-  return `((point) => {
-    const cfg = { ...${JSON.stringify({ label, ripple })}, x: point.x, y: point.y };
-    const rootTarget = document.documentElement || document.body;
-    if (!rootTarget) return false;
-
-    let ctrl = window.__crossnodeAgentCursor;
-    if (!ctrl || !ctrl.host || !ctrl.host.isConnected) {
-      document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => el.remove());
-      const host = document.createElement('div');
-      host.setAttribute('data-crossnode-agent-cursor', '1');
-      host.setAttribute('aria-hidden', 'true');
-      host.style.cssText = 'all:initial;position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;overflow:hidden;contain:layout style;';
-      const shadow = host.attachShadow({ mode: 'closed' });
-      const style = document.createElement('style');
-      style.textContent = [
-        ':host{all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647;}',
-        '.cn-cursor-wrap{position:fixed;left:0;top:0;pointer-events:none;will-change:transform,opacity;opacity:0;transition:transform 180ms cubic-bezier(0.22,1,0.36,1),opacity 220ms ease;}',
-        '.cn-cursor-wrap.visible{opacity:1;}',
-        '.cn-cursor-svg{display:block;width:24px;height:24px;filter:drop-shadow(0 2px 6px rgba(15,23,42,0.45));}',
-        '.cn-pill{position:absolute;left:16px;top:16px;display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;background:rgba(15,23,42,0.82);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);color:#f8fafc;border:1px solid rgba(255,255,255,0.18);box-shadow:0 4px 14px rgba(0,0,0,0.28);font:500 11px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;letter-spacing:0.01em;}',
-        '.cn-dot{width:6px;height:6px;border-radius:50%;background:#60a5fa;box-shadow:0 0 8px rgba(96,165,250,0.9);flex:none;}',
-        '.cn-ripple-layer{position:fixed;inset:0;pointer-events:none;overflow:hidden;}',
-        '.cn-ripple{position:fixed;left:0;top:0;width:28px;height:28px;margin-left:-14px;margin-top:-14px;border-radius:50%;border:2px solid rgba(96,165,250,0.92);background:rgba(59,130,246,0.16);box-shadow:0 0 0 1px rgba(255,255,255,0.45);pointer-events:none;animation:cn-ripple-expand 460ms cubic-bezier(0.16,1,0.3,1) forwards;}',
-        '@keyframes cn-ripple-expand{0%{transform:translate3d(var(--rx),var(--ry),0) scale(0.32);opacity:0.95;}100%{transform:translate3d(var(--rx),var(--ry),0) scale(1.95);opacity:0;}}'
-      ].join('');
-      const rippleLayer = document.createElement('div');
-      rippleLayer.className = 'cn-ripple-layer';
-
-      const wrap = document.createElement('div');
-      wrap.className = 'cn-cursor-wrap';
-      wrap.style.transform = 'translate3d(' + cfg.x + 'px,' + cfg.y + 'px,0)';
-
-      const ns = 'http://www.w3.org/2000/svg';
-      const svg = document.createElementNS(ns, 'svg');
-      svg.setAttribute('class', 'cn-cursor-svg');
-      svg.setAttribute('viewBox', '0 0 24 24');
-      svg.setAttribute('fill', 'none');
-      const path = document.createElementNS(ns, 'path');
-      path.setAttribute('d', 'M3.5 2.5L19.5 11.2L12.6 13.1L9.6 19.8L3.5 2.5Z');
-      path.setAttribute('fill', 'rgba(59,130,246,0.82)');
-      path.setAttribute('stroke', 'rgba(255,255,255,0.96)');
-      path.setAttribute('stroke-width', '1.75');
-      path.setAttribute('stroke-linejoin', 'round');
-      svg.appendChild(path);
-
-      const pill = document.createElement('div');
-      pill.className = 'cn-pill';
-      const dot = document.createElement('span');
-      dot.className = 'cn-dot';
-      const labelEl = document.createElement('span');
-      pill.append(dot, labelEl);
-
-      wrap.append(svg, pill);
-      shadow.append(style, rippleLayer, wrap);
-      rootTarget.append(host);
-
-      ctrl = {
-        host,
-        wrap,
-        labelEl,
-        rippleLayer,
-        fadeTimer: null,
-      };
-      try {
-        Object.defineProperty(window, '__crossnodeAgentCursor', {
-          value: ctrl,
-          configurable: true,
-          writable: true,
-          enumerable: false,
-        });
-      } catch {
-        window.__crossnodeAgentCursor = ctrl;
-      }
-    }
-
-    if (ctrl.fadeTimer) {
-      clearTimeout(ctrl.fadeTimer);
-      ctrl.fadeTimer = null;
-    }
-    ctrl.host.style.display = '';
-    ctrl.host.style.visibility = '';
-    ctrl.labelEl.textContent = String(cfg.label || '');
-    ctrl.wrap.style.transform = 'translate3d(' + cfg.x + 'px,' + cfg.y + 'px,0)';
-    ctrl.wrap.classList.add('visible');
-
-    if (cfg.ripple) {
-      const ring = document.createElement('span');
-      ring.className = 'cn-ripple';
-      ring.style.setProperty('--rx', cfg.x + 'px');
-      ring.style.setProperty('--ry', cfg.y + 'px');
-      ctrl.rippleLayer.append(ring);
-      setTimeout(() => { ring.remove(); }, 500);
-    }
-
-    ctrl.fadeTimer = setTimeout(() => {
-      if (ctrl && ctrl.wrap) ctrl.wrap.classList.remove('visible');
-    }, 2500);
-    return true;
-  })`;
-}
-
-function buildAgentCursorHideScript(): string {
-  return `(() => {
-    const ctrl = window.__crossnodeAgentCursor;
-    if (ctrl) {
-      if (ctrl.fadeTimer) {
-        clearTimeout(ctrl.fadeTimer);
-        ctrl.fadeTimer = null;
-      }
-      if (ctrl.wrap) ctrl.wrap.classList.remove('visible');
-      if (ctrl.rippleLayer) ctrl.rippleLayer.textContent = '';
-      if (ctrl.host) {
-        ctrl.host.style.display = 'none';
-        ctrl.host.style.visibility = 'hidden';
-      }
-    }
-    document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => {
-      el.style.display = 'none';
-      el.style.visibility = 'hidden';
-    });
-    return true;
-  })()`;
-}
-
-function buildAgentCursorDismissScript(): string {
-  return `(() => {
-    const ctrl = window.__crossnodeAgentCursor;
-    if (ctrl && ctrl.fadeTimer) {
-      clearTimeout(ctrl.fadeTimer);
-      ctrl.fadeTimer = null;
-    }
-    document.querySelectorAll('[data-crossnode-agent-cursor="1"]').forEach(el => el.remove());
-    try { delete window.__crossnodeAgentCursor; } catch { window.__crossnodeAgentCursor = undefined; }
-    return true;
-  })()`;
-}
-
 /** Fast in-page locator script resolving ref/selector/activeElement to CSS viewport center coordinates. */
 type InputTarget = {
   point?: { x: number; y: number };
@@ -894,7 +760,7 @@ function uploadTargetScript(step: NativeComActionStepInput, inspect: boolean, or
     if (!target || !inspect) return target;
     if (chosen === 'file_chooser') target.scrollIntoView({block:'center',inline:'center'});
     const rect = target.getBoundingClientRect();
-    return {mode: chosen, x: rect.left + rect.width/2, y: rect.top + rect.height/2};
+    return {mode: chosen, rect: {left:rect.left,top:rect.top,width:rect.width,height:rect.height,radius:parseFloat(getComputedStyle(target).borderRadius)||0}, x: rect.left + rect.width/2, y: rect.top + rect.height/2};
   })()`;
 }
 
@@ -996,7 +862,10 @@ function buildLocateTargetScript(spec: InputTarget): string {
     if (!center) {
       return { ok: false, code: 'ELEMENT_NOT_ACTIONABLE', message: 'Target element has no visible bounding box.' };
     }
-    return { ok: true, x: center.x, y: center.y, alreadyFocused };
+    const r = el.getBoundingClientRect();
+    const targetLabel = (el.getAttribute('aria-label') || (el.matches('button,a,[role=button]') && el.textContent) || '').trim().slice(0,12);
+    return { ok: true, x: center.x, y: center.y, alreadyFocused, targetLabel,
+      rect: {left:r.left, top:r.top, width:r.width, height:r.height, radius:parseFloat(st.borderRadius)||0} };
   })()`;
 }
 
@@ -1474,6 +1343,22 @@ export class NativeComDriver {
   private automaticOwner = false;
   private agentId: string | null = null;
   private agentExpires = 0;
+  private queued = 0;
+  private agentLabel = 'AI';
+  private leaseExpiryTimer?: ReturnType<typeof setTimeout>;
+
+  private renewAgent() {
+    this.agentExpires = Date.now() + AGENT_LEASE_MS;
+    clearTimeout(this.leaseExpiryTimer);
+    this.leaseExpiryTimer = setTimeout(() => {
+      if (!this.agentId || this.closed || this.mode !== 'agent') return;
+      if (this.queued) return this.renewAgent();
+      this.agentId = null;
+      void this.dismissVisualCursor();
+      this.emitState();
+    }, AGENT_LEASE_MS);
+    this.leaseExpiryTimer.unref();
+  }
 
   private url = 'about:blank';
   private title = '';
@@ -1670,36 +1555,62 @@ export class NativeComDriver {
     throw this.mapBridgeError(status, parsed);
   }
 
-  private async showAgentCursor(x: number, y: number, label: string, ripple: boolean): Promise<void> {
-    if (this.closed) return;
+  async showVisualCursor(input: BrowserVisualStepInput): Promise<number> {
+    if (this.closed || this.mode !== 'agent' || !this.agentId) return 0;
     this.cursorActive = true;
-    await this.evalRaw(`${buildAgentCursorScript(label, ripple)}(${JSON.stringify({ x, y })})`, false, 2_000).catch(() => {});
+    const script = buildVisualCursorUpdateScript({ agentName: this.agentLabel, fastMode: shouldUseFastCursor(), ...input });
+    const result = await this.evalRaw<{ glideMs?: number }>(script, false, 2000).catch(() => null);
+    return result?.glideMs ?? 0;
   }
 
-  private async hideAgentCursor(): Promise<void> {
-    if (this.closed) return;
-    await this.evalRaw(buildAgentCursorHideScript(), false, 2_000).catch(() => {});
+  async showAttentionCursor(label: string) {
+    await this.showVisualCursor({ mode: 'attention', label });
   }
 
-  private async dismissAgentCursor(): Promise<void> {
+  private async glide(step: NativeComActionStepInput, point?: {
+    x: number; y: number; rect?: BrowserVisualTargetBox; targetLabel?: string;
+  }, deadline = Date.now() + (step.timeout_ms ?? 5000)) {
+    const ms = await this.showVisualCursor({
+      ...actionVisual(step, point?.targetLabel), x: point?.x, y: point?.y, targetBox: point?.rect,
+    });
+    const delay = Math.min(ms, deadline - Date.now());
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+  }
+
+  private async hideAgentCursorForScreenshot() {
+    await this.evalRaw(buildVisualCursorHideForScreenshotScript(), false, 2000).catch(() => {});
+  }
+
+  private async restoreAgentCursorAfterScreenshot() {
+    await this.evalRaw(buildVisualCursorRestoreAfterScreenshotScript(), false, 2000).catch(() => {});
+  }
+
+  private async dismissVisualCursor() {
+    clearTimeout(this.leaseExpiryTimer);
     if (this.closed || !this.cursorActive) return;
     this.cursorActive = false;
-    await this.evalRaw(buildAgentCursorDismissScript(), false, 2_000).catch(() => {});
+    await this.evalRaw(buildVisualCursorDismissScript(), false, 2000).catch(() => {});
   }
 
-  private async locateTargetPoint(spec: InputTarget, label: string, ripple: boolean, destination?: InputTarget) {
-    type Point = { x: number; y: number };
+  private async locateTargetPoint(spec: InputTarget, step: NativeComActionStepInput, destination?: InputTarget) {
+    const deadline = Date.now() + (step.timeout_ms ?? 5000);
+    type Point = { x: number; y: number; rect?: BrowserVisualTargetBox; targetLabel?: string };
+    const visual = this.agentId && this.mode === 'agent' ? buildLocatedVisualCursorScript({
+      ...actionVisual(step), agentName: this.agentLabel, fastMode: shouldUseFastCursor(),
+    }) : null;
+    if (visual) this.cursorActive = true;
     const script = `(() => {
       const from = ${buildLocateTargetScript(spec)};
       if (!from.ok) return from;
       const to = ${destination ? buildLocateTargetScript(destination) : 'null'};
       if (to && !to.ok) return to;
-      try { ${buildAgentCursorScript(label, ripple)}(from); } catch { /* optional overlay */ }
-      return { ...from, to };
+      let glideMs = 0;
+      ${visual ? `try { glideMs = ${visual}(from).glideMs; } catch { /* optional feedback */ }` : ''}
+      return { ...from, to, glideMs };
     })()`;
     const res = await this.evalRaw<{
       ok?: boolean; code?: string; message?: string;
-      x?: number; y?: number; alreadyFocused?: boolean; to?: Point;
+      x?: number; y?: number; rect?: BrowserVisualTargetBox; targetLabel?: string; glideMs?: number; alreadyFocused?: boolean; to?: Point;
     } | null>(script);
     if (!res || res.ok !== true || typeof res.x !== 'number' || typeof res.y !== 'number') {
       fail(
@@ -1707,16 +1618,19 @@ export class NativeComDriver {
         typeof res?.message === 'string' && res.message ? res.message : 'Unable to locate target element.',
       );
     }
-    this.cursorActive = true;
-    return { x: res.x, y: res.y, alreadyFocused: Boolean(res.alreadyFocused), to: res.to };
+    const point = { x: res.x, y: res.y, rect: res.rect, targetLabel: res.targetLabel };
+    const delay = Math.min(res.glideMs ?? 0, deadline - Date.now());
+    if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+    return { ...point, alreadyFocused: Boolean(res.alreadyFocused), to: res.to };
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
     this.requireOpen();
+    this.queued++;
     const result = this.tail.then(async () => {
       this.requireOpen();
       return work();
-    });
+    }).finally(() => { this.queued--; });
     this.tail = result.then(
       () => {},
       () => {},
@@ -1800,8 +1714,11 @@ export class NativeComDriver {
     if (this.agentId && this.agentId !== actor.session_id && this.agentExpires > Date.now()) {
       fail('BROWSER_BUSY', 'Another Agent currently controls this page. Read again after its lease ends.');
     }
+    const changed = this.agentId !== actor.session_id;
     this.agentId = actor.session_id;
-    this.agentExpires = Date.now() + AGENT_LEASE_MS;
+    this.agentLabel = actor.label?.trim() || (changed ? 'AI' : this.agentLabel);
+    this.renewAgent();
+    if (changed) this.emitState();
   }
 
   private assertAgent(actor: BrowserActor | undefined, epoch: number): void {
@@ -1853,9 +1770,7 @@ export class NativeComDriver {
         this.pageRevision++;
         return await work(epoch);
       } finally {
-        if (actor && this.mode === 'agent') {
-          this.agentExpires = Date.now() + AGENT_LEASE_MS;
-        }
+        if (actor && this.agentId === actor.session_id) this.renewAgent();
       }
     });
   }
@@ -1867,7 +1782,7 @@ export class NativeComDriver {
     if (this.mode === 'owner' && this.ownerId === ownerId && this.ownerExpires > Date.now()) {
       this.automaticOwner = automatic;
       this.ownerExpires = Date.now() + ttl;
-      await this.dismissAgentCursor();
+      await this.dismissVisualCursor();
       this.emitState();
       return this.state();
     }
@@ -1878,7 +1793,7 @@ export class NativeComDriver {
     this.ownerExpires = Date.now() + ttl;
     this.agentId = null;
     this.agentExpires = 0;
-    await this.dismissAgentCursor();
+    await this.dismissVisualCursor();
     this.record?.('control.owner', { control_epoch: epoch, automatic });
     this.emitState();
     return this.state();
@@ -1905,9 +1820,11 @@ export class NativeComDriver {
     idSchema.parse(sessionId);
     this.requireOpen();
     if (this.mode === 'agent' && this.agentId === sessionId) {
+      // Prevent an in-flight glide or wait from reacquiring a released session.
+      if (this.queued) this.controlEpoch++;
       this.agentId = null;
       this.agentExpires = 0;
-      await this.dismissAgentCursor();
+      await this.dismissVisualCursor();
       this.record?.('control.agent_released', { session_id: sessionId });
       this.emitState();
     }
@@ -1957,6 +1874,7 @@ export class NativeComDriver {
         waitMs + 5_000,
       );
       this.applyBridgeState(next);
+      await this.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
       return next;
     }
     const baseUrl = /^https?:\/\//i.test(this.url) ? this.url : undefined;
@@ -1967,11 +1885,13 @@ export class NativeComDriver {
       waitMs + 5_000,
     );
     this.applyBridgeState(next);
+    await this.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
     return next;
   }
 
-  async captureSnapshot(options: NativeComSnapshotOptions = {}): Promise<NativeComSnapshotData> {
+  async captureSnapshot(options: NativeComSnapshotOptions = {}, visual = true): Promise<NativeComSnapshotData> {
     this.requireOpen();
+    if (visual && !options.som_annotate) await this.showVisualCursor({ mode: 'reading', label: '正在读取页面…' });
     const detail = options.detail ?? 'full';
     const maxTextChars = options.max_text_chars ?? (detail === 'full' ? 60_000 : 4_000);
     const maxElements = options.max_elements ?? (detail === 'full' ? 100 : 25);
@@ -1999,6 +1919,7 @@ export class NativeComDriver {
     if (typeof data.url === 'string' && data.url) {
       if (data.url !== this.url) {
         this.url = data.url;
+        if (!visual && !options.som_annotate) await this.showVisualCursor({ mode: 'reading', label: '正在读取页面…' });
         this.docEpoch++;
         this.pageRevision++;
       }
@@ -2178,6 +2099,7 @@ export class NativeComDriver {
   }
 
   private async upload(step: NativeComActionStepInput, assertControl: () => void, ctx: UploadContext) {
+    const deadline = Date.now() + (step.timeout_ms ?? 5000);
     const epoch = this.docEpoch;
     const origin = new URL(this.url).origin;
     const check = () => {
@@ -2196,12 +2118,13 @@ export class NativeComDriver {
       const files = await resolveUploadPaths(ctx, step.paths);
       check();
       progress('uploading');
-      const target = await this.evalRaw<{ mode: 'input' | 'file_chooser' | 'paste' | 'drop'; x: number; y: number } | null>(
+      const target = await this.evalRaw<{ mode: 'input' | 'file_chooser' | 'paste' | 'drop'; x: number; y: number; rect?: BrowserVisualTargetBox } | null>(
         uploadTargetScript(step, true, origin));
       if (!target || !['input', 'file_chooser', 'drop', 'paste'].includes(target.mode))
         fail('ELEMENT_NOT_ACTIONABLE', 'Choose an available upload target.');
       if (!files.length && target.mode !== 'input') fail('INVALID_REQUEST', 'Only file inputs can be cleared.');
       check();
+      await this.glide(step, target, deadline);
       const rechecked = await resolveUploadPaths(ctx, step.paths);
       check();
       if (files.length !== rechecked.length || files.some((file, i) => file !== rechecked[i]))
@@ -2213,8 +2136,10 @@ export class NativeComDriver {
           : { target_script: uploadTargetScript({ ...step, upload_mode: target.mode }, false, origin) }),
       }, timeout + 15000);
       progress('done');
+      await this.showVisualCursor({ mode: 'upload', label: '已上传', targetBox: target.rect });
     } catch (error) {
       progress('error');
+      await this.showVisualCursor({ mode: 'upload', label: '上传失败', targetBox: null });
       throw error;
     }
   }
@@ -2263,13 +2188,18 @@ export class NativeComDriver {
     assertControl();
     if (step.action === 'upload' || step.action === 'drop_files') return this.upload(step, assertControl, upload);
     if (step.action === 'wait_for' || step.action === 'wait') {
-      return this.runWaitFor(step as BrowserActionStepInput, assertControl);
+      await this.showVisualCursor(actionVisual(step));
+      try {
+        return await this.runWaitFor(step as BrowserActionStepInput, assertControl);
+      } finally {
+        await this.showVisualCursor({ mode: 'thinking', label: this.agentLabel + ' 思考中…' });
+      }
     }
 
     const modMask = modifiersToBitmask(step.modifiers);
 
     if (step.action === 'click' || step.action === 'dblclick') {
-      const target = await this.locateTargetPoint(step, step.action === 'dblclick' ? '双击' : '点击', true);
+      const target = await this.locateTargetPoint(step, step);
       assertControl();
       const clickCount = step.action === 'dblclick' ? 2 : (step.click_count ?? 1);
       const handled = await this.postInput({
@@ -2285,7 +2215,7 @@ export class NativeComDriver {
     }
 
     if (step.action === 'hover') {
-      const target = await this.locateTargetPoint(step, '悬停', false);
+      const target = await this.locateTargetPoint(step, step);
       assertControl();
       const handled = await this.postInput({
         kind: 'hover',
@@ -2298,7 +2228,8 @@ export class NativeComDriver {
     }
 
     if (step.action === 'drag') {
-      const from = await this.locateTargetPoint(step, '拖拽', true, {
+      const deadline = Date.now() + (step.timeout_ms ?? 5000);
+      const from = await this.locateTargetPoint(step, step, {
         ref: step.target_ref,
         selector: step.target_selector,
         point: step.target_point,
@@ -2306,6 +2237,11 @@ export class NativeComDriver {
       assertControl();
       const to = from.to;
       if (!to) fail('ELEMENT_NOT_ACTIONABLE', 'Unable to locate drag destination.');
+      const glideMs = await this.showVisualCursor({
+        mode: 'acting', label: '拖拽中…', x: to.x, y: to.y, targetBox: to.rect, ripple: true,
+      });
+      const arrival = Math.min(deadline, Date.now() + glideMs);
+      assertControl();
       const handled = await this.postInput({
         kind: 'drag',
         from_x: from.x,
@@ -2315,27 +2251,25 @@ export class NativeComDriver {
         steps: 8,
         ...(modMask > 0 ? { modifiers: modMask } : {}),
       });
-      if (handled) {
-        await this.showAgentCursor(to.x, to.y, '拖拽', false);
-      } else {
-        await this.runLegacyDomAction(step);
-      }
+      if (!handled) await this.runLegacyDomAction(step);
+      const remaining = arrival - Date.now();
+      if (remaining > 0) await new Promise(resolve => setTimeout(resolve, remaining));
       return;
     }
 
     if (step.action === 'scroll') {
       const hasTarget = Boolean(step.ref || step.selector || step.point);
       const pos = hasTarget
-        ? await this.locateTargetPoint(step, '滚动', false)
+        ? await this.locateTargetPoint(step, step)
         : {
             x: Math.round((this.width > 0 ? this.width : 800) / 2),
             y: Math.round((this.height > 0 ? this.height : 600) / 2),
             alreadyFocused: false,
           };
-      assertControl();
       const deltaX = typeof step.delta_x === 'number' && Number.isFinite(step.delta_x) ? step.delta_x : 0;
       const deltaY = typeof step.delta_y === 'number' && Number.isFinite(step.delta_y) ? step.delta_y : 480;
-      if (!hasTarget) await this.showAgentCursor(pos.x, pos.y, '滚动', false);
+      if (!hasTarget) await this.glide(step, pos);
+      assertControl();
       const handled = await this.postInput({
         kind: 'wheel',
         x: pos.x,
@@ -2355,7 +2289,7 @@ export class NativeComDriver {
         selector: step.selector,
         point: step.point,
         allowActiveElement: !hasExplicitTarget,
-      }, '输入', true);
+      }, step);
       assertControl();
 
       const actions: NativeComInputAction[] = [];
@@ -2399,7 +2333,7 @@ export class NativeComDriver {
       const keyAction = parsePressChordToKeyAction(String(step.value || 'Enter'), step.modifiers);
       const hasTarget = Boolean(step.ref || step.selector || step.point);
       if (hasTarget) {
-        const target = await this.locateTargetPoint(step, '点击', true);
+        const target = await this.locateTargetPoint(step, step);
         assertControl();
         const handled = await this.postInput({
           actions: [
@@ -2410,12 +2344,17 @@ export class NativeComDriver {
         if (!handled) await this.runLegacyDomAction(step);
         return;
       }
+      await this.glide(step);
       assertControl();
       const handled = await this.postInput(keyAction);
       if (!handled) await this.runLegacyDomAction(step);
       return;
     }
 
+    if (['select', 'check', 'uncheck'].includes(step.action)) {
+      await this.locateTargetPoint(step, step);
+      assertControl();
+    }
     await this.runLegacyDomAction(step);
   }
 
@@ -2511,6 +2450,7 @@ export class NativeComDriver {
   }
 
   async evaluateExpression(input: BrowserEvalInput): Promise<BrowserEvalResult> {
+    await this.showVisualCursor({ mode: 'reading', label: '检查页面…' });
     this.requireOpen();
     const timeoutMs = Math.max(100, Math.min(10_000, input.timeout_ms ?? 5_000));
     const awaitPromise = input.await_promise !== false;
@@ -2706,7 +2646,7 @@ export class NativeComDriver {
     const format = options.format ?? 'auto';
     let overlayInjected = false;
     try {
-      await this.hideAgentCursor();
+      await this.hideAgentCursorForScreenshot();
       let elementClip: { x: number; y: number; width: number; height: number; vw: number; vh: number } | null = null;
       if (options.ref || options.selector) {
         const clipRes = await this.evalRaw<{ found?: boolean; x?: number; y?: number; width?: number; height?: number; vw?: number; vh?: number }>(
@@ -2786,6 +2726,7 @@ export class NativeComDriver {
         compressed: mimeType === 'image/jpeg',
       };
     } finally {
+      await this.restoreAgentCursorAfterScreenshot();
       if (overlayInjected) {
         await this.evalRaw(buildSomOverlayScript(false)).catch(() => {});
       }
@@ -2798,12 +2739,13 @@ export class NativeComDriver {
 
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
+    const dismiss = this.dismissVisualCursor();
     this.closed = true;
     this.controlEpoch++;
     this.ownerId = null;
     this.agentId = null;
     this.stateListeners.clear();
-    this.closePromise = this.postBridge('/v1/close', {}, 5_000)
+    this.closePromise = dismiss.then(() => this.postBridge('/v1/close', {}, 5_000))
       .then(() => {})
       .catch(() => {});
     return this.closePromise;
