@@ -1,3 +1,9 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { ownerUploadPayload, resolveUploadPaths, type UploadContext } from './browser-actions.ts';
+import type { BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
+import type { StageFiles } from './browser-live.ts';
+import { webAiRecipe } from './browser-web-ai-hub.ts';
 import { snapshotPriorityElements } from './browser-snapshot-priority.ts';
 import { spawnSync } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -851,6 +857,47 @@ type InputTarget = {
   selector?: string;
   allowActiveElement?: boolean;
 };
+function uploadTargetScript(step: NativeComActionStepInput, inspect: boolean, origin: string) {
+  const { ref, selector, point } = step;
+  const mode = step.action === 'drop_files' ? 'drop' : step.upload_mode ?? 'auto';
+  return `(() => {
+    const {ref, selector, point, mode, inspect, origin} = ${JSON.stringify({ ref, selector, point, mode, inspect, origin })};
+    if (location.origin !== origin) return null;
+    function deep(root, selector) {
+      const matches = [...root.querySelectorAll(selector)];
+      for (const child of root.querySelectorAll('*'))
+        if (child.shadowRoot) matches.push(...deep(child.shadowRoot, selector));
+      return matches;
+    }
+    const input = 'input[type=file]';
+    const unique = list => list.length === 1 ? list[0] : null;
+    let el;
+    if (ref) el = window.__crossnodeRefs?.map?.[ref];
+    else if (point) {
+      el = document.elementFromPoint(point.x, point.y);
+      while (el?.shadowRoot) {
+        const child = el.shadowRoot.elementFromPoint(point.x, point.y);
+        if (!child || child === el) break;
+        el = child;
+      }
+    } else if (selector) el = deep(document, selector)[0];
+    else el = ['drop','paste'].includes(mode) ? document.body : unique(deep(document, input)) || document.body;
+    if (!el?.isConnected) return null;
+    const label = el.closest('label');
+    let file = el.matches(input) ? el : label?.control?.matches(input) ? label.control : unique(deep(el, input));
+    if (!file && el.parentElement && el !== document.body)
+      file = unique([...el.parentElement.children].filter(n => n.matches(input)));
+    const button = el.closest('button,[role=button],label,input[type=button]');
+    const editor = el.isContentEditable || el.matches('textarea,input[type=text],input:not([type])');
+    const chosen = mode !== 'auto' ? mode : file ? 'input' : button ? 'file_chooser' : editor ? 'paste' : 'drop';
+    const target = chosen === 'input' ? file : chosen === 'file_chooser' ? button || el : el;
+    if (!target || !inspect) return target;
+    if (chosen === 'file_chooser') target.scrollIntoView({block:'center',inline:'center'});
+    const rect = target.getBoundingClientRect();
+    return {mode: chosen, x: rect.left + rect.width/2, y: rect.top + rect.height/2};
+  })()`;
+}
+
 function buildLocateTargetScript(spec: InputTarget): string {
   if (spec.point) {
     const { x, y } = spec.point;
@@ -1443,6 +1490,7 @@ export class NativeComDriver {
   private snapshotId = 0;
   private lastTreeRecord?: { snapshot_id: number; lines: string[] };
   private cursorActive = false;
+  private lastUpload?: BrowserUploadProgress;
 
   constructor(options: NativeComDriverOptions) {
     this.browserId = options.browserId;
@@ -1682,6 +1730,7 @@ export class NativeComDriver {
     const agentActive = this.mode === 'agent' && this.agentId !== null && this.agentExpires > now;
     return {
       browser_id: this.browserId,
+      upload: this.lastUpload,
       mode: this.mode,
       control_epoch: this.controlEpoch,
       owner_id: this.mode === 'owner' ? this.ownerId : null,
@@ -2128,12 +2177,91 @@ export class NativeComDriver {
     await this.refreshState().catch(() => {});
   }
 
+  private async upload(step: NativeComActionStepInput, assertControl: () => void, ctx: UploadContext) {
+    const epoch = this.docEpoch;
+    const origin = new URL(this.url).origin;
+    const check = () => {
+      assertControl();
+      ctx.beforeUpload?.();
+      if (epoch !== this.docEpoch || new URL(this.url).origin !== origin)
+        fail('BROWSER_PAGE_CHANGED', 'Upload destination changed.');
+    };
+    const names = (step.paths ?? []).map(file => path.basename(file));
+    const progress = (state: BrowserUploadProgress['state']) => {
+      this.lastUpload = { state, files: names, total: names.length };
+      ctx.onUpload?.(this.lastUpload);
+      this.emitState();
+    };
+    try {
+      const files = await resolveUploadPaths(ctx, step.paths);
+      check();
+      progress('uploading');
+      const target = await this.evalRaw<{ mode: 'input' | 'file_chooser' | 'paste' | 'drop'; x: number; y: number } | null>(
+        uploadTargetScript(step, true, origin));
+      if (!target || !['input', 'file_chooser', 'drop', 'paste'].includes(target.mode))
+        fail('ELEMENT_NOT_ACTIONABLE', 'Choose an available upload target.');
+      if (!files.length && target.mode !== 'input') fail('INVALID_REQUEST', 'Only file inputs can be cleared.');
+      check();
+      const rechecked = await resolveUploadPaths(ctx, step.paths);
+      check();
+      if (files.length !== rechecked.length || files.some((file, i) => file !== rechecked[i]))
+        fail('SCOPE_DENIED', 'Upload paths changed while selecting the target.');
+      const timeout = Math.min(15000, Math.max(1000, step.timeout_ms ?? 5000));
+      await this.postBridge('/v1/upload', {
+        mode: target.mode, files, timeout_ms: timeout, expected_origin: origin,
+        ...(target.mode === 'file_chooser' ? { click_x: target.x, click_y: target.y }
+          : { target_script: uploadTargetScript({ ...step, upload_mode: target.mode }, false, origin) }),
+      }, timeout + 15000);
+      progress('done');
+    } catch (error) {
+      progress('error');
+      throw error;
+    }
+  }
+
+  async attachFiles(input: StageFiles) {
+    const check = () => {
+      this.requireOpen();
+      this.expireOwner();
+      if (this.mode !== 'owner' || this.ownerId !== input.owner_id || this.controlEpoch !== input.control_epoch)
+        fail('BROWSER_CONTROL_CHANGED', 'Browser control changed.');
+      if (input.page_revision !== this.pageRevision || input.viewport_epoch !== this.viewportEpoch)
+        fail('BROWSER_PAGE_CHANGED', 'The attachment destination changed.');
+    };
+    check();
+    const payload = ownerUploadPayload(input.files);
+    return this.enqueue(async () => {
+      check();
+      const recipe = webAiRecipe(this.url);
+      if (!recipe) fail('SCOPE_DENIED', 'Attachments require an available Web AI composer.');
+      const root = await mkdtemp(path.join(tmpdir(), 'crossnode-attach-'));
+      try {
+        const paths: string[] = [];
+        for (const [index, file] of payload.entries()) {
+          const dir = path.join(root, String(index));
+          await mkdir(dir);
+          const dest = path.join(dir, file.name);
+          await writeFile(dest, file.buffer, { flag: 'wx' });
+          paths.push(dest);
+        }
+        await this.upload({ action: 'upload', paths, selector: recipe.editor, upload_mode: input.mode }, check,
+          { uploadRoot: root });
+        this.pageRevision++;
+        return this.state();
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   async executeStep(
     step: NativeComActionStepInput,
     assertControl: () => void,
+    upload: UploadContext = {},
   ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
     this.requireOpen();
     assertControl();
+    if (step.action === 'upload' || step.action === 'drop_files') return this.upload(step, assertControl, upload);
     if (step.action === 'wait_for' || step.action === 'wait') {
       return this.runWaitFor(step as BrowserActionStepInput, assertControl);
     }
@@ -2294,6 +2422,7 @@ export class NativeComDriver {
   async executeBatch(
     input: { steps: BrowserActionStepInput[]; stop_on_error?: boolean },
     actor?: BrowserActor,
+    upload: UploadContext = actor ?? {},
   ): Promise<{
     outcomes: BrowserBatchStepOutcome[];
     halted: boolean;
@@ -2339,6 +2468,7 @@ export class NativeComDriver {
             () => {
               this.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
             },
+            upload,
           );
           outcomes.push({
             index,

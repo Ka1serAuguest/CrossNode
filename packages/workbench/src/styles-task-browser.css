@@ -249,3 +249,25 @@
   .task-browser-mobile-back { display: flex; align-items: center; justify-content: center; gap: 5px; background: var(--paper); border: 0; border-top: 1px solid var(--line); color: var(--ink-2); font: inherit; font-size: 12px; min-height: 34px; cursor: pointer; }
 }
 @media (prefers-reduced-motion: reduce) { .task-browser-resizer::after { transition: none; } }
+
+.browser-upload-grant {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 45%;
+  padding: 1px 4px 1px 9px;
+  border-radius: 20px;
+  background: var(--saffron-tint);
+  color: var(--saffron-ink);
+  font-size: 11px;
+}
+.browser-upload-grant > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browser-upload-grant button {
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  color: inherit;
+  font-size: 15px;
+  padding: 2px 5px;
+}

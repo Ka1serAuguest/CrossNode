@@ -1336,10 +1336,27 @@ mod win {
         step: InputProtocolStep,
         timeout: Duration,
     ) -> Result<(), (u16, String)> {
-        let (tx, rx) = oneshot::channel::<Result<(), (u16, String)>>();
+        invoke_cdp_method_json(
+            window,
+            browser_id,
+            use_popup,
+            step.method.as_str(),
+            step.params.to_string(),
+            timeout,
+        )
+        .map(|_| ())
+    }
+
+    fn invoke_cdp_method_json(
+        window: &WebviewWindow,
+        browser_id: &str,
+        use_popup: bool,
+        method_name: &'static str,
+        params_json: String,
+        timeout: Duration,
+    ) -> Result<Value, (u16, String)> {
+        let (tx, rx) = oneshot::channel::<Result<Value, (u16, String)>>();
         let bid = browser_id.to_owned();
-        let method_name = step.method.as_str();
-        let params_json = step.params.to_string();
         window
             .run_on_main_thread(move || {
                 let Some(t) = tab(&bid) else {
@@ -1360,9 +1377,11 @@ mod win {
                         &HSTRING::from(method_name),
                         &HSTRING::from(params_json),
                         &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                            move |status, _data| {
+                            move |status, data| {
                                 if let Some(sender) = cb_slot.borrow_mut().take() {
-                                    let out = status.map(|_| ()).map_err(|e| (500, err(e)));
+                                    let out = status.map_err(|e| (500, err(e))).and_then(|_| {
+                                        serde_json::from_str(&data).map_err(|e| (500, err(e)))
+                                    });
                                     let _ = sender.send(out);
                                 }
                                 Ok(())
@@ -1380,7 +1399,7 @@ mod win {
 
         match wait_with_timeout(timeout, rx) {
             Ok(res) => res,
-            Err((504, _)) => Err((504, err("WebView2 input operation timed out"))),
+            Err((504, _)) => Err((504, err("WebView2 protocol operation timed out"))),
             Err(error) => Err(error),
         }
     }
@@ -1440,6 +1459,253 @@ mod win {
         })
     }
 
+    struct UploadPayload {
+        mode: String,
+        files: Vec<String>,
+        target: String,
+        expected_origin: Option<String>,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    }
+
+    fn parse_upload_payload(body: &Value) -> Result<UploadPayload, (u16, String)> {
+        let mode = body["mode"].as_str().unwrap_or_default();
+        if !matches!(mode, "input" | "file_chooser" | "drop" | "paste") {
+            return Err((400, err("Invalid upload mode")));
+        }
+        let list = body["files"]
+            .as_array()
+            .filter(|a| a.len() <= 20 && (mode == "input" || !a.is_empty()))
+            .ok_or_else(|| (400, err("Invalid upload file count")))?;
+        let mut files = Vec::new();
+        for item in list {
+            let raw = item
+                .as_str()
+                .ok_or_else(|| (400, err("Invalid upload path")))?;
+            let file = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{unc}")
+            } else {
+                raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned()
+            };
+            let path = std::path::Path::new(&file);
+            let name = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or_default()
+                .trim_end_matches(['.', ' '])
+                .to_ascii_lowercase();
+            if !path.is_absolute()
+                || name.starts_with(".env")
+                || name.contains(':')
+                || matches!(
+                    name.as_str(),
+                    ".npmrc" | ".netrc" | "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+                )
+                || [".pem", ".key", ".p12", ".pfx"]
+                    .iter()
+                    .any(|ext| name.ends_with(ext))
+                || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+            {
+                return Err((
+                    400,
+                    err("Expected a regular, non-sensitive absolute upload file"),
+                ));
+            }
+            files.push(file);
+        }
+        let target = body["target_script"].as_str().unwrap_or_default();
+        let coord = |key: &str| {
+            body[key]
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .map(|n| n.clamp(0., MAX_INPUT_COORD))
+                .ok_or_else(|| (400, err("Missing chooser coordinates")))
+        };
+        let (x, y) = if mode == "file_chooser" {
+            (coord("click_x")?, coord("click_y")?)
+        } else {
+            if target.trim().is_empty() || target.len() > 32768 {
+                return Err((400, err("Invalid upload target")));
+            }
+            (0., 0.)
+        };
+        Ok(UploadPayload {
+            mode: mode.to_owned(),
+            files,
+            target: target.to_owned(),
+            expected_origin: body["expected_origin"].as_str().map(str::to_owned),
+            x,
+            y,
+            timeout: Duration::from_millis(
+                body["timeout_ms"]
+                    .as_u64()
+                    .unwrap_or(5000)
+                    .clamp(1000, 15000),
+            ),
+        })
+    }
+
+    // Receivers are apartment-bound. Keep the exact receiver alive until cleanup, even if the popup closes.
+    thread_local! {
+        static CHOOSERS: RefCell<std::collections::HashMap<String, (ICoreWebView2DevToolsProtocolEventReceiver, i64)>> = RefCell::default();
+    }
+
+    fn upload_files(
+        window: &WebviewWindow,
+        id: &str,
+        popup: bool,
+        p: UploadPayload,
+    ) -> Result<Value, (u16, String)> {
+        let call = |method, params: Value| {
+            invoke_cdp_method_json(window, id, popup, method, params.to_string(), p.timeout)
+        };
+        if p.mode == "file_chooser" {
+            let bid = id.to_owned();
+            let key = bid.clone();
+            let (send, event) = oneshot::channel();
+            run_main_async(window, p.timeout, move |ready| {
+                let result = (|| unsafe {
+                    let t = tab(&bid).ok_or_else(|| (404, err("Tab not found")))?;
+                    let receiver = t
+                        .target_core(popup)
+                        .and_then(|c| {
+                            c.GetDevToolsProtocolEventReceiver(w!("Page.fileChooserOpened"))
+                        })
+                        .map_err(|e| (500, err(e)))?;
+                    let mut token = 0;
+                    let mut sender = Some(send);
+                    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+                        move |_, args| {
+                            if let Some(args) = args
+                                && let Some(tx) = sender.take()
+                            {
+                                let mut ptr = PWSTR::null();
+                                args.ParameterObjectAsJson(&mut ptr)?;
+                                let _ = tx.send(take_pwstr(ptr));
+                            }
+                            Ok(())
+                        },
+                    ));
+                    CHOOSERS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        if map.contains_key(&bid) {
+                            return Err((409, err("File chooser already active")));
+                        }
+                        receiver
+                            .add_DevToolsProtocolEventReceived(&handler, &mut token)
+                            .map_err(|e| (500, err(e)))?;
+                        map.insert(bid.clone(), (receiver, token));
+                        Ok(())
+                    })
+                })();
+                if ready.send(result).is_err_and(|r| r.is_ok()) {
+                    remove_chooser(&bid);
+                }
+            })?;
+            let result = (|| {
+                call("Page.enable", json!({}))?;
+                call(
+                    "Page.setInterceptFileChooserDialog",
+                    json!({"enabled":true}),
+                )?;
+                for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                    let mut params = json!({"type":kind,"x":p.x,"y":p.y});
+                    if kind != "mouseMoved" {
+                        params["button"] = json!("left");
+                        params["clickCount"] = json!(1);
+                    }
+                    call("Input.dispatchMouseEvent", params)?;
+                }
+                let data = wait_with_timeout(p.timeout, event)?;
+                // A trusted click may navigate before the chooser event arrives.
+                if let Some(origin) = p.expected_origin.as_deref() {
+                    let current = call(
+                        "Runtime.evaluate",
+                        json!({"expression":"location.origin","returnByValue":true}),
+                    )?;
+                    if current["result"]["value"].as_str() != Some(origin) {
+                        return Err((409, err("File chooser destination changed")));
+                    }
+                }
+                let node = serde_json::from_str::<Value>(&data)
+                    .ok()
+                    .and_then(|v| v["backendNodeId"].as_u64())
+                    .ok_or_else(|| (400, err("No file input in chooser event")))?;
+                call(
+                    "DOM.setFileInputFiles",
+                    json!({"backendNodeId":node,"files":p.files}),
+                )
+            })();
+            let disabled = call(
+                "Page.setInterceptFileChooserDialog",
+                json!({"enabled":false}),
+            );
+            let removed = run_main_async(window, p.timeout, move |tx| {
+                remove_chooser(&key);
+                let _ = tx.send(Ok(()));
+            });
+            result?;
+            disabled?;
+            removed?;
+        } else {
+            let input = p.mode == "input";
+            let expression = if input {
+                p.target.as_str()
+            } else {
+                "(() => { const i=document.createElement('input'); i.type='file'; i.multiple=true; return i; })()"
+            };
+            let evaluated = call(
+                "Runtime.evaluate",
+                json!({"expression":expression,"returnByValue":false,"userGesture":true}),
+            )?;
+            let object = evaluated["result"]["objectId"]
+                .as_str()
+                .ok_or_else(|| (400, err("Upload target unavailable")))?;
+            let result = (|| {
+                call(
+                    "DOM.setFileInputFiles",
+                    json!({"objectId":object,"files":p.files}),
+                )?;
+                let function = if input {
+                    "function(){for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true,composed:true}));}".to_owned()
+                } else {
+                    r#"function(mode){
+                        const el=(TARGET);
+                        if(!el) throw Error('Upload target unavailable');
+                        const types={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',gif:'image/gif',avif:'image/avif',svg:'image/svg+xml',heic:'image/heic',pdf:'application/pdf',md:'text/markdown',txt:'text/plain',csv:'text/csv',json:'application/json',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',mp3:'audio/mpeg',wav:'audio/wav',zip:'application/zip',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
+                        const data=new DataTransfer();
+                        for(const f of this.files){
+                            const type=types[f.name.split('.').pop().toLowerCase()];
+                            data.items.add(type && type!==f.type ? new File([f],f.name,{type,lastModified:f.lastModified}) : f);
+                        }
+                        const r=el.getBoundingClientRect();
+                        const opts={bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2};
+                        if(mode==='paste')el.dispatchEvent(new ClipboardEvent('paste',{...opts,clipboardData:data}));
+                        else for(const type of ['dragenter','dragover','drop'])el.dispatchEvent(new DragEvent(type,{...opts,dataTransfer:data}));
+                    }"#.replace("TARGET",&p.target)
+                };
+                let response = call(
+                    "Runtime.callFunctionOn",
+                    json!({"objectId":object,"functionDeclaration":function,"arguments":[{"value":p.mode}],"userGesture":true}),
+                )?;
+                if response.get("exceptionDetails").is_some() {
+                    return Err((400, err("Upload dispatch failed")));
+                }
+                Ok(())
+            })();
+            let _ = call("Runtime.releaseObject", json!({"objectId":object}));
+            result?;
+        }
+        Ok(json!({"ok":true}))
+    }
+
+    fn remove_chooser(id: &str) {
+        if let Some((receiver, token)) = CHOOSERS.with(|map| map.borrow_mut().remove(id)) {
+            let _ = unsafe { receiver.remove_DevToolsProtocolEventReceived(token) };
+        }
+    }
+
     fn dispatch_bridge_endpoint(
         window: &WebviewWindow,
         path: &str,
@@ -1477,6 +1743,12 @@ mod win {
                 });
                 wait_with_timeout(Duration::from_secs(20), rx)?
             }
+            "/v1/upload" => upload_files(
+                window,
+                &browser_id,
+                body["use_popup"].as_bool().unwrap_or(false),
+                parse_upload_payload(body)?,
+            ),
             "/v1/state" => bridge_tab_state(window, browser_id),
             "/v1/navigate" => {
                 let url = body["url"]
@@ -2683,6 +2955,75 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn upload_payload_validation() {
+            let dir = std::env::temp_dir().join(format!(
+                "crossnode-upload-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&dir).unwrap();
+            let file = dir.join("example.txt");
+            std::fs::write(&file, b"x").unwrap();
+            let mut body = json!({"target_script":"document.body","click_x":-1,"click_y":999999});
+            for mode in ["input", "file_chooser", "drop", "paste", "unknown"] {
+                body["mode"] = json!(mode);
+                body["files"] = json!([]);
+                assert_eq!(parse_upload_payload(&body).is_ok(), mode == "input");
+                body["files"] = json!([std::fs::canonicalize(&file).unwrap()]);
+                let parsed = parse_upload_payload(&body);
+                assert_eq!(parsed.is_ok(), mode != "unknown");
+                if let Ok(p) = parsed {
+                    assert_eq!(p.files[0], file.to_string_lossy());
+                    if mode == "file_chooser" {
+                        assert_eq!((p.x, p.y), (0., MAX_INPUT_COORD));
+                    }
+                }
+            }
+            body["mode"] = json!("file_chooser");
+            body["click_x"] = json!("bad");
+            assert!(parse_upload_payload(&body).is_err());
+            body["mode"] = json!("drop");
+            body["files"] = json!(vec![&file; 21]);
+            assert!(parse_upload_payload(&body).is_err());
+            for name in [
+                ".env",
+                ".env.local",
+                ".npmrc",
+                ".netrc",
+                "id_rsa",
+                "id_ed25519",
+                "id_ecdsa",
+                "id_dsa",
+                "a.pem",
+                "a.KEY",
+                "a.p12",
+                "a.pfx",
+            ] {
+                let secret = dir.join(name);
+                std::fs::write(&secret, b"").unwrap();
+                body["files"] = json!([secret]);
+                assert!(parse_upload_payload(&body).is_err());
+            }
+            let link = dir.join("link");
+            if std::os::windows::fs::symlink_file(&file, &link).is_ok() {
+                body["files"] = json!([link]);
+                assert!(parse_upload_payload(&body).is_err());
+            }
+            for bad in [dir.clone(), dir.join("missing"), PathBuf::from("relative")] {
+                body["files"] = json!([bad]);
+                assert!(parse_upload_payload(&body).is_err());
+            }
+            body["files"] = json!([file]);
+            for script in [" ".to_owned(), "a".repeat(32769)] {
+                body["target_script"] = json!(script);
+                assert!(parse_upload_payload(&body).is_err());
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
         #[test]
         fn physical_edges_and_popup() {
             let b = Bounds::parse(&json!({"x":2.5,"y":7,"width":301,"height":180})).unwrap();

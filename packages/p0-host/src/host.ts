@@ -37,7 +37,8 @@ import {
   type CheckoutExecutionContext,
 } from './checkouts.ts';
 import { Store } from './store.ts';
-import type { ApprovalEnvelope, ExternalWritePreviewFile, RevocationReason } from './store.ts';
+import { inspectUploadFile } from './browser-upload.ts';
+import type { BrowserUploadPreview, ApprovalEnvelope, ExternalWritePreviewFile, RevocationReason } from './store.ts';
 import { Commands } from './commands.ts';
 import { detectSandboxCapabilities, sandboxModeForGrant, type SandboxCapabilities } from './sandbox.ts';
 import { canonical, hash, tokenHash } from './hash.ts';
@@ -158,7 +159,112 @@ function canRequestExternalWriteApproval(grant: Grant): boolean {
   return grant.permission_mode === 'ask' || grant.permission_mode === 'auto';
 }
 
+type ApprovalPreview = Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files' | 'browser_upload'>;
+
+export interface BrowserUploadSessionGrant {
+  scope_key: string;
+  origin: string;
+  allowed_dirs: string[];
+  granted_at: string;
+}
+
+function loopbackOrigin(origin: string) {
+  if (!URL.canParse(origin)) return false;
+  const host = new URL(origin).hostname;
+  return host === 'localhost' || host === '[::1]' || /^127(\.\d+){3}$/.test(host);
+}
+
 export class Host {
+  browserTargetInfo?: (browserId: string) => { url: string; origin: string; navigation_mode: string; title?: string } | null;
+  browserUploadScopeKey?: (grant: Grant) => string | null;
+  private uploadGrants = new Map<string, BrowserUploadSessionGrant>();
+
+  grantBrowserUploadSession(scopeKey: string, origin: string, dirs: string[]): BrowserUploadSessionGrant {
+    const key = JSON.stringify([scopeKey, origin]);
+    const allowed = [...(this.uploadGrants.get(key)?.allowed_dirs ?? [])];
+    for (const dir of dirs) {
+      const resolved = path.resolve(dir);
+      if (!allowed.some(existing => path.relative(existing, resolved) === '')) allowed.push(resolved);
+    }
+    const grant = { scope_key: scopeKey, origin, allowed_dirs: allowed, granted_at: new Date().toISOString() };
+    this.uploadGrants.set(key, grant);
+    return structuredClone(grant);
+  }
+
+  listBrowserUploadSessionGrants(scopeKey?: string): BrowserUploadSessionGrant[] {
+    return structuredClone([...this.uploadGrants.values()].filter(g => scopeKey === undefined || g.scope_key === scopeKey));
+  }
+
+  clearBrowserUploadSessionGrants(scopeKey?: string, origin?: string) {
+    let cleared = 0;
+    for (const [key, g] of this.uploadGrants) {
+      if ((scopeKey === undefined || g.scope_key === scopeKey) && (origin === undefined || g.origin === origin)) {
+        this.uploadGrants.delete(key);
+        cleared++;
+      }
+    }
+    return { cleared };
+  }
+
+  matchesBrowserUploadSessionGrant(scopeKey: string, origin: string, paths: string[]) {
+    const grant = this.uploadGrants.get(JSON.stringify([scopeKey, origin]));
+    return Boolean(grant && paths.length && paths.every(file =>
+      grant.allowed_dirs.some(dir => inside(dir, path.dirname(file)))));
+  }
+
+  private async browserUploadPolicy(ctx: CheckoutExecutionContext, args: Record<string, unknown>, approved?: string) {
+    const grant = ctx.grant;
+    const steps = (Array.isArray(args.steps) ? args.steps : [args]).filter(step =>
+      (step.action === 'upload' || step.action === 'drop_files') && step.paths?.length);
+    if (!steps.length) return;
+    if (!grant.modes.includes('read')) fail('SCOPE_DENIED', 'Browser uploads require read access.');
+    const unique = new Map<string, BrowserUploadPreview['files'][number]>();
+    for (const step of steps) {
+      for (const raw of step.paths) {
+        const file = await inspectUploadFile(ctx.files, raw, [this.config.state_dir],
+          isWorkspaceJailed(grant) ? undefined : 'preview').catch(error => {
+            if (error instanceof CrossnodeError && error.code === 'PATH_UNSUPPORTED')
+              fail('SCOPE_DENIED', 'Linked and special files cannot be uploaded.');
+            throw error;
+          });
+        unique.set(file.path, file);
+      }
+    }
+    const files = [...unique.values()];
+    const external = files.filter(f => f.external).map(f => f.path);
+    const id = String(args.browser_id);
+    const target = this.browserTargetInfo?.(id);
+    const origin = target?.origin || 'unknown';
+    const preview: BrowserUploadPreview = {
+      browser_id: id, target_url: target?.url ?? '', target_origin: origin,
+      action: steps[0].action, upload_mode: steps[0].upload_mode ?? (steps[0].action === 'drop_files' ? 'drop' : 'auto'), files,
+    };
+    const scope = this.browserUploadScopeKey?.(grant) ?? grant.session_id;
+    const gated = external.length > 0 || (target?.navigation_mode === 'public_web' && !loopbackOrigin(origin) &&
+      (grant.permission_mode === 'ask' || grant.approval_tools?.includes('browser_upload')));
+    // For workspace uploads check the containing directory of each actual file.
+    const covered = () => origin !== 'unknown' && this.matchesBrowserUploadSessionGrant(scope, origin,
+      external.length ? external : files.map(f => f.path));
+    if (approved) {
+      const envelope = this.store.approvalEnvelope(approved);
+      const saved = envelope?.browser_upload;
+      if (envelope?.approval_reason !== 'browser_upload' || !saved || saved.browser_id !== id ||
+          saved.target_origin !== origin || canonical(saved.files) !== canonical(files) ||
+          canonical(envelope.external_paths) !== canonical(external))
+        fail('SCOPE_DENIED', 'Upload files or destination changed since review. Request a new upload.');
+    }
+    const needsGrant = grant.id !== 'local-owner' && !approved && gated;
+    return {
+      requireApproval: Boolean(needsGrant && !covered()),
+      extra: { approval_reason: 'browser_upload' as const, external_paths: external, browser_upload: preview },
+      approvedUploadPaths: new Set(external),
+      assertCurrent: () => {
+        if ((this.browserTargetInfo?.(id)?.origin || 'unknown') !== origin || (needsGrant && !covered()))
+          fail('SCOPE_DENIED', 'Upload destination or authorization changed. Request a new upload.');
+      },
+    };
+  }
+
   private readonly recentSwarmReads: Array<{
     grant_id: string; path: string; sha256: string; start_line?: number; end_line?: number;
   }> = [];
@@ -230,6 +336,7 @@ export class Host {
     tool: string,
     args: Record<string, unknown>,
     beforeAction?: () => void,
+    options?: { approvedUploadPaths?: ReadonlySet<string> },
   ) => Promise<unknown>;
   scopedBrowserInfo?: (grant: Grant) => unknown[];
   /** Coordinator-owned conversation/branch policy; applies only to evidence reads. */
@@ -991,7 +1098,7 @@ export class Host {
     tool: string,
     origin: ApprovalEnvelope['origin'] = 'agent_request',
     resolvedCommand?: ApprovalEnvelope['resolved_command'],
-    extra?: Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>,
+    extra?: ApprovalPreview,
   ): ApprovalEnvelope {
     const isCtx = 'files' in ctxOrGrant && 'checkout_id' in ctxOrGrant;
     const grant = isCtx ? ctxOrGrant.grant : ctxOrGrant;
@@ -1226,9 +1333,7 @@ export class Host {
       this.grantWithBoundCheckoutLease(grant),
       op.checkout_id ?? undefined,
     );
-    let approvalExtra:
-      | Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>
-      | undefined;
+    let approvalExtra: ApprovalPreview | undefined;
     if (op.tool === 'changes_apply') {
       const allowExternal =
         !isWorkspaceJailed(grant) &&
@@ -1254,6 +1359,12 @@ export class Host {
           })),
         };
       }
+    } else if (existingEnvelope?.approval_reason === 'browser_upload') {
+      approvalExtra = {
+        approval_reason: 'browser_upload',
+        external_paths: existingEnvelope.external_paths,
+        browser_upload: existingEnvelope.browser_upload,
+      };
     } else if (op.tool === 'changes_restore' && existingEnvelope?.approval_reason === 'external_write') {
       approvalExtra = {
         approval_reason: existingEnvelope.approval_reason,
@@ -1285,7 +1396,8 @@ export class Host {
       executed: false,
     };
   }
-  async decideApproval(operationId: string, approved: boolean, note: string) {
+  async decideApproval(operationId: string, approved: boolean, note: string,
+    options?: { upload_grant_scope?: 'once' | 'session_origin' }) {
     const operation = this.store.localGet(operationId);
     if (approved && operation.tool === 'agent_native_approval') {
       const liveGrant = this.config.grants.find((grant) => grant.id === operation.grant_id);
@@ -1334,6 +1446,14 @@ export class Host {
     if (!this.store.claimApprovedOperation(operationId))
       return this.evidence(this.store.localGet(operationId));
     try {
+      const envelope = this.store.approvalEnvelope(operationId);
+      const upload = envelope?.browser_upload;
+      if (options?.upload_grant_scope === 'session_origin' && envelope?.approval_reason === 'browser_upload' &&
+          upload?.target_origin && upload.target_origin !== 'unknown') {
+        await this.browserUploadPolicy(ctx, args, operationId);
+        this.grantBrowserUploadSession(this.browserUploadScopeKey?.(grant) ?? grant.session_id, upload.target_origin,
+          [ctx.files.root, ...upload.files.filter(file => file.external).map(file => path.dirname(file.path))]);
+      }
       return await this.execute(
         grant,
         { protocol_version: PROTOCOL_VERSION, tool: operation.tool, arguments: args },
@@ -1355,7 +1475,8 @@ export class Host {
     const approved=operation.status==='accepted'&&approval?.state==='approved'&&approval.execution_state==='not_started';
     if(!pending&&!approved)return;
     const envelope=this.store.approvalEnvelope(operation.id);
-    if(pending&&envelope?.approval_reason==='external_write')return this.evidence(operation);
+    if (pending && (envelope?.approval_reason === 'external_write' || envelope?.approval_reason === 'browser_upload'))
+      return this.evidence(operation);
     try {
       this.assertMutationAuthority(grant);
       const current=this.config.grants.find(item=>item.id===grant.id);
@@ -2062,24 +2183,29 @@ export class Host {
       case 'browser_eval':
       case 'browser_emulate':
       case 'browser_open':
-      case 'browser_navigate':
+      case 'browser_navigate': {
         if (!this.scopedResourceTool)
           fail('NOT_FOUND', 'Resource tools require the Coordinator Host.');
+        const upload = request.tool === 'browser_action' || request.tool === 'browser_batch'
+          ? await this.browserUploadPolicy(ctx, args, approvedOperation) : undefined;
         return this.mutate(
           ctx,
           request.tool,
           args,
           () =>
             this.scopedResourceTool!(grant, request.tool, args, () => {
+              upload?.assertCurrent();
               this.assertMutationAuthority(grant, approvedOperation);
               this.checkMode(grant, 'execute');
               if (this.closed || this.maintenance)
                 fail('BUSY', 'The workspace is closing or under maintenance.');
-            }),
+            }, upload && { approvedUploadPaths: upload.approvedUploadPaths }),
           approvedOperation,
-          false,
+          upload?.requireApproval,
           request.source,
+          upload?.extra,
         );
+      }
       case 'browser_snapshot':
       case 'browser_tabs':
       case 'browser_release':
@@ -2509,9 +2635,7 @@ export class Host {
           protectedDirs: [this.config.state_dir],
         };
         let requireApproval = false;
-        let approvalExtra:
-          | Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>
-          | undefined;
+        let approvalExtra: ApprovalPreview | undefined;
         const existingOp =
           !approvedOperation && typeof args.idempotency_key === 'string'
             ? this.store.lookup(grant.id, args.idempotency_key)
@@ -2599,9 +2723,7 @@ export class Host {
           protectedDirs: [this.config.state_dir],
         };
         let requireApproval = false;
-        let approvalExtra:
-          | Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>
-          | undefined;
+        let approvalExtra: ApprovalPreview | undefined;
         const existingOp =
           !approvedOperation && typeof args.idempotency_key === 'string'
             ? this.store.lookup(grant.id, args.idempotency_key)
@@ -2894,7 +3016,7 @@ export class Host {
     approvedOperation?: string,
     requireApproval = false,
     source?: NativeAgentSource,
-    approvalExtra?: Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>,
+    approvalExtra?: ApprovalPreview,
   ) {
     const grant = ctx.grant;
     const checkoutMutation =

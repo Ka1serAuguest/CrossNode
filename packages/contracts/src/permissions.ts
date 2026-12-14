@@ -19,6 +19,7 @@ export const approvalTools = [
   'changes_restore',
   'commands_start',
   'commands_exec',
+  'browser_upload',
   'browser_action',
   'browser_batch',
   'browser_eval',

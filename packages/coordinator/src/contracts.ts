@@ -607,7 +607,12 @@ export const procedures = {
   'pending.summary': z.object({}).strict(),
   'approvals.get': project.extend({ operation_id: id, reveal_content: z.boolean().default(false) }),
   'approvals.revalidate': project.extend({ operation_id: id, expected_request_hash: z.string().regex(/^sha256:[a-f0-9]{64}$/) }),
+  'approvals.browser_upload_grants.list': project.extend({ conversation_id: id.optional() }),
+  'approvals.browser_upload_grants.clear': project.extend({
+    conversation_id: id.optional(), origin: z.string().min(1).optional(), idempotency_key: id,
+  }),
   'approvals.decide': project.extend({
+    upload_grant_scope: z.enum(['once', 'session_origin']).optional(),
     operation_id: id,
     approved: z.boolean(),
     note: z.string().trim().min(1).max(2000),

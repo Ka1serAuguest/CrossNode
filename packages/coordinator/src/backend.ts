@@ -2605,6 +2605,7 @@ export class Backend {
         'grants.list',
         'grants.get',
         'approvals.list',
+        'approvals.browser_upload_grants.list',
         'questions.list',
         // Replies must reach an MCP call even while its approval RPC awaits it.
         // Durable request identity and authorization are still enforced below.
@@ -2763,6 +2764,7 @@ export class Backend {
             'grants.issue',
             'grants.revoke',
             'approvals.decide',
+            'approvals.browser_upload_grants.clear',
             'questions.answer',
             'questions.respond',
             'questions.cancel',
@@ -3712,7 +3714,9 @@ export class Backend {
       tool === 'mcp_call'
         ? this.extensions.invokeApproved(grant, tool, args)
         : host.scopedResourceTool!(grant, tool, args);
-    host.scopedResourceTool = async (grant, tool, args, beforeAction) => {
+    host.browserTargetInfo = id => this.browsers.targetInfo(host, id);
+    host.browserUploadScopeKey = grant => this.taskBrowsers.targetForGrant(host, grant)?.id ?? null;
+    host.scopedResourceTool = async (grant, tool, args, beforeAction, options) => {
       if (tool === 'skills_install') {
         const session = this.extensions.sessionSnapshot(grant.session_id);
         if (!session) fail('SCOPE_DENIED', 'Skill installation requires a managed Crossnode session.');
@@ -4009,6 +4013,8 @@ export class Backend {
           : {
               session_id: grant.session_id,
               expected_revision: args.expected_revision as number | undefined,
+              approvedUploadPaths: options?.approvedUploadPaths,
+              protectedDirs: [host.config.state_dir],
               resolveUploadFiles: async () => {
                 if (!grant.modes.includes('read')) fail('SCOPE_DENIED', 'Browser uploads require read access.');
                 return (await host.checkouts.resolveContext(grant)).files;
@@ -4085,7 +4091,7 @@ export class Backend {
                 stop_on_error: args.stop_on_error !== false,
               },
               args.snapshot as Parameters<Browsers['batch']>[3],
-              actor,
+              actor, options?.approvedUploadPaths,
             );
           const {
             browser_id: _browserId,
@@ -4097,7 +4103,7 @@ export class Backend {
           } = args;
           return this.browsers.action(host, id,
             stepArgs as unknown as Parameters<Browsers['action']>[2],
-            snapshotOpts as Parameters<Browsers['action']>[3], actor);
+            snapshotOpts as Parameters<Browsers['action']>[3], actor, options?.approvedUploadPaths);
         });
       const { browser_id: _shotBrowserId, ...shotOpts } = args;
       const artifact = await this.browsers.screenshot(

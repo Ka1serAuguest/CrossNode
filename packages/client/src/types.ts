@@ -532,6 +532,8 @@ type KnownResults = {
   'projects.update_settings': ProjectSummary;
   'projects.rules': Awaited<ReturnType<Files['rules']>>;
   'tools.invoke': { execution_node_id: string; workspace_id: string; data: unknown };
+  'approvals.browser_upload_grants.list': { grants: import('../../p0-host/src/host.ts').BrowserUploadSessionGrant[] };
+  'approvals.browser_upload_grants.clear': { cleared: number };
   'approvals.list': Array<
     ReturnType<LocalControl['approvals']>[number] & { agent_node_id: string | null } & ReturnType<
         Backend['approvalTeamContext']

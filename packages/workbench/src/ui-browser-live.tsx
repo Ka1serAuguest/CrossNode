@@ -20,7 +20,7 @@ import {
   BrowserFailureBanner,
   BrowserModeBadge,
   BrowserPopupBanner,
-  BrowserToolbar,
+  BrowserUploadGrantPills, BrowserToolbar,
   BrowserViewportPresets,
   handleBrowserPaneShortcut,
   type BrowserControlMode,
@@ -1305,6 +1305,7 @@ export function LiveBrowser({
       <span className="task-browser-stream-state" data-live={phase === 'live'} data-load-phase={loadPhase} aria-live="polite">
         <i />{statusText}
       </span>
+      <BrowserUploadGrantPills projectId={base.project_id} conversationId={base.target.id} url={state?.url || shownUrl} />
       <BrowserModeBadge mode={controlMode} controllerName={controllerName} />
       <span className="task-browser-controller">
         {!agentEnabled && controlMode !== 'owner' ? tr("Agent 访问已关闭", "Agent access off") : ''}

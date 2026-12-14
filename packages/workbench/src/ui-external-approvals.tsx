@@ -38,7 +38,14 @@ export interface ExternalWriteApprovalRecord {
   preview_files: ExternalWritePreviewFile[];
 }
 
-const EMPTY_APPROVALS: ExternalWriteApprovalRecord[] = [];
+type BrowserUploadRecord = {
+  approval_state: 'pending';
+  operation_id: string;
+  approval_reason: 'browser_upload';
+  browser_upload: NonNullable<ApprovalListItem['browser_upload']>;
+};
+type FileApproval = ExternalWriteApprovalRecord | BrowserUploadRecord;
+const EMPTY_APPROVALS: FileApproval[] = [];
 const EMPTY_LIST: ApprovalListItem[] = [];
 
 function toExternalWriteApproval(item: ApprovalListItem): ExternalWriteApprovalRecord | null {
@@ -124,8 +131,12 @@ export function useExternalWriteApprovals({
   const records = useMemo(() => {
     const raw = source.data;
     if (!raw?.length) return EMPTY_APPROVALS;
-    const matched: ExternalWriteApprovalRecord[] = [];
+    const matched: FileApproval[] = [];
     for (const item of raw) {
+      if (item.approval_state === 'pending' && item.approval_reason === 'browser_upload' && item.browser_upload) {
+        matched.push({ approval_state: 'pending', operation_id: item.operation_id, approval_reason: 'browser_upload', browser_upload: item.browser_upload });
+        continue;
+      }
       const record = toExternalWriteApproval(item);
       if (record) matched.push(record);
     }
@@ -159,7 +170,7 @@ export function ExternalWriteApprovalEntries({
   onChanged,
 }: {
   projectId: string;
-  records: ExternalWriteApprovalRecord[];
+  records: FileApproval[];
   onChanged: () => void;
 }) {
   useLocale();
@@ -167,9 +178,11 @@ export function ExternalWriteApprovalEntries({
   return (
     <section
       className="external-approvals"
-      aria-label={tr('工作区外文件修改确认', 'External file edit confirmations')}
+      aria-label={tr('文件操作确认', 'File approvals')}
     >
-      {records.map((record) => (
+      {records.map((record) => record.approval_reason === 'browser_upload' ? (
+        <BrowserUploadApprovalCard key={record.operation_id} projectId={projectId} record={record} onChanged={onChanged} />
+      ) : (
         <ExternalWriteApprovalCard
           key={record.operation_id}
           projectId={projectId}
@@ -356,4 +369,80 @@ function ExternalWriteApprovalCard({
       </div>
     </article>
   );
+}
+
+function uploadSize(bytes: number) {
+  const unit = Math.min(3, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024)));
+  return Number((bytes / 1024 ** unit).toFixed(1)) + ' ' + ['B', 'KB', 'MB', 'GB'][unit];
+}
+
+export function BrowserUploadApprovalCard({ projectId, record, onChanged }: {
+  projectId: string;
+  record: BrowserUploadRecord;
+  onChanged: () => void;
+}) {
+  useLocale();
+  const [note, setNote] = useState('');
+  const action = useAction();
+  const upload = record.browser_upload;
+  const site = upload.target_origin && upload.target_origin !== 'unknown';
+  const modes: Record<string, string> = {
+    input: tr('文件输入', 'File input'), file_chooser: tr('文件选择', 'File chooser'),
+    drop: tr('拖放文件', 'Drop'), paste: tr('粘贴文件', 'Paste'), auto: tr('自动', 'Auto'),
+  };
+  const decide = (scope?: 'once' | 'session_origin') => {
+    const label = scope ? tr('允许上传文件', 'Allow file upload') : tr('拒绝上传文件', 'Deny file upload');
+    void action.run(scope ?? 'deny', async () => {
+      await mutate('approvals.decide', {
+        project_id: projectId, operation_id: record.operation_id, approved: Boolean(scope),
+        note: note.trim() || label, upload_grant_scope: scope,
+      }, label, { project_id: projectId });
+      onChanged();
+    });
+  };
+  const busy = action.busy !== null;
+  return <article className="external-approval-entry">
+    <div className="external-approval-card browser-upload-card">
+      <header className="external-approval-heading">
+        <h3 className="external-approval-title">{tr('浏览器文件上传', 'Browser file upload')}</h3>
+        <span className="browser-upload-origin" title={upload.target_url}>{upload.target_origin}</span>
+        <span className="external-approval-tag">{modes[upload.upload_mode] ?? upload.upload_mode}</span>
+      </header>
+      <div className="external-approval-body">
+        <ul className="external-approval-files">{upload.files.map(file =>
+          <li className="external-approval-file" key={file.path}>
+            <div className="external-approval-file-head" title={file.path}>
+              <div className="external-approval-file-path">
+                <strong className="external-approval-file-base">{file.name}</strong>
+                <span className="external-approval-file-dir">{splitFilePath(file.path).dir}</span>
+              </div>
+              <div className="external-approval-file-tags">
+                <span>{uploadSize(file.bytes)}</span>
+                <span className="external-approval-tag" title={file.mime_type}>
+                  {(file.name.includes('.') ? file.name.split('.').pop() : file.mime_type)?.toUpperCase()}
+                </span>
+                {file.external && <span className="external-approval-tag" data-tone="external">{tr('项目外', 'External')}</span>}
+              </div>
+            </div>
+          </li>)}</ul>
+        {site && <p className="browser-upload-help">{tr(
+          '本次对话授权仅限此站点、工作区和所列外部文件夹（含子目录）。密钥等敏感文件仍会被拦截。',
+          'Conversation access covers this site, the workspace and listed external folders, including subfolders. Secret files stay blocked.',
+        )}</p>}
+        <div className="external-approval-note">
+          <input className="input external-approval-note-input" value={note} maxLength={2000} disabled={busy}
+            aria-label={tr('审批说明（可选）', 'Optional decision note')} placeholder={tr('可选说明…', 'Optional note…')}
+            onChange={event => setNote(event.target.value)} />
+        </div>
+        {action.error && <ErrorNote error={action.error} />}
+      </div>
+      <footer className="external-approval-footer">
+        <Button small variant="quiet" disabled={busy} onClick={() => decide()}>{tr('拒绝', 'Deny')}</Button>
+        <Button small disabled={busy} onClick={() => decide('once')}>{tr('仅允许本次', 'Allow once')}</Button>
+        {site && <Button small className="external-approval-allow" disabled={busy} onClick={() => decide('session_origin')}>
+          {tr('本次对话允许此站点', 'Allow site for this conversation')}
+        </Button>}
+      </footer>
+    </div>
+  </article>;
 }

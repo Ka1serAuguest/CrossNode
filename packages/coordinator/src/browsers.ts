@@ -1723,22 +1723,34 @@ export class Browsers {
       throw error;
     }
   }
+  private uploadContext(host: Host, actor?: BrowserActor, approvedUploadPaths?: ReadonlySet<string>) {
+    return {
+      files: host.files,
+      resolveUploadFiles: actor?.resolveUploadFiles,
+      approvedUploadPaths: actor?.approvedUploadPaths ?? approvedUploadPaths,
+      protectedDirs: actor?.protectedDirs ?? [host.config.state_dir],
+      beforeUpload: actor?.before_action,
+    };
+  }
+
   async action(
     host: Host,
     id: string,
     p: BrowserActionStepInput,
     options: BrowserSnapshotOptions = {},
     actor?: BrowserActor,
+    approvedUploadPaths?: ReadonlySet<string>,
   ) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
+    const upload = this.uploadContext(host, actor, approvedUploadPaths);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
       const nativeResult: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> = {};
       await driver.runAction(actor, async (epoch) => {
         const outcome = await driver.executeStep(p, () => {
           driver.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, epoch);
-        });
+        }, upload);
         if (outcome) Object.assign(nativeResult, outcome);
         this.event(surface, 'action.' + p.action, {
           ...(p.ref ? { ref: p.ref } : {}),
@@ -1842,9 +1854,7 @@ export class Browsers {
               ax: surface.ax,
               observer: surface.observer,
               docEpoch: () => surface.interaction.getDocEpoch(),
-              files: host.files,
-              resolveUploadFiles: actor?.resolveUploadFiles,
-              beforeUpload: actor?.before_action,
+              ...upload,
               onUpload: progress => surface.interaction.setUpload(progress),
               assertControl: () => surface.interaction.assertAutomation(epoch),
               ...(recipe ? { webAiRecipe: recipe } : {}),
@@ -1943,12 +1953,14 @@ export class Browsers {
     input: { steps: BrowserActionStepInput[]; stop_on_error?: boolean },
     options: BrowserSnapshotOptions = {},
     actor?: BrowserActor,
+    approvedUploadPaths?: ReadonlySet<string>,
   ) {
     snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
+    const upload = this.uploadContext(host, actor, approvedUploadPaths);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
-      const { outcomes, halted } = await driver.executeBatch(input, actor);
+      const { outcomes, halted } = await driver.executeBatch(input, actor, upload);
       this.rememberUrl(surface);
       const batchSnapshotOpts: BrowserSnapshotOptions = {
         ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
@@ -2061,9 +2073,7 @@ export class Browsers {
                   ax: surface.ax,
                   observer: surface.observer,
                   docEpoch: () => surface.interaction.getDocEpoch(),
-                  files: host.files,
-                  resolveUploadFiles: actor?.resolveUploadFiles,
-                  beforeUpload: actor?.before_action,
+                  ...upload,
                   onUpload: progress => surface.interaction.setUpload(progress),
                   assertControl: () => surface.interaction.assertAutomation(controlEpoch),
                   ...(recipe ? { webAiRecipe: recipe } : {}),
@@ -2351,8 +2361,17 @@ export class Browsers {
   syncViewport(host: Host, id: string, input: import('./browser-live.ts').StageViewport, appMode: boolean) {
     return this.get(host, id).interaction.syncViewport(input, appMode);
   }
+  targetInfo(host: Host, id: string) {
+    const surface = this.get(host, id);
+    const url = surface.page.url();
+    const origin = URL.canParse(url) ? new URL(url).origin : 'null';
+    return { url, origin: origin === 'null' ? 'unknown' : origin, navigation_mode: surface.navigation_mode,
+      title: surface.interaction.state().title };
+  }
+
   attachFiles(host: Host, id: string, input: import('./browser-live.ts').StageFiles) {
-    return this.get(host, id).interaction.attachFiles(input);
+    const surface = this.get(host, id);
+    return (surface.nativeCom ?? surface.interaction).attachFiles(input);
   }
   configureViewport(host: Host, id: string, value: BrowserViewport) {
     return this.get(host, id).interaction.configureViewport(value);

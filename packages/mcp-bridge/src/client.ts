@@ -237,7 +237,7 @@ export class BridgeClient {
     // the original tool/key. Status queries remain read-only; unknown results
     // never authorize another execution attempt.
     if (operation?.status === 'awaiting_approval' && operation.id &&
-        (operation as { result?: { approval_reason?: string } }).result?.approval_reason !== 'external_write' &&
+        !['external_write', 'browser_upload'].includes((operation as { result?: { approval_reason?: string } }).result?.approval_reason ?? '') &&
         typeof args.idempotency_key === 'string' && [
           'agent_native_approval','changes_apply','changes_restore','commands_start','commands_exec',
           'browser_action','browser_batch','browser_eval','browser_emulate','browser_open','browser_navigate','mcp_call','skills_install','skills_install_cancel',

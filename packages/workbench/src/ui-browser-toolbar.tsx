@@ -1,7 +1,10 @@
 import { useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
 import { t as tr } from './lib-i18n.ts';
 import { createComposerKeys } from './lib-composer-keys.ts';
-import { Button } from './ui-kit.tsx';
+import { mutate, newId, read } from './lib-api.ts';
+import { useVisiblePoll } from './lib-hooks2.ts';
+import { useLiveResource } from './lib-live-resource.ts';
+import { Button, ErrorNote, useAction } from './ui-kit.tsx';
 import {
   describeNavigationFailure,
   formatPreviewOriginBadge,
@@ -655,4 +658,29 @@ export function BrowserModeBadge({
       {text}
     </span>
   );
+}
+
+export function BrowserUploadGrantPills({ projectId, conversationId, url }: {
+  projectId: string; conversationId: string; url: string;
+}) {
+  const action = useAction();
+  const origin = URL.canParse(url) ? new URL(url).origin : '';
+  const scope = { project_id: projectId, conversation_id: conversationId };
+  const source = useLiveResource('upload-grants:' + projectId + ':' + conversationId, signal =>
+    read('approvals.browser_upload_grants.list', scope, signal));
+  useVisiblePoll(() => source.reload(false), 2500);
+  const grant = source.data?.grants.find(item => item.origin === origin);
+  if (!grant) return null;
+  const label = tr('撤销此站点的上传授权', 'Revoke upload access for this site');
+  return <span className="browser-upload-grant" title={grant.allowed_dirs.join('\n')}>
+    <span>{tr('已授权上传', 'Upload allowed')} · {new URL(url).host}</span>
+    <button type="button" aria-label={label} title={label} disabled={action.busy !== null}
+      onClick={() => void action.run('revoke', async () => {
+        await mutate('approvals.browser_upload_grants.clear', {
+          ...scope, origin, idempotency_key: newId('revoke-upload'),
+        }, label, { project_id: projectId });
+        source.reload(true);
+      })}>×</button>
+    {action.error && <ErrorNote error={action.error} />}
+  </span>;
 }

@@ -379,3 +379,20 @@
     padding-right: 10px;
   }
 }
+
+.browser-upload-card :is(.external-approval-heading, .external-approval-footer, .external-approval-file-head) {
+  flex-wrap: wrap;
+}
+.browser-upload-origin {
+  overflow-wrap: anywhere;
+  padding: 3px 9px;
+  border-radius: 12px;
+  background: var(--paper);
+  font: 500 12px/1.5 var(--mono);
+}
+.browser-upload-help {
+  margin: 8px 0;
+  color: var(--ink-2);
+  font-size: 12px;
+  line-height: 1.5;
+}

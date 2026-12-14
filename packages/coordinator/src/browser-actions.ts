@@ -1,4 +1,5 @@
-import { lstat } from 'node:fs/promises';
+import { inspectUploadFile, SECRET_UPLOAD_BASENAME_RE, uploadMimeTypes } from '../../p0-host/src/browser-upload.ts';
+export { SECRET_UPLOAD_BASENAME_RE, inferUploadMimeType } from '../../p0-host/src/browser-upload.ts';
 import { Files } from '../../p0-host/src/files.ts';
 import { maxAttachmentBytes } from './artifacts.ts';
 import type { BrowserUploadProgress, WebAiRecipe } from '../../contracts/src/browser-target.ts';
@@ -69,6 +70,8 @@ export interface BrowserActionExecutionContext {
   docEpoch: () => number;
   /** Optional workspace root restricting `upload` paths to project files. */
   uploadRoot?: string;
+  approvedUploadPaths?: ReadonlySet<string>;
+  protectedDirs?: string[];
   files?: Files;
   resolveUploadFiles?: () => Promise<Files>;
   beforeUpload?: () => void;
@@ -417,25 +420,17 @@ function classifyActionFailure(error: unknown, dispatched: boolean): never {
   );
 }
 
-const SECRET_UPLOAD_BASENAME_RE = /^(?:\.env(?:\..+)?|\.npmrc|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa))|\.(?:pem|key|p12|pfx)$/i;
+export type UploadContext = Pick<BrowserActionExecutionContext,
+  'resolveUploadFiles' | 'files' | 'uploadRoot' | 'approvedUploadPaths' | 'protectedDirs' | 'onUpload' | 'beforeUpload'>;
 
-async function resolveUploadPaths(ctx: BrowserActionExecutionContext, paths: string[] = []) {
+export async function resolveUploadPaths(ctx: UploadContext, paths: string[] = []) {
+  if (!paths.length) return [];
   const files = ctx.resolveUploadFiles ? await ctx.resolveUploadFiles()
     : ctx.files ?? (ctx.uploadRoot && await Files.open(ctx.uploadRoot));
   if (!files) fail('SCOPE_DENIED', 'File uploads require a workspace.');
   const result: string[] = [];
-  for (const raw of paths) {
-    const relative = path.isAbsolute(raw) ? path.relative(files.root, raw) : raw;
-    if (SECRET_UPLOAD_BASENAME_RE.test(path.basename(relative.replaceAll('\\', '/'))))
-      fail('SCOPE_DENIED', 'Uploading secret credential or .env files is blocked.');
-    // Reuse the P0 exclusion, root identity, junction, hardlink and traversal checks.
-    const filename = await files.resolve(relative);
-    const stats = await lstat(filename);
-    if (!stats.isFile() || stats.nlink !== 1)
-      fail('INVALID_REQUEST', 'Uploads require regular workspace files.');
-    if (stats.size > maxAttachmentBytes) fail('OUTPUT_LIMIT', 'File exceeds the attachment size limit.');
-    result.push(filename);
-  }
+  for (const raw of paths)
+    result.push((await inspectUploadFile(files, raw, ctx.protectedDirs, ctx.approvedUploadPaths)).path);
   return result;
 }
 
@@ -467,19 +462,9 @@ export async function dispatchComposerFiles(
   try {
     await setFiles(staging);
     assertCurrent();
-    await handle.evaluate((el, { input, paste, count }) => {
+    await handle.evaluate((el, { input, paste, count, types }) => {
       if (!el.isConnected || input.files?.length !== count) throw Error('Upload target detached.');
       const data = new DataTransfer();
-      const types: Record<string, string> = {
-        jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-        gif: 'image/gif', avif: 'image/avif', svg: 'image/svg+xml', heic: 'image/heic',
-        pdf: 'application/pdf', md: 'text/markdown', txt: 'text/plain', csv: 'text/csv',
-        json: 'application/json', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime',
-        mp3: 'audio/mpeg', wav: 'audio/wav', zip: 'application/zip',
-        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-        xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      };
       for (const file of Array.from(input.files)) {
         data.items.add(new File([file], file.name, {
           type: types[file.name.split('.').pop()!.toLowerCase()] || file.type || 'application/octet-stream',
@@ -497,7 +482,7 @@ export async function dispatchComposerFiles(
           }));
         }
       }
-    }, { input: staging, paste, count });
+    }, { input: staging, paste, count, types: uploadMimeTypes });
   } finally {
     await staging.dispose().catch(() => {});
   }
@@ -1303,7 +1288,7 @@ export async function captureSmartScreenshot(
       }
       return { bytes: png, mime_type: 'image/png', compressed: false };
     }
-    if (png.byteLength <= AUTO_PNG_SOFT_LIMIT) {
+    if (png.byteLength <= Math.min(AUTO_PNG_SOFT_LIMIT, maxBytes)) {
       return { bytes: png, mime_type: 'image/png', compressed: false };
     }
     if (png.byteLength <= maxBytes) {

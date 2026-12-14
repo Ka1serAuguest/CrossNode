@@ -682,9 +682,13 @@ export async function dispatchProjectProcedure(
             : approval.execution_node_id,
       };
     }
+    case 'approvals.browser_upload_grants.list':
+      return { grants: host.listBrowserUploadSessionGrants(p.conversation_id) };
+    case 'approvals.browser_upload_grants.clear':
+      return host.clearBrowserUploadSessionGrants(p.conversation_id, p.origin);
     case 'approvals.decide': {
       if (p.approved) backend.assertConversationGrant(p.project_id, host.store.localGet(p.operation_id).grant_id);
-      const result = await host.decideApproval(p.operation_id, p.approved, p.note);
+      const result = await host.decideApproval(p.operation_id, p.approved, p.note, { upload_grant_scope: p.upload_grant_scope });
       void backend.conversations.reconcileApprovals().catch(() => {});
       return result;
     }

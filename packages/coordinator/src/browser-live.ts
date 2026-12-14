@@ -50,6 +50,8 @@ function fail(code:string,message:string):never{
 }
 
 export interface BrowserActor {
+  approvedUploadPaths?: ReadonlySet<string>;
+  protectedDirs?: string[];
   session_id: string;
   expected_revision?: number;
   /** Trusted Host callback; never serialized or accepted from Agent arguments. */
