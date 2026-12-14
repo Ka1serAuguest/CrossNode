@@ -68,9 +68,58 @@ async function findTarget(context: BrowserContext, target: string) {
   fail('NOT_FOUND', 'Embedded page target is unavailable.');
 }
 
+async function bridgeDescriptor(root: string) {
+  const file = path.join(root, '.native-com-bridge.json');
+  const parsed = JSON.parse(await readFile(file, 'utf8'));
+  const port = Number(parsed.port);
+  const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || token.length < 32)
+    fail('SCOPE_DENIED', 'Invalid native COM bridge descriptor.');
+  return { port, token };
+}
+
+async function shellRequest(root: string, endpoint: string, body: object, timeout: number) {
+  const { port, token } = await bridgeDescriptor(root);
+  const response = await fetch('http://127.0.0.1:' + port + endpoint, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeout),
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    fail('IO_ERROR', 'Desktop browser request failed (' + response.status + ').');
+  }
+  return response.json();
+}
+
 export class EmbeddedBrowsers {
   private profiles = new Map<string, Profile>();
   private pending = new Map<string, Reservation>();
+
+  async isNativeComAvailable(): Promise<boolean> {
+    const root = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+    if (!root || !path.isAbsolute(root)) return false;
+    try {
+      return (await shellRequest(root, '/v1/health', {}, 1000)).ok === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async createNativeCom(scope: string, id: string, profileId: string | null, width: number, height: number) {
+    const prepared = await this.prepare(null, scope, id, profileId, 'native_com');
+    try {
+      const result = await shellRequest(path.dirname(prepared.user_data_dir), '/v1/ensure', {
+        browser_id: id, profile_id: prepared.profile_id, bounds: { x: 0, y: 0, width, height },
+      }, 21_000);
+      if (result.bridge_mode !== 'native_com' || result.target_hint !== id || typeof result.native_url !== 'string')
+        fail('SCOPE_DENIED', 'Desktop returned a different native browser target.');
+      return result as NativeComAttachment;
+    } catch (error) {
+      this.cancel(id);
+      throw error;
+    }
+  }
 
   async prepare(
     proxy: SharedBrowserProxy | null,
@@ -189,20 +238,9 @@ export class EmbeddedBrowsers {
       if (profile.targets.has(target)) {
         fail('SCOPE_DENIED', 'Controller is already bound.');
       }
-      const bridgeFile = path.join(path.dirname(profile.dir), '.native-com-bridge.json');
-      let parsed: { port?: unknown; token?: unknown; pid?: unknown };
-      try {
-        parsed = JSON.parse(await readFile(bridgeFile, 'utf8')) as {
-          port?: unknown;
-          token?: unknown;
-          pid?: unknown;
-        };
-      } catch {
-        fail('SCOPE_DENIED', 'Native COM bridge descriptor is missing or unreadable.');
-      }
-      const actualPort = typeof parsed.port === 'number' ? parsed.port : Number(parsed.port);
-      const token = typeof parsed.token === 'string' ? parsed.token.trim() : '';
-      if (!Number.isInteger(actualPort) || actualPort !== port || token.length < 32) {
+      const { port: actualPort, token } = await bridgeDescriptor(path.dirname(profile.dir)).catch(() =>
+        fail('SCOPE_DENIED', 'Native COM bridge descriptor is missing or unreadable.'));
+      if (actualPort !== port) {
         fail('SCOPE_DENIED', 'Native COM bridge endpoint does not match the shell descriptor.');
       }
       if (profile.bridgeToken && !verifyBridgeToken(profile.bridgeToken, token)) {

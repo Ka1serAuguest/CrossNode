@@ -963,6 +963,7 @@ export class TaskBrowsers {
     p: {
       id: string;
       native?: NativeAttachment;
+      createNativeCom?: boolean;
       service_id?: string;
       url?: string;
       width?: number;
@@ -993,6 +994,7 @@ export class TaskBrowsers {
     p: {
       id: string;
       native?: NativeAttachment;
+      createNativeCom?: boolean;
       service_id?: string;
       url?: string;
       width?: number;
@@ -1094,7 +1096,7 @@ export class TaskBrowsers {
           host.config.workspace.id,
           target,
           serviceId,
-          ...(p.native ? ['native', p.native.target_hint] : []),
+          ...(p.native || p.createNativeCom ? ['native', p.native?.target_hint ?? p.id] : []),
           ...(profileId ? ['profile', profileId] : []),
           localPreview?.file_url ?? url.href,
           p.width ?? 1280,
@@ -1204,6 +1206,7 @@ export class TaskBrowsers {
         ...(p.profile_mode ? { profile_mode: p.profile_mode } : {}),
         ...(terminalOrigin?.forwarded ? { display_origin: terminalOrigin.original_origin } : {}),
         ...(p.native ? { native: p.native } : {}),
+        ...(p.createNativeCom ? { createNativeCom: true } : {}),
         native_target: { project_id: host.config.workspace.id, target },
         ...(p.initial_snapshot === false ? { initial_snapshot: false } : {}),
         ...(previewScopeKey && localPreview
@@ -1717,6 +1720,7 @@ export class TaskBrowsers {
       service_id?: string;
       url?: string;
       reuse_tab?: boolean;
+      presentation?: 'native' | 'stream';
       profile_id?: string;
       profile_mode?: 'project' | 'ephemeral' | 'named';
       viewport?: { width: number; height: number };
@@ -1758,6 +1762,11 @@ export class TaskBrowsers {
         'SCOPE_DENIED',
         'Browser access is disabled for this task or the target is outside its authorization.',
       );
+    const createNativeCom = publicWeb && !projectFile && !localPreview && args.presentation !== 'stream'
+      && await this.browsers.embedded.isNativeComAvailable();
+    if (createNativeCom && !args.profile_id && !args.profile_mode) {
+      args = { ...args, profile_id: matchWebAiSiteKey(args.url ?? '') ? WEB_AI_HUB_PROFILE : NATIVE_WEB_PROFILE };
+    }
     if (args.reuse_tab === true && !projectFile) {
       const requestedProfile = this.resolveProfile(host, args);
       const existingTabs = this.list(host, target).tabs.filter(
@@ -1775,6 +1784,7 @@ export class TaskBrowsers {
         }
         const tabProfileId = metaRow?.profile_id ?? null;
         if (tabProfileId !== requestedProfile) return false;
+        if (publicWeb && !localPreview && (tab.state?.presentation === 'native') !== createNativeCom) return false;
         if (args.service_id && args.service_id !== PUBLIC_WEB_SERVICE_ID) {
           return tab.service_id === args.service_id;
         }
@@ -1797,6 +1807,7 @@ export class TaskBrowsers {
       {
         id,
         service_id: args.service_id,
+        createNativeCom,
         ...(args.url ? { url: args.url } : {}),
         ...(args.viewport ? { width: args.viewport.width, height: args.viewport.height } : {}),
         ...(args.profile_id ? { profile_id: args.profile_id } : {}),

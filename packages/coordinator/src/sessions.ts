@@ -1393,7 +1393,20 @@ export class Sessions {
    * existing recovery policy still checks effects before allowing continuation. */
   markDurableRuntimeInterrupted(recordInput:unknown,stoppedReason:string):void {
     if(stoppedReason!=='OWNED_RUNTIME_STOPPED')fail('RUNTIME_RECOVERY_PENDING','The saved runtime stop is not confirmed.');
+    this.interruptDurableTurn(recordInput, stoppedReason, true);
+  }
+
+  /** Stop reconnecting to a missing target without claiming process termination.
+   * A later explicit continuation still has to verify ownership and effects. */
+  markDurableObservationLost(recordInput:unknown,reason:string):void {
+    if (!['RUNNER_MISSING','ENOENT','NOT_FOUND','RUNTIME_TERMINATED'].includes(reason))
+      fail('RUNTIME_RECOVERY_PENDING','The saved runtime may still be reachable.');
+    this.interruptDurableTurn(recordInput, reason, false);
+  }
+
+  private interruptDurableTurn(recordInput:unknown,reason:string,confirmed:boolean):void {
     const record=durableTurnSchema.parse(recordInput);
+    if (this.live.has(record.session_id)) fail('BUSY','A live session owns this runtime.');
     const stored=this.db.prepare('SELECT * FROM session_durable_turns WHERE session_id=?').get(record.session_id);
     if(!stored||stored.record_json!==canonical(record)||stored.state!=='pending')
       fail('SESSION_NOT_RECOVERABLE','This saved runtime is no longer pending.');
@@ -1405,16 +1418,21 @@ export class Sessions {
     try{
       const original=facts.row.result_json?JSON.parse(String(facts.row.result_json)):null;
       this.finish(record.session_id,'unknown',{
-        error:{code:'RUNTIME_TRANSPORT_LOST',message:'The owned Agent stopped before a complete turn result was confirmed. Its original context is preserved.'},
-        interrupted_by_restart:Number(stored.detached_by_restart)===1,runtime_stop_confirmed:true,stopped_reason:stoppedReason,
+        error:{code:'RUNTIME_TRANSPORT_LOST',message:confirmed
+          ? 'The owned Agent stopped before a complete turn result was confirmed. Its original context is preserved.'
+          : 'The saved runtime is unavailable. Check the original node before continuing. The turn outcome is unknown.'},
+        interrupted_by_restart:Number(stored.detached_by_restart)===1,runtime_stop_confirmed:confirmed,
+        ...(confirmed ? {stopped_reason:reason} : {observation_failure:reason}),
         model_completion_confirmed:false,replay_previous_prompt:false,tool_authorization_restored:false,
-        durable_recovery:{version:1,source:'owned_runtime_journal',original_result:original,worker_stop_confirmed:true},
+        durable_recovery:{version:1,source:'owned_runtime_journal',original_result:original,worker_stop_confirmed:confirmed},
       });
       this.db.prepare("UPDATE session_durable_turns SET state='interrupted',binding_json=?,updated_at=? WHERE session_id=?")
         .run(facts.binding,new Date().toISOString(),record.session_id);
       this.db.exec('RELEASE durable_interruption');
     }catch(error){this.db.exec('ROLLBACK TO durable_interruption');this.db.exec('RELEASE durable_interruption');throw error;}
     finally{this.durableNotifications=undefined;}
+    this.recoveredActivities.delete(record.session_id);
+    this.durableConnections.delete(record.session_id);
     this.releaseRecoveredSlot(record.session_id);
     for(const notice of notifications)for(const listener of this.eventListeners.get(notice.id)??[])try{listener();}catch{/* Incomplete task evidence and projections are already committed. */}
   }

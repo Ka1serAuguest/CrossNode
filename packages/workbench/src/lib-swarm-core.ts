@@ -25,6 +25,21 @@ export function isSwarmActiveForMainChat(swarm?: { status: string } | null): boo
   return !!swarm && MAIN_CHAT_ACTIVE_STATUSES.has(swarm.status);
 }
 
+/** A coordinator can finish dispatching while its workers still own the current plan. */
+export function conversationPlanLive(
+  active: boolean,
+  host: { id: string; status: string } | null | undefined,
+  snapshot: { swarm: { id: string; status: string }; members: readonly { member_state: string }[] } | null | undefined,
+  activity?: { swarm_id: string; status: string; working_members: number } | null,
+): boolean {
+  if (active) return true;
+  const id = host?.id ?? activity?.swarm_id;
+  if (!id || !isSwarmActiveForMainChat(host ?? activity)) return false;
+  if (snapshot?.swarm.id === id)
+    return isSwarmActiveForMainChat(snapshot.swarm) && snapshot.members.some(member => member.member_state === 'working');
+  return activity?.swarm_id === id && isSwarmActiveForMainChat(activity) && activity.working_members > 0;
+}
+
 /** The conversation's current Swarm: the open one if any, otherwise the most recent one. */
 export function pickConversationSwarm<T extends { status: string; created_at: string }>(swarms: readonly T[]): T | null {
   let best: T | null = null;

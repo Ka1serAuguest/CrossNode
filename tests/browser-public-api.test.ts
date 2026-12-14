@@ -226,6 +226,7 @@ test(
     const opened = await agent.call('browser_open', args);
     assert.equal(opened.status, 'succeeded');
     assert.equal(opened.result.source, 'web');
+    assert.equal(opened.result.state.presentation, 'stream', 'headless fallback without desktop');
     const browserId = opened.result.browser_id;
     assert.equal((await agent.call('browser_open', args)).id, opened.id);
     assert.equal(f.owner.backend.browsers.live.size, 1);
@@ -239,12 +240,16 @@ test(
     });
     assert.equal(navigated.status, 'succeeded');
     assert.match(navigated.result.url, /beta\.example\.test/);
+    const available = t.mock.method(f.owner.backend.browsers.embedded, 'isNativeComAvailable', async () => true);
     const legacy = await agent.call('browser_open', {
+      presentation: 'stream',
       service_id: PUBLIC_WEB_SERVICE_ID,
       url: 'http://gamma.example.test/',
       idempotency_key: 'legacy-shape',
     });
+    available.mock.restore();
     assert.equal(legacy.status, 'succeeded');
+    assert.equal(legacy.result.state.presentation, 'stream');
     assert.equal(legacy.result.source, 'web');
     const ownerTab = await f.call('task_browsers.open', {
       ...scope,

@@ -1,6 +1,8 @@
+import { BROWSER_VIEWPORT_PRESETS, type BrowserViewportPresetId } from './lib-browser-stream.ts';
+
 export const NATIVE_WEB_PROFILE = 'native-web';
 
-export type NativeBounds = { x: number; y: number; width: number; height: number };
+export type NativeBounds = { x: number; y: number; width: number; height: number; zoom?: number };
 export type NativeState = {
   browser_id: string; title: string; url: string; can_go_back: boolean; can_go_forward: boolean; loading: boolean;
 };
@@ -112,13 +114,23 @@ export function nativePlacement(slot: NativeBounds, width: number, height: numbe
   };
 }
 
+/** Center preset pages within the clipped slot. The controller scales content with its bounds. */
+export function nativeViewport(slot: NativeBounds, mode: BrowserViewportPresetId): NativeBounds {
+  if (mode === 'fit') return slot;
+  const preset = BROWSER_VIEWPORT_PRESETS[mode];
+  const zoom = Math.max(0.25, Math.min(1, slot.width / preset.width, slot.height / preset.height));
+  const width = Math.min(slot.width, preset.width * zoom);
+  const height = Math.min(slot.height, preset.height * zoom);
+  return { x: slot.x + (slot.width - width) / 2, y: slot.y + (slot.height - height) / 2, width, height, zoom };
+}
+
 export function syncNativeSlot(bridge: EmbeddedBrowser, id: string, failed: () => void) {
   let last: NativeBounds | undefined;
   let shown: boolean | undefined;
   return (rect: NativeBounds | null) => {
     const visible = Boolean(rect && rect.width > 0 && rect.height > 0);
     if (visible && rect && (!last || last.x !== rect.x || last.y !== rect.y ||
-        last.width !== rect.width || last.height !== rect.height)) {
+        last.width !== rect.width || last.height !== rect.height || last.zoom !== rect.zoom)) {
       last = rect;
       void bridge.setBounds(id, rect, true).catch(failed);
     } else if (shown !== visible) {

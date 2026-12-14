@@ -34,7 +34,7 @@ mod win {
             UI::{
                 Shell::SHCreateMemStream,
                 WindowsAndMessaging::{
-                    CreateWindowExW, DestroyWindow, HWND_TOP, SW_HIDE, SW_SHOWNA,
+                    CreateWindowExW, DestroyWindow, HWND_TOP, SW_SHOWNA, SWP_NOZORDER,
                     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
                     SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WS_CHILD, WS_CLIPCHILDREN,
                     WS_CLIPSIBLINGS,
@@ -431,6 +431,7 @@ mod win {
         y: f64,
         width: f64,
         height: f64,
+        zoom: f64,
     }
     impl Bounds {
         fn parse(v: &Value) -> Result<Self, String> {
@@ -445,6 +446,7 @@ mod win {
                 y: number("y")?,
                 width: number("width")?,
                 height: number("height")?,
+                zoom: v["zoom"].as_f64().unwrap_or(1.).clamp(0.25, 1.),
             };
             if b.width < 0. || b.height < 0. {
                 return Err(err("Negative size"));
@@ -520,32 +522,26 @@ mod win {
 
     struct View(ICoreWebView2Controller, HWND);
     impl View {
-        fn set_layout(&self, rect: RECT, visible: bool) -> ComResult<()> {
-            let width = (rect.right - rect.left).max(0);
-            let height = (rect.bottom - rect.top).max(0);
+        fn set_layout(&self, rect: RECT, visible: bool, zoom: f64) -> ComResult<()> {
+            // WS_CHILD coordinates are clipped to the parent. Park the entire host
+            // outside it without suspending the compositor used by input and preview.
+            let width = (rect.right - rect.left).max(1);
+            let height = (rect.bottom - rect.top).max(1);
+            let (x, y, flags) = if visible {
+                (rect.left, rect.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+            } else {
+                (-width, -height, SWP_NOACTIVATE | SWP_NOZORDER)
+            };
             unsafe {
-                if visible && width > 0 && height > 0 {
-                    let _ = SetWindowPos(
-                        self.1,
-                        Some(HWND_TOP),
-                        rect.left,
-                        rect.top,
-                        width,
-                        height,
-                        SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                    );
-                    let _ = ShowWindow(self.1, SW_SHOWNA);
-                    self.0.SetBounds(RECT {
-                        left: 0,
-                        top: 0,
-                        right: width,
-                        bottom: height,
-                    })?;
-                    self.0.SetIsVisible(true)?;
-                } else {
-                    self.0.SetIsVisible(false)?;
-                    let _ = ShowWindow(self.1, SW_HIDE);
-                }
+                SetWindowPos(self.1, Some(HWND_TOP), x, y, width, height, flags)?;
+                self.0.SetBoundsAndZoomFactor(RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                }, zoom)?;
+                self.0.SetIsVisible(true)?;
+                let _ = ShowWindow(self.1, SW_SHOWNA);
             }
             Ok(())
         }
@@ -595,9 +591,9 @@ mod win {
             let show = self.visible.get() && bounds.width >= 1. && bounds.height >= 1.;
             let has_popup = self.popup.borrow().is_some();
             self.main
-                .set_layout(bounds.rect(scale, false), show && !has_popup)?;
+                .set_layout(bounds.rect(scale, false), show && !has_popup, bounds.zoom)?;
             if let Some(view) = self.popup.borrow().as_ref() {
-                view.set_layout(bounds.rect(scale, true), show && bounds.height > 28.)?;
+                view.set_layout(bounds.rect(scale, true), show && bounds.height > 28., 1.)?;
             }
             Ok(())
         }
@@ -741,7 +737,6 @@ mod win {
                         let _finish = deferral;
                         result?;
                         let view = View(controller.ok_or(E_FAIL)?, host.take());
-                        view.0.SetIsVisible(false)?;
                         let Some(tab) = weak.upgrade() else {
                             return Ok(());
                         };
@@ -798,7 +793,7 @@ mod win {
             let weak = Rc::downgrade(tab);
             view.0.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                    if let Some(tab) = weak.upgrade() {
+                    if let Some(tab) = weak.upgrade() && tab.visible.get() {
                         tab.emit("focus", json!({}));
                     }
                     Ok(())
@@ -924,21 +919,18 @@ mod win {
         window
             .run_on_main_thread(move || work(tx))
             .map_err(|e| (500, err(e)))?;
-        tauri::async_runtime::block_on(async move {
-            match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(res)) => res,
-                Ok(Err(_)) => Err((500, err("WebView2 callback closed"))),
-                Err(_) => Err((504, err("WebView2 operation timed out"))),
-            }
-        })
+        wait_with_timeout(timeout, rx)?
     }
 
     fn wait_with_timeout<T: Send + 'static>(
         timeout: Duration,
         rx: oneshot::Receiver<T>,
-    ) -> Option<T> {
+    ) -> Result<T, (u16, String)> {
         tauri::async_runtime::block_on(async move {
-            tokio::time::timeout(timeout, rx).await.ok().and_then(Result::ok)
+            tokio::time::timeout(timeout, rx)
+                .await
+                .map_err(|_| (504, err("WebView2 operation timed out")))?
+                .map_err(|_| (500, err("WebView2 callback closed")))
         })
     }
 
@@ -1387,8 +1379,9 @@ mod win {
             .map_err(|e| (500, err(e)))?;
 
         match wait_with_timeout(timeout, rx) {
-            Some(res) => res,
-            None => Err((504, err("WebView2 input operation timed out"))),
+            Ok(res) => res,
+            Err((504, _)) => Err((504, err("WebView2 input operation timed out"))),
+            Err(error) => Err(error),
         }
     }
 
@@ -1452,6 +1445,9 @@ mod win {
         path: &str,
         body: &Value,
     ) -> Result<Value, (u16, String)> {
+        if path == "/v1/health" {
+            return Ok(json!({"ok": true}));
+        }
         let browser_id = body["browser_id"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -1459,6 +1455,28 @@ mod win {
             .to_owned();
 
         match path {
+            "/v1/ensure" => {
+                // Only reserve a blank native controller. Derive the profile path
+                // in the shell and serialize creation with UI requests.
+                let profile = body["profile_id"].as_str().unwrap_or_default().to_owned();
+                let bounds = body["bounds"].clone();
+                let win = window.clone();
+                let (tx, rx) = oneshot::channel();
+                tauri::async_runtime::spawn(async move {
+                    let manager = win.state::<EmbeddedBrowserManager>();
+                    let dir = manager.root.join(&profile);
+                    // Dropping a queued request also drops its creation future.
+                    let mut tx = tx;
+                    tokio::select! {
+                        _ = tx.closed() => {}
+                        result = ensure_tab(
+                            win.clone(), &manager, browser_id, profile, dir, None, None,
+                            bounds, Some("native_com".into()),
+                        ) => { let _ = tx.send(result.map_err(|e| (500, e))); }
+                    }
+                });
+                wait_with_timeout(Duration::from_secs(20), rx)?
+            }
             "/v1/state" => bridge_tab_state(window, browser_id),
             "/v1/navigate" => {
                 let url = body["url"]
@@ -1522,7 +1540,7 @@ mod win {
                         if grace.is_zero() {
                             return Ok(state);
                         }
-                        if wait_with_timeout(grace, next_rx).is_some() {
+                        if wait_with_timeout(grace, next_rx).is_ok() {
                             let post = bridge_tab_state(window, browser_id.clone())?;
                             let post_url = post["url"].as_str().unwrap_or("");
                             if !post_url.is_empty() && post_url != "about:blank" {
@@ -1941,7 +1959,6 @@ mod win {
                         move |status, controller| {
                             status?;
                             let main = View(controller.ok_or(E_FAIL)?, host.take());
-                            main.0.SetIsVisible(false)?;
                             if self.reply.is_closed() || self.window.hwnd().is_err() {
                                 return Ok(());
                             }
@@ -2066,7 +2083,24 @@ mod win {
         bounds: Value,
         bridge_mode: Option<String>,
     ) -> Result<Value, String> {
-        let window = owner(&webview)?;
+        ensure_tab(
+            owner(&webview)?, &manager, browser_id, profile_id, user_data_dir,
+            proxy_url, initial_url, bounds, bridge_mode,
+        ).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_tab(
+        window: WebviewWindow,
+        manager: &EmbeddedBrowserManager,
+        browser_id: String,
+        profile_id: String,
+        user_data_dir: PathBuf,
+        proxy_url: Option<String>,
+        initial_url: Option<String>,
+        bounds: Value,
+        bridge_mode: Option<String>,
+    ) -> Result<Value, String> {
         let valid = |s: &str| {
             !s.is_empty()
                 && s.len() <= 100
@@ -2617,6 +2651,10 @@ mod win {
     }
 
     pub fn watch_main(window: &WebviewWindow) {
+        // Agent browser_open may precede the first UI-created tab.
+        if let Err(error) = window.state::<EmbeddedBrowserManager>().ensure_bridge(window) {
+            eprintln!("Native browser bridge unavailable: {error}");
+        }
         let cleanup_window = window.clone();
         window.on_window_event(move |event| match event {
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {

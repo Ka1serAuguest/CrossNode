@@ -18,7 +18,7 @@ import { Browsers } from '../packages/coordinator/src/browsers.ts';
 import { nativeCdpPort } from '../packages/coordinator/src/browser-embedded.ts';
 import { SharedBrowserProxy } from '../packages/coordinator/src/browser-shared-proxy.ts';
 import {
-  nativePlacement, nativeOccluded, syncNativeSlot, type EmbeddedBrowser,
+  nativePlacement, nativeOccluded, nativeViewport, syncNativeSlot, type EmbeddedBrowser,
 } from '../packages/workbench/src/lib-browser-native.ts';
 
 test('CDP accepts only an explicit local HTTP origin', () => {
@@ -55,6 +55,21 @@ test('native slot follows fractional CSS geometry, coalesces updates and hides f
   sync(split);
   sync(null);
   assert.deepEqual(calls, [['tab', rect, true], ['tab', false], ['tab', true], ['tab', false], ['tab', split, true], ['tab', false]]);
+});
+
+test('native presets scale and center inside the panel, including zoom-only changes', () => {
+  const slot = { x: 10, y: 20, width: 720, height: 450 };
+  const desktop = nativeViewport(slot, 'desktop');
+  assert.deepEqual(desktop, { ...slot, zoom: 0.5 });
+  assert.deepEqual(nativeViewport({ ...slot, height: 900 }, 'mobile'),
+    { x: 175, y: 48, width: 390, height: 844, zoom: 1 });
+  const calls: unknown[] = [];
+  const sync = syncNativeSlot({
+    setBounds: async (...args: unknown[]) => { calls.push(args); },
+  } as EmbeddedBrowser, 'tab', () => assert.fail());
+  sync(desktop);
+  sync(nativeViewport(slot, 'fit'));
+  assert.deepEqual(calls, [['tab', desktop, true], ['tab', slot, true]]);
 });
 
 function deferred<T>() {
@@ -340,6 +355,10 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
     const profile_id = browsers.profiles.ensureProjectProfile(project_id).id;
     type NativeComReady = { bridge_mode: 'native_com'; native_url: string; target_hint: string };
     const ready = deferred<NativeComReady>();
+    const hide = deferred<void>();
+    const hidden = deferred<void>();
+    const restore = deferred<void>();
+    const restored = deferred<void>();
     const runCookies = deferred<void>();
     const cookieResult = deferred<{
       imp: { imported: number; skipped: number; domains: string[] };
@@ -362,8 +381,12 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
             const prepared = await (await fetch(location.pathname + '/prepare')).json();
             const bounds = { x: 10, y: 10, width: 640, height: 420 };
             const ensured = await bridge.embeddedBrowser.ensure({ ...prepared, bounds });
-            await bridge.embeddedBrowser.setBounds(prepared.browser_id, bounds, true);
+            await bridge.embeddedBrowser.setBounds(prepared.browser_id, { ...bounds, zoom: 0.5 }, true);
             await fetch(location.pathname + '/ready', { method: 'POST', body: JSON.stringify(ensured) });
+            await bridge.embeddedBrowser.setVisible(prepared.browser_id, false);
+            await fetch(location.pathname + '/hidden');
+            await bridge.embeddedBrowser.setBounds(prepared.browser_id, bounds, true);
+            await fetch(location.pathname + '/restored');
             const imp = await bridge.embeddedBrowser.importCookies!(prepared.browser_id, [
               { name: 'cn_test', value: 'v1', domain: '.fixture.invalid', path: '/', secure: true, same_site: 'lax' },
             ]);
@@ -388,6 +411,12 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
         return;
       } else if (req.url === '/' + nonce + '/ready') {
         ready.resolve(JSON.parse(body));
+        await hide.promise;
+      } else if (req.url === '/' + nonce + '/hidden') {
+        hidden.resolve();
+        await restore.promise;
+      } else if (req.url === '/' + nonce + '/restored') {
+        restored.resolve();
         await runCookies.promise;
       } else if (req.url === '/' + nonce + '/cookies') {
         cookieResult.resolve(JSON.parse(body));
@@ -415,6 +444,8 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
       if (oldRoot === undefined) delete process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
       else process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = oldRoot;
       await browsers.closeAll().catch(() => {});
+      hide.resolve();
+      restore.resolve();
       runCookies.resolve();
       finish.resolve();
       const timer = setTimeout(() => child.kill(), 5000);
@@ -449,6 +480,17 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
       initial_snapshot: false,
     });
     assert.equal(browsers.list(host)[0]?.presentation, 'native');
+    assert.equal(await browsers.embedded.isNativeComAvailable(), true);
+    // Agent path creates its own parked controller without a UI prepare/ensure round trip.
+    await browsers.create(host, {
+      id: 'agent-hidden', url: 'https://fixture.invalid/', channel: 'msedge',
+      width: 800, height: 600, navigation_mode: 'public_web', profile_id,
+      createNativeCom: true, native_target: { project_id, target }, initial_snapshot: false,
+    });
+    const agentDriver = browsers.live.get('agent-hidden')?.nativeCom;
+    assert.ok(agentDriver);
+    assert.equal(agentDriver.state().presentation, 'native');
+    await browsers.close(host, 'agent-hidden');
     const actor = { session_id: 'native-com-agent' };
     const evalRes = await browsers.evaluate(host, 'native-tab-1', {
       expression: '({ webdriver: navigator.webdriver, tauri: "__TAURI_INTERNALS__" in window })',
@@ -466,6 +508,10 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
     // to verify genuine browser-level isTrusted === true input via POST /v1/input.
     const nativeDriver = browsers.live.get('native-tab-1')!.nativeCom!;
     await nativeDriver.navigateRaw('about:blank', 10_000);
+    const viewport = async () => (await browsers.evaluate(host, 'native-tab-1', {
+      expression: '[innerWidth, innerHeight]',
+    }, actor)).value;
+    assert.deepEqual(await viewport(), [1280, 840], 'scaled controller exposes the requested CSS viewport');
     await browsers.evaluate(host, 'native-tab-1', {
       expression: `(() => {
         document.title = 'Trusted Input E2E';
@@ -566,6 +612,37 @@ test('real Edge native_com bridge navigates, reloads, evaluates, screenshots and
       })()`,
     }, actor);
     assert.equal(cursorHiddenForShot.value, 'none');
+
+    // A real shell hide (including its IPC acknowledgement), not just the host's focus flag.
+    hide.resolve();
+    await hidden.promise;
+    const timed = async <T>(operation: string, work: () => Promise<T>) => {
+      const start = performance.now();
+      const result = await work();
+      const elapsed = Math.round(performance.now() - start);
+      t.diagnostic('Background ' + operation + ' took ' + elapsed + ' ms');
+      assert.ok(elapsed < 2000, operation + ' exceeded the 2s background budget');
+      return result;
+    };
+    const action = (step: Parameters<Browsers['action']>[2]) =>
+      browsers.action(host, 'native-tab-1', step, {}, actor);
+    await timed('click', () => action({ action: 'click', selector: '#trusted-btn' }));
+    await timed('fill + Enter', async () => {
+      await action({ action: 'fill', selector: '#rich-editor', value: '背景输入 42' });
+      await action({ action: 'press', value: 'Enter' });
+    });
+    const background = await browsers.evaluate(host, 'native-tab-1', {
+      expression: `[window.__trustedClicks, window.__untrustedClicks, window.__trustedEnters,
+        window.__lastEnterTrusted, document.querySelector('#rich-editor').textContent]`,
+    }, actor);
+    assert.deepEqual(background.value, [2, 1, 2, true, '背景输入 42']);
+    const preview = await timed('CapturePreview', () => browsers.screenshot(host, 'native-tab-1', actor));
+    assert.ok(preview.bytes > 0);
+    restore.resolve();
+    await restored.promise;
+    assert.deepEqual(await viewport(), [640, 420], 'Fit restores unscaled CSS geometry');
+    await timed('restored click', () => action({ action: 'click', selector: '#trusted-btn' }));
+    assert.equal((await browsers.evaluate(host, 'native-tab-1', { expression: 'window.__trustedClicks' }, actor)).value, 3);
 
     await browsers.releaseAgent(host, 'native-tab-1', actor.session_id);
     const cursorAfterRelease = await browsers.evaluate(host, 'native-tab-1', {

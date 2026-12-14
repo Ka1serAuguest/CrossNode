@@ -644,6 +644,8 @@ export class Backend {
         while(!this.closing&&!signal.aborted){
           if(this.nodes.poolStatus(nodeId).manually_stopped||
              !this.sessions.pendingDurableTurns(nodeId).some(item=>item.session_id===record.session_id))return;
+          let observing = false;
+          let runnerMissing = false;
           try{
             // Receiving saved output needs only the registered artifact path;
             // opening a project Host or restoring its grants is unnecessary.
@@ -658,7 +660,10 @@ export class Backend {
             let terminal:{frame:Record<string,any>;cursor:{seq:number;offset:number}}|undefined;
             this.durableObservers.set(record.session_id,observer);
             try{
-              await this.sessions.conversationRuntimes.observeDurableTurn(record,{
+              const runtimes = this.sessions.conversationRuntimes;
+              let connected = false, checking = false;
+              observing = true;
+              await runtimes.observeDurableTurn(record,{
                 cursor:this.sessions.durableCursor(record.session_id),signal:AbortSignal.any([signal,observer.signal]),
                 ...(this.sessions.durableTurnDetachedByRestart?.(record.session_id) ? { revokeEndpoint: true } : {}),
                 onFrame:(frame,cursor)=>{
@@ -669,15 +674,31 @@ export class Backend {
                     this.nativeMcp().reconcileOAuthFrame(record,frame);
                   });
                 },
-                onConnection:(connected,synchronized)=>this.sessions.durableConnection(record.session_id,connected,synchronized),
+                onConnection:(online,synchronized)=>{
+                  connected = online;
+                  this.sessions.durableConnection(record.session_id,online,synchronized);
+                  // A missing control bundle can leave the transport retrying internally.
+                  if (online || checking || terminal || !record.runner || this.sessions.durableCancellationPending(record.session_id)) return;
+                  checking = true;
+                  void runtimes.durableRunnerMissing(record, AbortSignal.any([signal, observer.signal])).then(missing=>{
+                    if (missing && !connected && !terminal && !observer.signal.aborted) {
+                      runnerMissing = true;
+                      observer.abort();
+                    }
+                  }).catch(()=>{}).finally(()=>{checking = false;});
+                },
               });
+              observing = false;
               if(terminal){
                 const completion=terminal as {frame:Record<string,any>;cursor:{seq:number;offset:number}};
                 await this.sessions.finishDurableImages(record,['completed','failed','cancelled'].includes(completion.frame.status)?completion.frame.status:'unknown');
                 signal.throwIfAborted();
                 this.sessions.reconcileDurableFrame(record,completion.frame,completion.cursor);
               }
-            }finally{if(this.durableObservers.get(record.session_id)===observer)this.durableObservers.delete(record.session_id);}
+            }finally{
+              observer.abort();
+              if(this.durableObservers.get(record.session_id)===observer)this.durableObservers.delete(record.session_id);
+            }
             if(!this.sessions.pendingDurableTurns(nodeId).some(item=>item.session_id===record.session_id))return;
           }catch(error){
             const code=publicError(error).code;
@@ -687,15 +708,28 @@ export class Backend {
               // drained its saved output before reporting the absent process.
               this.sessions.confirmDurableCancellation(record);return;
             }
-            if(code==='RUNTIME_TRANSPORT_LOST'){
+            const raw = error as NodeJS.ErrnoException | undefined;
+            const failure = raw?.code === 'ENOENT' && (!raw.path || raw.path === record.runner) ? 'ENOENT' : code;
+            const pending = observing && !this.sessions.durableCancellationPending(record.session_id);
+            const terminal = pending && ['ENOENT','NOT_FOUND','RUNTIME_TERMINATED'].includes(failure);
+            if (pending && !terminal && !runnerMissing && record.runner && code !== 'CANCELLED') {
+              runnerMissing = await this.sessions.conversationRuntimes.durableRunnerMissing(record, signal).catch(()=>false);
+            }
+            if(code==='RUNTIME_TRANSPORT_LOST' || terminal || runnerMissing){
               let stopped:{stopped:boolean;reason:string}|undefined;
-              try{stopped=await this.sessions.conversationRuntimes.verifyDurableTurnStopped(record,this.sessions.get(record.session_id).provider);}
+              try{stopped=await this.sessions.conversationRuntimes.verifyDurableTurnStopped(record,this.sessions.get(record.session_id).provider,signal);}
               catch(probeError){
                 if(signal.aborted||['NODE_CONFIG_CHANGED','AUTH_REQUIRED','SCOPE_DENIED','VERSION_CONFLICT'].includes(publicError(probeError).code))return;
               }
+              if(signal.aborted || this.sessions.live.has(record.session_id))return;
               if(stopped?.stopped){
                 if(this.sessions.durableCancellationPending(record.session_id))this.sessions.confirmDurableCancellation(record);
                 else this.sessions.markDurableRuntimeInterrupted(record,stopped.reason);
+                return;
+              }
+              if ((terminal || runnerMissing) && stopped?.reason !== 'RUNTIME_STILL_RUNNING' &&
+                  stopped?.reason !== 'RUNTIME_HOME_IN_USE' && !this.sessions.durableCancellationPending(record.session_id)) {
+                this.sessions.markDurableObservationLost(record, runnerMissing ? 'RUNNER_MISSING' : failure);
                 return;
               }
             }
@@ -1267,6 +1301,9 @@ export class Backend {
       return [...ids].flatMap(id => this.skillInstalls.sessionRecords(id, context));
     };
     this.sessions.extensions = this.extensions;
+    setImmediate(() => {
+      if (!this.closing) void this.extensions.probeMissingLocal().catch(() => {});
+    }).unref();
     this.tasks = new Tasks(this.db, this.sessions);
     this.artifacts = new Artifacts(this.db);
     this.services = new Services(this.db);
@@ -1559,7 +1596,8 @@ export class Backend {
         }
       },
       validate: (profile) => this.validateAgentStorage(profile),
-      checkExtensions: ({ expected_extensions_hash, ...input }) => {
+      checkExtensions: async ({ expected_extensions_hash, ...input }) => {
+        await this.extensions.probeForTurn(input);
         if (expected_extensions_hash) this.extensions.prepare(input, expected_extensions_hash);
         else this.extensions.resolveTurn(input);
       },

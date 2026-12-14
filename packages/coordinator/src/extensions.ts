@@ -72,6 +72,10 @@ export class ManagedExtensions {
   private static readonly MAX_SKILL_FILES_CACHE = 512;
   private static readonly MAX_SESSION_CATALOG_CACHE = 256;
   private probing = new Set<string>();
+  private automatic = new Map<string, Promise<void>>();
+  private probeQueue: Array<() => void> = [];
+  private probeShutdown = new AbortController();
+  private runningProbes = 0;
   private activeCalls = new Map<string, Set<Promise<unknown>>>();
   private boundMcpSessions = new Set<string>();
   private skillFilesCache = new Map<
@@ -210,7 +214,65 @@ export class ManagedExtensions {
       this.probing.delete(extensionId);
     }
   }
-  private async probeOnce(extensionId: string) {
+  /** Startup and simultaneous turns share one attempt per definition. A changed
+   * or disabled entry in the queue never launches its replacement by accident. */
+  private autoProbe(record: ExtensionRecord): Promise<void> | undefined {
+    const { definition, definition_hash: hash } = record;
+    if (this.closed || record.archived_at || !definition.enabled || definition.kind !== 'mcp' ||
+        definition.node_id !== 'local' || this.probeRecord(hash)) return;
+    const existing = this.automatic.get(hash);
+    if (existing) return existing;
+    const job = (async () => {
+      if (this.runningProbes >= 4) await new Promise<void>(resolve => this.probeQueue.push(resolve));
+      else this.runningProbes++;
+      try {
+        if (this.closed || this.probing.has(definition.id) || this.probeRecord(hash) ||
+            this.registry.get(definition.id).definition_hash !== hash) return;
+        const controller = new AbortController();
+        const signal = AbortSignal.any([controller.signal, this.probeShutdown.signal]);
+        const timer = setTimeout(() => controller.abort(), 5000);
+        this.probing.add(definition.id);
+        try {
+          await Promise.race([
+            this.probeOnce(definition.id, signal),
+            new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
+          ]);
+        } finally {
+          clearTimeout(timer);
+          controller.abort();
+          this.probing.delete(definition.id);
+        }
+      } finally {
+        const next = this.probeQueue.shift();
+        if (next) next();
+        else this.runningProbes--;
+      }
+    })().catch(() => { /* Unavailable connectors remain eligible for manual or later probes. */ })
+      .finally(() => this.automatic.delete(hash));
+    this.automatic.set(hash, job);
+    return job;
+  }
+
+  async probeMissingLocal() {
+    if (this.closed) return;
+    await Promise.all(this.registry.list({ kind: 'mcp', include_archived: false }).map(record => this.autoProbe(record)));
+  }
+
+  /** One dispatch budget for the entire assignment, including time in the queue.
+   * Late successes can serve the next turn, never alter an already frozen one. */
+  async probeForTurn(input: ExtensionResolveInput) {
+    // Apply the usual assignment filtering first. One missing dependency
+    // must not suppress discovery of an unrelated granted connector.
+    const selected = this.resolveAssignment(input, false).snapshot.extensions;
+    const jobs = selected.map(record => this.autoProbe(record)).filter(job => job !== undefined);
+    if (!jobs.length) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([Promise.all(jobs), new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); })]);
+    } finally { clearTimeout(timer); }
+  }
+
+  private async probeOnce(extensionId: string, signal?: AbortSignal) {
     const record = this.registry.get(extensionId);
     if (record.archived_at || !record.definition.enabled)
       fail('EXTENSION_UNAVAILABLE', 'This extension is disabled or archived.');
@@ -219,8 +281,9 @@ export class ManagedExtensions {
     const checkedAt = new Date().toISOString();
     let report: Awaited<ReturnType<ExtensionMcpRuntime['probe']>>;
     try {
-      report = await this.mcp.probe(record.definition);
+      report = await this.mcp.probe(record.definition, signal);
     } catch (error) {
+      if (signal?.aborted || this.closed) throw error;
       this.db
         .prepare('DELETE FROM extension_probes WHERE definition_hash=?')
         .run(record.definition_hash);
@@ -231,6 +294,8 @@ export class ManagedExtensions {
       });
       throw error;
     }
+    signal?.throwIfAborted();
+    if (this.closed) fail('CANCELLED', 'The extension runtime closed during discovery.');
     const current = this.registry.get(extensionId);
     const stale =
       current.definition_hash !== record.definition_hash ||
@@ -701,14 +766,19 @@ export class ManagedExtensions {
    * Session-wide problems, such as exceeding the extension limits, still fail.
    */
   resolveTurn(input: ExtensionResolveInput): { snapshot: ExtensionSnapshot; skipped: ExtensionChangeEntry[] } {
+    return this.resolveAssignment(input, true);
+  }
+
+  private resolveAssignment(input: ExtensionResolveInput, requireReady: boolean) {
     const skipped = new Set<string>();
     // Each pass may expose a dependant of what it skipped; a bounded number of passes settles it.
     for (let pass = 0; pass < 8; pass++) {
-      const preview = this.previewCore(skipped.size ? {
+      const selection = skipped.size ? {
         ...input,
         ...(input.extension_ids ? { extension_ids: input.extension_ids.filter((id) => !skipped.has(id)) } : {}),
         disabled_extension_ids: [...new Set([...(input.disabled_extension_ids ?? []), ...skipped])],
-      } : input);
+      } : input;
+      const preview = requireReady ? this.previewCore(selection) : this.registry.resolve(selection);
       if (preview.snapshot)
         return { snapshot: preview.snapshot, skipped: [...skipped].sort().map((id) => this.changeEntry(id)) };
       const blocked = preview.blocking_issues.map(
@@ -1289,6 +1359,7 @@ export class ManagedExtensions {
   }
   async close() {
     this.closed = true;
+    this.probeShutdown.abort();
     await this.mcp.closeAll();
     await Promise.allSettled([...this.activeCalls.values()].flatMap((calls) => [...calls]));
     await Promise.allSettled([...this.closingSessions.values()]);

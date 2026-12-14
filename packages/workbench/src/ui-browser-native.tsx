@@ -3,9 +3,10 @@ import { client, newId, type Data } from './lib-api.ts';
 import { t as tr } from './lib-i18n.ts';
 import { browserAddress } from './lib-browser-input.ts';
 import {
-  embeddedBrowser, nativeOccluded, nativePlacement, syncNativeSlot, type NativeState,
+  embeddedBrowser, nativeOccluded, nativePlacement, nativeViewport, syncNativeSlot, type NativeState,
 } from './lib-browser-native.ts';
-import { BrowserModeBadge, BrowserToolbar, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
+import type { BrowserViewportPresetId } from './lib-browser-stream.ts';
+import { BrowserModeBadge, BrowserToolbar, BrowserViewportPresets, handleBrowserPaneShortcut } from './ui-browser-toolbar.tsx';
 import { BrowserCookieModal } from './ui-browser-cookie-modal.tsx';
 import type { TaskBrowserBase } from './ui-browser-live.tsx';
 import { Button } from './ui-kit.tsx';
@@ -27,7 +28,7 @@ export async function prepareEmbeddedBrowser(
     ...source,
     mode: 'native_com',
   });
-  return bridge.ensure({ ...prepared, bounds: { x: 0, y: 0, width: 1, height: 1 } });
+  return bridge.ensure({ ...prepared, bounds: { x: 0, y: 0, width: 1280, height: 800 } });
 }
 
 export function NativeEmbeddedBrowser({ base, browserId, active, initialState, appWindow, appUrlOpen }: {
@@ -39,6 +40,13 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   const addressInput = useRef<HTMLInputElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [owner] = useState(() => newId('native-viewer'));
+  const [viewportMode, setViewportMode] = useState<BrowserViewportPresetId>('fit');
+  const mode = useRef(viewportMode);
+  const updateSlot = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    mode.current = viewportMode;
+    updateSlot.current?.();
+  }, [viewportMode]);
   const [control, setControl] = useState(initialState);
   const [state, setState] = useState<NativeState>();
   const [popup, setPopup] = useState('');
@@ -83,8 +91,9 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
         sync(null);
         return;
       }
-      sync(placement);
+      sync(nativeViewport(placement, mode.current));
     };
+    updateSlot.current = update;
     const offState = bridge.onState(event => {
       if (event.browser_id === browserId) setState(event);
     });
@@ -111,6 +120,7 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
     update();
     return () => {
       disposed = true;
+      updateSlot.current = null;
       hide();
       offFocus(); offPopup(); offState();
       resize.disconnect(); changes.disconnect();
@@ -175,6 +185,9 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
           {tr('关闭', 'Close')}
         </button>
       </div>}
+    </div>
+    <div className="task-browser-footer">
+      <BrowserViewportPresets value={viewportMode} disabled={!active} onSelect={setViewportMode} />
     </div>
     <BrowserCookieModal
       open={cookieModalOpen}

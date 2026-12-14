@@ -165,6 +165,7 @@ export interface BrowserCreateOptions {
   /** Logical origin shown and persisted in redacted history when runtime traffic uses a temporary forward port. */
   display_origin?: string;
   native?: NativeAttachment;
+  createNativeCom?: boolean;
   native_target?: { project_id: string; target: { kind: 'conversation' | 'team_conversation'; id: string } };
   /** Whether to capture an initial page snapshot after initial commit. Defaults to true. */
   initial_snapshot?: boolean;
@@ -941,9 +942,11 @@ export class Browsers {
       );
     if (this.live.size + this.creating.size >= 24) fail('BUSY', 'Twenty-four browser pages are already running or starting.');
     const mode = p.navigation_mode ?? 'service';
-    if (p.native) {
-      if (isNativeComAttachment(p.native)) nativeBridgePort(p.native.native_url);
-      else nativeCdpPort(p.native.cdp_url);
+    if (p.native || p.createNativeCom) {
+      if (p.native) {
+        if (isNativeComAttachment(p.native)) nativeBridgePort(p.native.native_url);
+        else nativeCdpPort(p.native.cdp_url);
+      }
       if (mode !== 'public_web' || !p.native_target || p.native_target.project_id !== host.config.workspace.id)
         fail('SCOPE_DENIED', 'Embedded browser requires a public task tab.');
     } else this.embedded.cancel(p.id);
@@ -1018,6 +1021,12 @@ export class Browsers {
     };
     signal.addEventListener('abort', abortBrowser, { once: true });
     try {
+      if (p.createNativeCom && !p.native) {
+        const { project_id, target } = p.native_target!;
+        const scope = JSON.stringify([project_id, target.kind, target.id]);
+        const native = await this.embedded.createNativeCom(scope, p.id, resolvedProfile?.id ?? null, p.width, p.height);
+        p = { ...p, native };
+      }
       if (p.native && isNativeComAttachment(p.native)) {
         const { project_id, target } = p.native_target!;
         const scope = JSON.stringify([project_id, target.kind, target.id]);

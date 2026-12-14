@@ -345,6 +345,12 @@ test('multiple unknown turns are recovered atomically and old context resets rem
   await f.seed('chat', 'old-b');
   const op = f.host.store.create('grant-old-b', 'changes_apply', 'uncertain-write', {}).operation;
   f.host.store.finish(op.id, 'unknown', {});
+  // Historical Host receipts no longer fence fresh input. Model the outstanding
+  // native write too, so the second recovery really is unsafe to commit.
+  f.event('old-b', {
+    type: 'assistant', session_id: 'retained-native',
+    message: { content: [{ type: 'tool_use', id: op.id, name: 'mcp__crossnode__changes_apply' }] },
+  });
   await assert.rejects(f.send('chat'), { code: 'SESSION_RECOVERY_REQUIRES_REVIEW' });
   assert.equal(f.backend.sessions.get('old-a').status, 'unknown');
   assert.equal(f.backend.sessions.get('old-b').status, 'unknown');
@@ -354,6 +360,13 @@ test('multiple unknown turns are recovered atomically and old context resets rem
     'Owner has verified the external state.',
     {},
   );
+  await assert.rejects(f.send('chat', 'before-receipt'), { code: 'SESSION_RECOVERY_REQUIRES_REVIEW' });
+  assert.equal(f.backend.sessions.get('old-a').status, 'unknown');
+  assert.equal(f.backend.sessions.get('old-b').status, 'unknown');
+  f.event('old-b', {
+    type: 'user', session_id: 'retained-native',
+    message: { content: [{ type: 'tool_result', tool_use_id: op.id }] },
+  });
   await f.send('chat', 'after-review');
   assert.equal(f.backend.sessions.get('old-a').status, 'failed');
   assert.equal(f.backend.sessions.get('old-b').status, 'failed');
@@ -567,4 +580,19 @@ test('a changed resume binding still rejects after recovery rather than silently
   assert.equal(response.turn.error.code, 'AGENT_PROFILE_CHANGED');
   assert.equal(f.launches.length, 0);
   assert.equal(f.backend.sessions.get('old').native_session_id, 'retained-native');
+});
+
+test('a successful branch head clears recovery from an older interruption, including Swarm reports', async t => {
+  const f = await setup(t);
+  for (const id of ['normal', 'sws_report']) {
+    await f.create(id);
+    await f.seed(id, 'old-' + id);
+    assert.deepEqual((await f.get(id)).context_recovery, { available: true });
+    await f.seed(id, 'success-' + id, { status: 'succeeded', result: { synthetic: true } });
+    if (id === 'sws_report') f.backend.db.prepare('UPDATE conversation_turns SET context_json=? WHERE id=?')
+      .run(JSON.stringify({ swarm: { swarm_id: 'swarm', role: 'coordinator', phase: 'report', is_followup_report: true } }), 'success-' + id);
+    assert.deepEqual((await f.get(id)).context_recovery, { available: false, reason: 'later_turn_succeeded' });
+    assert.equal(f.backend.sessions.get('old-' + id).status, 'unknown');
+  }
+  assert.equal(f.launches.length, 0);
 });

@@ -107,7 +107,10 @@ test('manual node disconnect and unrelated node triggers do not observe or send 
 test('reopening a project host revokes restart-detached authority while leaving an active same-Host grant intact',()=>{
   const backend=Object.create(Backend.prototype) as any,seen:string[]=[];
   backend.db={prepare:(sql:string)=>({all:()=>sql.includes('detached_by_restart')?[{grant_id:'old-detached-grant'}]:[]})};
-  const host={config:{workspace:{id:'project'}},store:{revoke:(grant:string)=>seen.push(grant)}};
+  const host = {
+    config: { workspace: { id: 'project' }, grants: [{ id: 'old-detached-grant' }, { id: 'live-grant' }] },
+    store: { transaction: (run: () => void) => run(), revoke: (grant: string) => seen.push(grant) },
+  };
   backend.revokeUncertainSessions(host);assert.deepEqual(seen,['old-detached-grant']);
 });
 
@@ -127,4 +130,56 @@ test('restart observation revokes the detached remote tool endpoint when detache
  f.backend.sessions.durableTurnDetachedByRestart=()=>true;
  f.observe(async options=>{sawRevoke=options.revokeEndpoint;f.pending(false);});
  f.start();await f.drain();assert.equal(sawRevoke,true);
+});
+
+for (const code of ['ENOENT', 'NOT_FOUND', 'RUNTIME_TERMINATED']) {
+  test('terminal observer failure ' + code + ' ends reconnect without a false stop receipt', { timeout: 3000 }, async t => {
+    const f = fixture(t);
+    const lost: string[] = [];
+    f.backend.sessions.markDurableObservationLost = (record: unknown, reason: string) => {
+      assert.equal(record, f.record);
+      lost.push(reason);
+      f.pending(false);
+    };
+    f.observe(async () => {
+      if (code === 'ENOENT') throw Object.assign(new Error('Missing runner'), { code });
+      throw new CrossnodeError(code, 'Saved target gone');
+    });
+    f.start();
+    await f.drain();
+    f.start();
+    await f.drain();
+    assert.deepEqual(lost, [code]);
+    assert.equal(f.counts().reads, 1);
+    assert.equal(f.interruptions(), 0);
+    assert.equal(f.counts().confirmed, 0);
+  });
+}
+
+test('missing runner stops a disconnected observer even when the transport is retrying internally', { timeout: 3000 }, async t => {
+  const f = fixture(t);
+  Object.assign(f.record, { runner: '/owned/runtime-bundles/old/runner.mjs' });
+  f.backend.sessions.conversationRuntimes.durableRunnerMissing = async () => true;
+  f.backend.sessions.conversationRuntimes.verifyDurableTurnStopped = async () => ({ stopped: true, reason: 'OWNED_RUNTIME_STOPPED' });
+  f.observe(async options => {
+    options.onConnection(false);
+    await new Promise<void>((_, reject) => options.signal.addEventListener('abort', () =>
+      reject(new CrossnodeError('CANCELLED', 'Detached'))));
+  });
+  f.start();
+  await f.drain();
+  assert.equal(f.interruptions(), 1);
+  assert.equal(f.counts().stops, 0);
+});
+
+test('a local missing file during preparation cannot interrupt a remote turn', async t => {
+  const f = fixture(t);
+  f.backend.sessions.prepareDurableImages = () => {
+    f.backend.shutdownAbort.abort();
+    throw Object.assign(new Error('missing local image'), { code: 'ENOENT' });
+  };
+  f.start();
+  await f.drain();
+  assert.equal(f.backend.sessions.pendingDurableTurns().length, 1);
+  assert.equal(f.counts().reads, 0);
 });

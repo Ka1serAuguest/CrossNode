@@ -388,14 +388,16 @@ export class TeamService {
       const preview = previewAgentProfile(profile, this.ports.nodes);
       await this.ports.validateAgentStorage(profile.id);
       this.checkScope(host, member.scope);
-      const extensions = this.ports.extensions.prepare({
+      const extensionInput = {
         project_id: definition.project_id,
         agent_profile_id: profile.id,
         session_id: 'team-preview-' + hash(definition.id + ':' + member.id).slice(7, 47),
         provider: profile.provider,
         extension_ids: member.extension_ids,
         disabled_extension_ids: member.disabled_extension_ids,
-      });
+      };
+      await this.ports.extensions.probeForTurn(extensionInput);
+      const extensions = this.ports.extensions.prepare(extensionInput);
       snapshots[member.id] = {
         profile_id: profile.id,
         profile_revision: profile.revision,

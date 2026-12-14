@@ -54,6 +54,7 @@ export type OverviewHostConfig = {
   started?: boolean;
   /** The live turn's plan; the Overview renders nothing at all while it has no items. */
   plan?: Plan | null;
+  planLive?: boolean;
   /** Custom `runtime_options.auto_compact` threshold, and the saver that persists it. */
   autoCompact?: {
     option: OverviewAutoCompactOption | null;
@@ -1408,7 +1409,7 @@ export function OverviewPane({
             <div className="overview-section-head">
               <span className="overview-section-title">{tr('执行计划', 'Plan')}</span>
             </div>
-            <PlanCard plan={host.plan} live={Boolean(host.active)} variant="overview" />
+            <PlanCard plan={host.plan} live={host.planLive ?? Boolean(host.active)} variant="overview" />
           </section>
         ) : null}
 

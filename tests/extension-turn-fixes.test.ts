@@ -492,3 +492,26 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   });
   assert.deepEqual(f.backend.extensions.retainedMcpSessions(), [], 'parked idle MCP process disposed immediately');
 });
+
+test('a newly bound local MCP enters the first conversation turn without a manual probe', { timeout: 30000 }, async t => {
+  const f = await setup(t);
+  await f.call('extensions.create', {
+    id: 'ok-use', name: 'Local MCP', kind: 'mcp', node_id: 'local', trust: 'owner_trusted',
+    allowed_tools: ['echo'],
+    transport: { type: 'stdio', command: process.execPath, cwd: process.cwd(),
+      args: [path.resolve('tests/fixtures/extension-mcp-server.mjs'), 'normal'] },
+  });
+  await f.call('extension_bindings.create', {
+    id: 'local-tools', scope: { type: 'project', target_id: f.fixture.config.workspace.id }, allow: ['ok-use'],
+  });
+  assert.equal(f.backend.extensions.probeCache()['ok-use'], undefined);
+  const sent = await f.call('conversations.send', {
+    conversation_id: f.chat.id, id: 'new-local-mcp', expected_revision: f.chat.revision,
+    text: 'Use assigned tools', idempotency_key: 'new-local-mcp',
+  });
+  const session = await f.finished(sent.turn.session_id);
+  assert.equal(session.status, 'succeeded');
+  assert.equal(f.backend.extensions.probeCache()['ok-use']?.ready, true);
+  assert.deepEqual(session.extensions?.changes?.skipped ?? [], []);
+  assert.deepEqual(f.backend.extensions.sessionCatalog(session.id)?.catalogs['ok-use']?.tools.map(tool => tool.name), ['echo']);
+});

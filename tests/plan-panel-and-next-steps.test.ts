@@ -25,6 +25,7 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
       contents: `
         import React, { useState } from 'react';
         import { createRoot } from 'react-dom/client';
+        import { conversationPlanLive } from ${JSON.stringify(source + '/lib-swarm-core.ts')};
         import { PlanCard } from ${JSON.stringify(source + '/ui-plan.tsx')};
         import { NextStepsBar } from ${JSON.stringify(source + '/ui-next-steps.tsx')};
         import { TurnTimeline } from ${JSON.stringify(source + '/ui-turn-timeline.tsx')};
@@ -48,6 +49,8 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
             { key: 'd', text: 'Drop the old box', status: 'skipped' },
           ],
         };
+        const swarm = { id: 'running-swarm', status: 'active' };
+        const working = conversationPlanLive(false, swarm, { swarm, members: [{ member_state: 'working' }] });
         const suggestions = [
           { id: 's1', label: 'Run the tests', prompt: 'Run the workbench tests', kind: 'send' },
           { id: 's2', label: 'Draft a commit', prompt: 'Draft a commit message', kind: 'prefill' },
@@ -87,6 +90,7 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
               <div id="plan-null"><PlanCard plan={null} live={false} /></div>
               <div id="plan-active"><PlanCard plan={activePlan} live /></div>
               <div id="plan-overview"><PlanCard plan={activePlan} live variant="overview" /></div>
+              <div id="swarm-overview"><PlanCard plan={activePlan} live={working} variant="overview" /></div>
               <div id="plan-overview-empty"><PlanCard plan={emptyPlan} live variant="overview" /></div>
               <div id="next-empty">
                 <NextStepsBar turnId="t1" suggestions={[]} onSend={() => {}} onPrefill={() => {}} />
@@ -180,6 +184,11 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
   assert.equal(await page.locator('#plan-overview-empty').innerHTML(), '', 'no steps renders nothing in the overview either');
   assert.equal((await page.locator('#plan-overview-empty').boundingBox())?.height ?? 0, 0, 'and it takes 0px');
 
+  const swarmPlan = page.locator('#swarm-overview');
+  assert.equal(await swarmPlan.locator('.turn-plan-item[data-status="in_progress"]').count(), 1);
+  assert.equal(await swarmPlan.locator('.turn-plan-item[data-status="interrupted"]').count(), 0);
+  assert.doesNotMatch(await swarmPlan.innerText(), /已停止|Stopped/);
+
   // F2 — zero forced: nothing to suggest, nothing rendered.
   assert.equal(await page.locator('#next-empty').innerHTML(), '', 'no suggestions renders nothing');
   assert.equal((await page.locator('#next-empty').boundingBox())?.height ?? 0, 0, 'an empty suggestion bar takes 0px');
@@ -208,13 +217,14 @@ test('Plan panel and Next Steps are zero-footprint, marker-free and double-click
 test('the right-sidebar Overview shows a plan only while it has steps, next to the auto-compact threshold', () => {
   const overview = readFileSync(new URL('../packages/workbench/src/ui-overview-pane.tsx', import.meta.url), 'utf8');
   assert.match(overview, /host\?\.plan && host\.plan\.items\.length > 0/, 'no steps, no section at all');
-  assert.match(overview, /<PlanCard plan=\{host\.plan\} live=\{Boolean\(host\.active\)\} variant="overview" \/>/);
+  assert.match(overview, /<PlanCard plan=\{host\.plan\} live=\{host\.planLive \?\? Boolean\(host\.active\)\} variant="overview" \/>/);
   assert.match(overview, /overview-autocompact/, 'the threshold control sits with the Context section');
   assert.match(overview, /AUTO_COMPACT_MIN_TOKENS = 16_000/, 'bounds mirror the coordinator schema');
   assert.match(overview, /AUTO_COMPACT_MAX_TOKENS = 2_000_000/);
   assert.match(overview, /auto_compact/, 'the control persists runtime_options.auto_compact');
 
   const detail = readFileSync(new URL('../packages/workbench/src/sessions/ConversationDetail.tsx', import.meta.url), 'utf8');
+  assert.match(detail, /const planLive = conversationPlanLive\(/);
   assert.match(detail, /plan: overviewPlan/, 'the chat feeds the live plan into the sidebar');
   assert.match(detail, /autoCompact: overviewAutoCompact/);
   assert.match(detail, /auto_compact: next/, 'the saver writes the same runtime option as /auto_compact');

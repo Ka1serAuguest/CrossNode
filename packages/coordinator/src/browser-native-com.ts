@@ -691,20 +691,9 @@ function buildSomOverlayScript(enable: boolean): string {
 }
 
 /** Builds a lightweight Shadow-DOM-isolated AGY/CC visual agent cursor & ripple overlay script. */
-function buildAgentCursorScript(params: {
-  x: number;
-  y: number;
-  label: string;
-  ripple: boolean;
-}): string {
-  const cfg = JSON.stringify({
-    x: Math.round(params.x * 100) / 100,
-    y: Math.round(params.y * 100) / 100,
-    label: params.label,
-    ripple: params.ripple,
-  });
-  return `(() => {
-    const cfg = ${cfg};
+function buildAgentCursorScript(label: string, ripple: boolean): string {
+  return `((point) => {
+    const cfg = { ...${JSON.stringify({ label, ripple })}, x: point.x, y: point.y };
     const rootTarget = document.documentElement || document.body;
     if (!rootTarget) return false;
 
@@ -801,7 +790,7 @@ function buildAgentCursorScript(params: {
       if (ctrl && ctrl.wrap) ctrl.wrap.classList.remove('visible');
     }, 2500);
     return true;
-  })()`;
+  })`;
 }
 
 function buildAgentCursorHideScript(): string {
@@ -841,11 +830,20 @@ function buildAgentCursorDismissScript(): string {
 }
 
 /** Fast in-page locator script resolving ref/selector/activeElement to CSS viewport center coordinates. */
-function buildLocateTargetScript(spec: {
+type InputTarget = {
+  point?: { x: number; y: number };
   ref?: string;
   selector?: string;
   allowActiveElement?: boolean;
-}): string {
+};
+function buildLocateTargetScript(spec: InputTarget): string {
+  if (spec.point) {
+    const { x, y } = spec.point;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      fail('INVALID_REQUEST', 'Point coordinates must be finite numbers.');
+    }
+    return JSON.stringify({ ok: true, x, y, alreadyFocused: false });
+  }
   const payload = JSON.stringify({
     ref: spec.ref ?? null,
     selector: spec.selector ?? null,
@@ -1612,7 +1610,7 @@ export class NativeComDriver {
   private async showAgentCursor(x: number, y: number, label: string, ripple: boolean): Promise<void> {
     if (this.closed) return;
     this.cursorActive = true;
-    await this.evalRaw(buildAgentCursorScript({ x, y, label, ripple }), false, 2_000).catch(() => {});
+    await this.evalRaw(`${buildAgentCursorScript(label, ripple)}(${JSON.stringify({ x, y })})`, false, 2_000).catch(() => {});
   }
 
   private async hideAgentCursor(): Promise<void> {
@@ -1626,33 +1624,28 @@ export class NativeComDriver {
     await this.evalRaw(buildAgentCursorDismissScript(), false, 2_000).catch(() => {});
   }
 
-  private async locateTargetPoint(spec: {
-    ref?: string;
-    selector?: string;
-    point?: { x: number; y: number };
-    allowActiveElement?: boolean;
-  }): Promise<{ x: number; y: number; alreadyFocused: boolean }> {
-    if (spec.point && typeof spec.point.x === 'number' && typeof spec.point.y === 'number') {
-      if (!Number.isFinite(spec.point.x) || !Number.isFinite(spec.point.y)) {
-        fail('INVALID_REQUEST', 'Point coordinates must be finite numbers.');
-      }
-      return { x: spec.point.x, y: spec.point.y, alreadyFocused: false };
-    }
+  private async locateTargetPoint(spec: InputTarget, label: string, ripple: boolean, destination?: InputTarget) {
+    type Point = { x: number; y: number };
+    const script = `(() => {
+      const from = ${buildLocateTargetScript(spec)};
+      if (!from.ok) return from;
+      const to = ${destination ? buildLocateTargetScript(destination) : 'null'};
+      if (to && !to.ok) return to;
+      try { ${buildAgentCursorScript(label, ripple)}(from); } catch { /* optional overlay */ }
+      return { ...from, to };
+    })()`;
     const res = await this.evalRaw<{
-      ok?: boolean;
-      code?: string;
-      message?: string;
-      x?: number;
-      y?: number;
-      alreadyFocused?: boolean;
-    } | null>(buildLocateTargetScript(spec));
+      ok?: boolean; code?: string; message?: string;
+      x?: number; y?: number; alreadyFocused?: boolean; to?: Point;
+    } | null>(script);
     if (!res || res.ok !== true || typeof res.x !== 'number' || typeof res.y !== 'number') {
       fail(
         typeof res?.code === 'string' && res.code ? res.code : 'ELEMENT_NOT_ACTIONABLE',
         typeof res?.message === 'string' && res.message ? res.message : 'Unable to locate target element.',
       );
     }
-    return { x: res.x, y: res.y, alreadyFocused: Boolean(res.alreadyFocused) };
+    this.cursorActive = true;
+    return { x: res.x, y: res.y, alreadyFocused: Boolean(res.alreadyFocused), to: res.to };
   }
 
   private enqueue<T>(work: () => Promise<T>): Promise<T> {
@@ -2132,10 +2125,8 @@ export class NativeComDriver {
     const modMask = modifiersToBitmask(step.modifiers);
 
     if (step.action === 'click' || step.action === 'dblclick') {
-      const target = await this.locateTargetPoint(step);
+      const target = await this.locateTargetPoint(step, step.action === 'dblclick' ? '双击' : '点击', true);
       assertControl();
-      const label = step.action === 'dblclick' ? '双击' : '点击';
-      await this.showAgentCursor(target.x, target.y, label, true);
       const clickCount = step.action === 'dblclick' ? 2 : (step.click_count ?? 1);
       const handled = await this.postInput({
         kind: 'click',
@@ -2150,9 +2141,8 @@ export class NativeComDriver {
     }
 
     if (step.action === 'hover') {
-      const target = await this.locateTargetPoint(step);
+      const target = await this.locateTargetPoint(step, '悬停', false);
       assertControl();
-      await this.showAgentCursor(target.x, target.y, '悬停', false);
       const handled = await this.postInput({
         kind: 'hover',
         x: target.x,
@@ -2164,14 +2154,14 @@ export class NativeComDriver {
     }
 
     if (step.action === 'drag') {
-      const from = await this.locateTargetPoint(step);
-      const to = await this.locateTargetPoint({
+      const from = await this.locateTargetPoint(step, '拖拽', true, {
         ref: step.target_ref,
         selector: step.target_selector,
         point: step.target_point,
       });
       assertControl();
-      await this.showAgentCursor(from.x, from.y, '拖拽', true);
+      const to = from.to;
+      if (!to) fail('ELEMENT_NOT_ACTIONABLE', 'Unable to locate drag destination.');
       const handled = await this.postInput({
         kind: 'drag',
         from_x: from.x,
@@ -2192,7 +2182,7 @@ export class NativeComDriver {
     if (step.action === 'scroll') {
       const hasTarget = Boolean(step.ref || step.selector || step.point);
       const pos = hasTarget
-        ? await this.locateTargetPoint(step)
+        ? await this.locateTargetPoint(step, '滚动', false)
         : {
             x: Math.round((this.width > 0 ? this.width : 800) / 2),
             y: Math.round((this.height > 0 ? this.height : 600) / 2),
@@ -2201,7 +2191,7 @@ export class NativeComDriver {
       assertControl();
       const deltaX = typeof step.delta_x === 'number' && Number.isFinite(step.delta_x) ? step.delta_x : 0;
       const deltaY = typeof step.delta_y === 'number' && Number.isFinite(step.delta_y) ? step.delta_y : 480;
-      await this.showAgentCursor(pos.x, pos.y, '滚动', false);
+      if (!hasTarget) await this.showAgentCursor(pos.x, pos.y, '滚动', false);
       const handled = await this.postInput({
         kind: 'wheel',
         x: pos.x,
@@ -2221,9 +2211,8 @@ export class NativeComDriver {
         selector: step.selector,
         point: step.point,
         allowActiveElement: !hasExplicitTarget,
-      });
+      }, '输入', true);
       assertControl();
-      await this.showAgentCursor(target.x, target.y, '输入', true);
 
       const actions: NativeComInputAction[] = [];
       if (hasExplicitTarget || !target.alreadyFocused) {
@@ -2266,9 +2255,8 @@ export class NativeComDriver {
       const keyAction = parsePressChordToKeyAction(String(step.value || 'Enter'), step.modifiers);
       const hasTarget = Boolean(step.ref || step.selector || step.point);
       if (hasTarget) {
-        const target = await this.locateTargetPoint(step);
+        const target = await this.locateTargetPoint(step, '点击', true);
         assertControl();
-        await this.showAgentCursor(target.x, target.y, '点击', true);
         const handled = await this.postInput({
           actions: [
             { kind: 'click', x: target.x, y: target.y, button: 'left', click_count: 1 },

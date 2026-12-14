@@ -37,7 +37,8 @@ export function contextContinuationState({ status, unavailable, unavailableError
   contextRecovery?: { available: boolean; reason?: string };
 }) {
   const retryableForkError = (code?: string) => nativeForkPending && code === 'CONVERSATION_CONTEXT_UNAVAILABLE';
-  const preserved = contextRecovery?.available || contextRecovery?.reason === 'uncertain_input';
+  const preserved = contextRecovery?.available || contextRecovery?.reason === 'uncertain_input' ||
+    contextRecovery?.reason === 'later_turn_succeeded';
   const recoverable = (code?: string) => preserved && code === 'CONVERSATION_RESULT_UNKNOWN';
   const needsNewContext = (status === 'unknown' && !preserved) ||
     (unavailable && !retryableForkError(unavailableErrorCode) && !recoverable(unavailableErrorCode)) ||

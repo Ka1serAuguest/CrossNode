@@ -102,3 +102,9 @@ test('only confirmed empty configuration rejections suppress the misleading inte
     message: 'Resume requires the same effective Agent runtime configuration. Start a new session after a runtime change.' }),
     'Agent 配置已更新，本轮未能续接原上下文。');
 });
+
+test('a later successful report clears the interruption without demanding a new context', () => {
+  const state = contextContinuationState({ status: 'unknown', unavailable: false,
+    contextRecovery: { available: false, reason: 'later_turn_succeeded' } });
+  assert.equal(state.needsNewContext, false);
+});

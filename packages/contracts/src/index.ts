@@ -467,6 +467,7 @@ export const toolSchemas = {
       service_id: id.optional(),
       url: z.string().min(1).max(2000).optional(),
       reuse_tab: z.boolean().optional(),
+      presentation: z.enum(['native', 'stream']).optional(),
       profile_id: id.optional(),
       profile_mode: z.enum(['project', 'ephemeral', 'named']).optional(),
       viewport: z

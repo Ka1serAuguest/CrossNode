@@ -1229,20 +1229,16 @@ export async function dispatchManagementProcedure(
         .get(sourceId, p.project_id);
       if (source?.grant_id) backend.assertConversationGrant(p.project_id, String(source.grant_id));
     }
-    if (
-      !backend.db
-        .prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?')
-        .get(p.id, p.idempotency_key)
-    )
+    if (!backend.db.prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?').get(p.id, p.idempotency_key)) {
       backend.assertSessionGrantProject(p.project_id, p.grant_id);
-    if (
-      p.agent_profile_id &&
-      !backend.db
-        .prepare('SELECT 1 FROM agent_sessions WHERE id=? OR key=?')
-        .get(p.id, p.idempotency_key)
-    )
-      await backend.validateAgentStorage(backend.agentProfiles.get(p.agent_profile_id));
-    // Storage validation yields to other launches. The write ownership gate
+      const profile = p.agent_profile_id ? backend.agentProfiles.get(p.agent_profile_id) : undefined;
+      if (profile) await backend.validateAgentStorage(profile);
+      await backend.extensions.probeForTurn({
+        project_id: p.project_id, session_id: p.id, provider: profile?.provider ?? p.provider,
+        agent_profile_id: profile?.id, extension_ids: p.extension_ids, disabled_extension_ids: p.disabled_extension_ids,
+      });
+    }
+    // Storage validation and MCP discovery yield to other launches. The write ownership gate
     // must also run after it, adjacent to synchronous session acceptance.
     if (
       !backend.db

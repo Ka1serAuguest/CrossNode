@@ -260,7 +260,7 @@ export interface ConversationPorts {
     extension_ids?: string[];
     disabled_extension_ids: string[];
     expected_extensions_hash?: string;
-  }) => void;
+  }) => void | Promise<void>;
   issueGrant: (input: Record<string, unknown>) => Promise<{ id: string }>;
   abandonGrant: (host: Host, grantId: string, sessionId: string) => Promise<void>;
   launch: (input: Record<string, unknown>, host: Host, requestThreadTitle?: boolean) => Session;
@@ -1230,8 +1230,13 @@ export class Conversations {
 
   private contextRecovery(id: string): { available: boolean; reason?: string } {
     const rows = this.recoveryPath(id);
+    // Use branch order, including Swarm follow-up reports. Older unknown effects
+    // still participate in the separate send and recovery safety checks.
+    const settled = rows.findLast(row => !activeStates.has(String(row.session_status ?? row.status)));
     if (this.interjections.hasUncertain(id, rows.map(row => String(row.id))))
       return { available: false, reason: 'uncertain_input' };
+    if ((settled?.session_status ?? settled?.status) === 'succeeded')
+      return { available: false, reason: 'later_turn_succeeded' };
     const unknown = rows.filter(row => row.session_status === 'unknown' || (!row.session_id && row.status === 'unknown'));
     if (!unknown.length) return { available: false, reason: 'native_context_unavailable' };
     for (const row of unknown) {
@@ -4156,7 +4161,10 @@ export class Conversations {
   }
 
   private pendingHandoffAnchor(conversationId: string): Row | null {
-    const rows = this.pathRows(conversationId);
+    const rows = this.selectPathRows(
+      conversationId,
+      'SELECT t.id,t.status,t.kind,t.compact_mode FROM conversation_turns t',
+    );
     for (let i = rows.length - 1; i >= 0; i--) {
       const r = rows[i]!;
       const session = this.session(String(r.id));
@@ -4166,11 +4174,11 @@ export class Conversations {
            (r.kind === 'compact' && r.compact_mode === 'crossnode_cc'))) {
         continue;
       }
-      if (r.kind === 'agent_handoff' && status === 'succeeded') {
-        return r;
-      }
-      if (r.kind === 'compact' && r.compact_mode === 'crossnode_cc' && status === 'succeeded') {
-        return r;
+      if ((r.kind === 'agent_handoff' && status === 'succeeded') ||
+          (r.kind === 'compact' && r.compact_mode === 'crossnode_cc' && status === 'succeeded')) {
+        return (this.db.prepare(
+          'SELECT id,kind,compact_mode,handoff_json,assistant_text FROM conversation_turns WHERE id=?',
+        ).get(String(r.id)) as Row | undefined) ?? r;
       }
       // A normal turn after the anchor already started/continued the post-handoff native session.
       return null;
@@ -5283,7 +5291,7 @@ export class Conversations {
       await this.ports.nativePlanSupported?.(profile) === true;
     // Check before recording the turn, so an unusable extension set is a plain rejection
     // rather than a failed message. The launch resolves the same assignment again.
-    this.ports.checkExtensions?.({
+    await this.ports.checkExtensions?.({
       project_id: conversation.project_id,
       session_id: args.id,
       provider: profile.provider,

@@ -179,3 +179,49 @@ test('mid-session installed skills are included in the resume baseline so they a
   assert.deepEqual(f.ids(turn3.snapshot), ['alpha']);
   assert.deepEqual(f.names(turn3.changes.removed), ['installed-midturn']);
 });
+
+test('automatic local discovery joins startup and turn requests and uses only the current definition', async t => {
+  const f = setup(t);
+  const server = mcp('ok-use');
+  server.transport.args = ['tests/fixtures/extension-mcp-server.mjs', 'normal'];
+  const record = f.registry.create(server);
+  f.assign('ok-use');
+  f.registry.create({ ...mcp('disabled'), enabled: false });
+  f.registry.create({ ...mcp('remote'), node_id: 'remote' });
+  const probe = t.mock.method(f.managed.mcp, 'probe');
+  await Promise.all([f.managed.probeMissingLocal(), f.managed.probeForTurn(f.input('turn-1'))]);
+  assert.equal(probe.mock.callCount(), 1);
+  assert.equal(f.managed.probeCache()['ok-use']?.ready, true);
+  assert.deepEqual(f.ids(f.current('turn-1').snapshot), ['ok-use']);
+  assert.deepEqual(f.current('turn-1').skipped, []);
+  await f.managed.probeForTurn(f.input('turn-2'));
+  assert.equal(probe.mock.callCount(), 1);
+  f.registry.update('ok-use', record.revision, { ...server, name: 'Updated' });
+  await f.managed.probeForTurn({ ...f.input('disabled-turn'), disabled_extension_ids: ['ok-use'] });
+  assert.equal(probe.mock.callCount(), 1);
+  f.assign('no-longer-installed');
+  await f.managed.probeForTurn(f.input('turn-3'));
+  assert.equal(probe.mock.callCount(), 2);
+  assert.deepEqual(f.ids(f.current('turn-3').snapshot), ['ok-use']);
+});
+
+test('a hung local MCP cannot hold turn dispatch or the background queue indefinitely', async t => {
+  const f = setup(t);
+  f.registry.create(mcp('hung'));
+  f.assign('hung');
+  let signal: AbortSignal | undefined;
+  t.mock.method(f.managed.mcp, 'probe', async (_definition: unknown, input?: AbortSignal) => {
+    signal = input;
+    return new Promise<never>(() => {});
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const startup = f.managed.probeMissingLocal();
+  const turn = f.managed.probeForTurn(f.input('blocked'));
+  t.mock.timers.tick(2000);
+  await turn;
+  assert.deepEqual(f.names(f.current('blocked').skipped), ['hung']);
+  t.mock.timers.tick(3000);
+  await startup;
+  assert.equal(signal?.aborted, true);
+  assert.deepEqual(f.managed.probeCache(), {});
+});

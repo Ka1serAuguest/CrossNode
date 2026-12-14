@@ -59,6 +59,7 @@ async function startMockNativeComBridge(
 ) {
   const token = options.token ?? randomBytes(32).toString('hex');
   const tabs = new Map<string, MockTabState>();
+  const profiles = new Map<string, string>();
   const unauthorizedRequests: Array<{ path: string; auth?: string }> = [];
 
   const ensureTab = (browserId: string): MockTabState => {
@@ -129,12 +130,18 @@ async function startMockNativeComBridge(
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as Record<string, unknown>;
+    if (req.url === '/v1/health') return sendJson(200, { ok: true });
     const browserId = String(body.browser_id ?? '');
     if (!browserId) {
       sendJson(400, { ok: false, error: 'Missing browser_id' });
       return;
     }
 
+    if (req.url === '/v1/ensure') {
+      profiles.set(browserId, String(body.profile_id));
+      ensureTab(browserId);
+      return sendJson(200, { bridge_mode: 'native_com', native_url: 'http://127.0.0.1:' + port, target_hint: browserId });
+    }
     if (req.url === '/v1/close') {
       const tab = tabs.get(browserId);
       if (tab) {
@@ -204,7 +211,13 @@ async function startMockNativeComBridge(
           tab.cursorState = 'shown';
           tab.cursorEvents.push({ kind: 'show', label: match?.[1] ?? '' });
         }
-        sendJson(200, { result_json: 'true' });
+        if (!script.includes('function viewportCenter(el)') && !script.includes('const from = {')) {
+          sendJson(200, { result_json: 'true' });
+          return;
+        }
+      }
+      if (script.includes('const from = {')) {
+        sendJson(200, { result_json: /const from = (\{[^;]+\});/.exec(script)![1] });
         return;
       }
 
@@ -219,7 +232,7 @@ async function startMockNativeComBridge(
           return;
         }
         if (script.includes('"selector":"#drag-src"')) {
-          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 50, y: 60, alreadyFocused: false }) });
+          sendJson(200, { result_json: JSON.stringify({ ok: true, x: 50, y: 60, alreadyFocused: false, to: { x: 350, y: 260 } }) });
           return;
         }
         if (script.includes('"selector":"#drag-dst"')) {
@@ -388,6 +401,7 @@ async function startMockNativeComBridge(
     token,
     nativeUrl: `http://127.0.0.1:${port}`,
     tabs,
+    profiles,
     ensureTab,
     unauthorizedRequests,
   };
@@ -691,6 +705,30 @@ test('Native COM driver delivers full Agent tool parity, 384KB JPEG fallback, pe
   const agentClient = new BridgeClient(bridgeConfig);
   const callAgent = async (tool: string, args: Record<string, unknown> = {}) =>
     ((await agentClient.call(tool as any, args)) as { data: any }).data;
+
+  await t.test('Agent browser_open uses the desktop profiles and honors explicit isolation', async () => {
+    for (const [key, url, name] of [
+      ['flow', 'https://labs.google/fx/tools/flow', 'web-ai-hub'],
+      ['gemini', 'https://gemini.google.com/app', 'web-ai-hub'],
+      ['grok', 'https://grok.com/', 'web-ai-hub'],
+      ['general', 'https://example.org/page', 'native-web'],
+      ['isolated', 'https://grok.com/', null],
+    ] as const) {
+      const opened = await callAgent('browser_open', {
+        url, idempotency_key: key, ...(name ? {} : { profile_mode: 'ephemeral' }),
+      });
+      assert.equal(opened.status, 'succeeded', JSON.stringify(opened.error));
+      const tab = opened.result;
+      assert.equal(tab.state.presentation, 'native');
+      assert.equal(tab.profile_name, name);
+      const profile = bridge.profiles.get(tab.browser_id);
+      if (name) assert.equal(profile, tab.profile_id);
+      else assert.match(profile!, /^temporary_/);
+      if (name === 'native-web') assert.equal(profile, prepared.profile_id);
+      await rpc('task_browsers.close', { ...scope, browser_id: tab.browser_id });
+    }
+    assert.equal(owner.backend.browsers.daemonStats().proxy, null);
+  });
 
   // Snapshot
   const snap1 = await callAgent('browser_snapshot', { browser_id: 'tab-native-1' });
@@ -1028,6 +1066,10 @@ test('NativeComDriver maps press chords and sends structured /v1/input actions f
   await driver.executeStep({ action: 'press', value: 'Control+a' }, noop);
 
   const tab = bridge.tabs.get('tab-input')!;
+  assert.equal(tab.evalHistory.length, 8, 'One evaluation per pointer action plus the drag end cursor');
+  for (const script of tab.evalHistory.filter(script => script.includes('function viewportCenter(el)'))) {
+    assert.ok(script.includes('__crossnodeAgentCursor'), 'Location and cursor must share one evaluation');
+  }
   assert.deepEqual(tab.inputHistory, [
     { kind: 'click', x: 120, y: 80, button: 'right', click_count: 1 },
     { kind: 'click', x: 75, y: 95, button: 'left', click_count: 2 },

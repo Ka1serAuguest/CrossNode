@@ -494,3 +494,21 @@ test('remote Antigravity durable CC compaction accepts ordinary prompt, rejects 
   f.db.exec("UPDATE agent_sessions SET request_json=json_set(request_json,'$.control','compact') WHERE id='turn'");
   assert.throws(() => f.sessions.registerDurableTurn(f.record, {seq:7, offset:1500}), {code:'SCOPE_DENIED'});
 });
+
+test('an unavailable runner interrupts only its pending turn and preserves unconfirmed worker evidence', t => {
+  const f = fixture(t), next = f.restart();
+  assert.throws(() => next.markDurableObservationLost(f.record, 'DISCONNECTED'), { code: 'RUNTIME_RECOVERY_PENDING' });
+  assert.throws(() => next.markDurableObservationLost({ ...f.record, runner: '/other' }, 'RUNNER_MISSING'),
+    { code: 'SESSION_NOT_RECOVERABLE' });
+  assert.equal(next.pendingDurableTurns().length, 1);
+  next.markDurableObservationLost(f.record, 'RUNNER_MISSING');
+  assert.equal(f.row().status, 'unknown');
+  assert.equal(f.row().native_session_id, 'native-original');
+  const result = JSON.parse(String(f.row().result_json));
+  assert.equal(result.runtime_stop_confirmed, false);
+  assert.equal(result.durable_recovery.worker_stop_confirmed, false);
+  assert.equal(result.replay_previous_prompt, false);
+  assert.equal(result.observation_failure, 'RUNNER_MISSING');
+  assert.deepEqual(next.durableCursor('turn'), { seq: 7, offset: 1500 });
+  assert.equal(f.restart().pendingDurableTurns().length, 0);
+});
