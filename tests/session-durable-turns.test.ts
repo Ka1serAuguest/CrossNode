@@ -512,3 +512,13 @@ test('an unavailable runner interrupts only its pending turn and preserves uncon
   assert.deepEqual(next.durableCursor('turn'), { seq: 7, offset: 1500 });
   assert.equal(f.restart().pendingDurableTurns().length, 0);
 });
+
+test('startup retires orphan pending durable turn rows whose agent session already settled as unknown', t => {
+  const f = fixture(t);
+  f.db.prepare("UPDATE agent_sessions SET status='unknown', result_json=? WHERE id=?")
+    .run(JSON.stringify({ error: { code: 'VERSION_CONFLICT', message: 'Stale owner' } }), f.record.session_id);
+  const reopened = f.restart();
+  assert.equal(reopened.pendingDurableTurns().length, 0);
+  const row = f.db.prepare('SELECT state FROM session_durable_turns WHERE session_id=?').get(f.record.session_id);
+  assert.equal(row?.state, 'interrupted');
+});

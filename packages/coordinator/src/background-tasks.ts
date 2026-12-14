@@ -740,7 +740,8 @@ export function listBackgroundTasks(
                 s.project_id, s.provider, s.request_json, s.created_at
          FROM session_durable_turns d
          LEFT JOIN agent_sessions s ON s.id = d.session_id
-         WHERE d.state IN ('pending', 'cancel_requested')`,
+         WHERE d.state IN ('pending', 'cancel_requested')
+           AND (s.status IS NULL OR s.status IN ('accepted', 'preparing', 'running', 'cancelling'))`,
       )
       .all() as Array<Record<string, unknown>>;
 

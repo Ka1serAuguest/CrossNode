@@ -609,6 +609,16 @@ export class Sessions {
         },
       });
     }
+    db.prepare(
+      `UPDATE session_durable_turns
+       SET state='interrupted', updated_at=?
+       WHERE state IN ('pending','cancel_requested')
+         AND EXISTS (
+           SELECT 1 FROM agent_sessions s
+           WHERE s.id = session_durable_turns.session_id
+             AND s.status NOT IN ('accepted','preparing','running','cancelling')
+         )`,
+    ).run(new Date().toISOString());
     nodes.onDisconnect = (nodeId) => {
       const preserveDurableCompacts=!this.nodes.poolStatus(nodeId).manually_stopped;
       void this.conversationRuntimes.closeNode(nodeId,{preserveDurableCompacts,preserveDurableRuntimes:preserveDurableCompacts});
@@ -2142,6 +2152,7 @@ export class Sessions {
       .prepare('UPDATE agent_sessions SET status=?,result_json=?,updated_at=? WHERE id=?')
       .run(status, JSON.stringify(result), new Date().toISOString(), id);
     if(['succeeded','failed','cancelled'].includes(status))this.db.prepare("UPDATE session_durable_turns SET state='settled',updated_at=? WHERE session_id=?").run(new Date().toISOString(),id);
+    else if(status==='unknown')this.db.prepare("UPDATE session_durable_turns SET state='interrupted',updated_at=? WHERE session_id=? AND state IN ('pending','cancel_requested')").run(new Date().toISOString(),id);
     this.event(id, 'session.' + status, result);
     if(['succeeded','failed','cancelled'].includes(status)&&!this.durableNotifications){
       this.recoveredActivities.delete(id);this.durableConnections.delete(id);
