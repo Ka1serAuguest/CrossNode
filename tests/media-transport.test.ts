@@ -123,8 +123,9 @@ test('JPEG integrity rejects truncated segments/scans, trailing data, mismatched
     assert.throws(()=>normalizeToolResult('images_read',envelope([{...jpegFrame(),...patch}] as any)),{code:'INVALID_IMAGE_RESULT'});
   }
   assert.throws(()=>normalizeToolResult('images_read',envelope([{...frames[0],width:2}] as any)),{code:'INVALID_IMAGE_RESULT'});
-  for (const tool of ['browser_screenshot','visual_capture'])
-    assert.throws(()=>normalizeToolResult(tool,envelope([jpegFrame()] as any)),{code:'INVALID_IMAGE_RESULT'});
+  assert.throws(()=>normalizeToolResult('visual_capture',envelope([jpegFrame()] as any)),{code:'INVALID_IMAGE_RESULT'});
+  assert.equal(normalizeToolResult('browser_screenshot',envelope([jpegFrame()] as any)).images[0].mimeType,'image/jpeg');
+  assert.throws(()=>normalizeToolResult('browser_screenshot',envelope([jpegFrame(jpeg.subarray(0,-2))] as any)),{code:'INVALID_IMAGE_RESULT'});
 });
 
 test('media has separate per-image and batch budgets while old screenshot limits remain unchanged', () => {

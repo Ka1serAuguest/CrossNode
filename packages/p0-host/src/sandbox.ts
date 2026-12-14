@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,7 +78,11 @@ export function sandboxModeForGrant(
 export function ensureSandboxTempDir(workspaceRoot: string): string {
   const dir = path.join(os.tmpdir(), 'crossnode-sandbox', workspaceSandboxId(workspaceRoot), 'tmp');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return dir;
+  try {
+    return typeof realpathSync.native === 'function' ? realpathSync.native(dir) : realpathSync(dir);
+  } catch {
+    return dir;
+  }
 }
 
 function dedupeAbsolutePaths(paths: string[]): string[] {

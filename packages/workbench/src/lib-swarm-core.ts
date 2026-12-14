@@ -36,7 +36,15 @@ export function conversationPlanLive(
   const id = host?.id ?? activity?.swarm_id;
   if (!id || !isSwarmActiveForMainChat(host ?? activity)) return false;
   if (snapshot?.swarm.id === id)
-    return isSwarmActiveForMainChat(snapshot.swarm) && snapshot.members.some(member => member.member_state === 'working');
+    return (
+      isSwarmActiveForMainChat(snapshot.swarm) &&
+      snapshot.members.some(
+        (member) =>
+          member.member_state === 'working' ||
+          member.member_state === 'queued' ||
+          member.member_state === 'spawning',
+      )
+    );
   return activity?.swarm_id === id && isSwarmActiveForMainChat(activity) && activity.working_members > 0;
 }
 

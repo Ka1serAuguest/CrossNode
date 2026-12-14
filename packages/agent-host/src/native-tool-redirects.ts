@@ -59,7 +59,8 @@ const REDIRECT_ENTRIES: readonly RedirectEntry[] = [
   [['enter_worktree', 'create_worktree'], { mcpTools: ['swarm_spawn'], guidance: 'For isolated Git worktree execution, delegate via Crossnode MCP `swarm_spawn(workspace:"worktree")`.' }],
   [['exit_worktree'], { mcpTools: ['swarm_land_plan', 'swarm_land_execute'], guidance: 'Plan and merge isolated worktrees via Crossnode MCP `swarm_land_plan` and `swarm_land_execute`.' }],
   [['workflow', 'run_workflow'], { mcpTools: ['swarm_spawn', 'swarm_overview_update'], guidance: 'Orchestrate multi-track parallel work via Crossnode MCP `swarm_overview_update` + `swarm_spawn`.' }],
-  [['agent', 'task', 'subagent', 'spawn_agent', 'invoke_subagent'], { mcpTools: ['swarm_spawn', 'swarm_models'], guidance: SWARM_GUIDANCE }],
+  [['agent', 'task', 'subagent', 'spawn_agent', 'invoke_subagent', 'define_subagent', 'manage_subagents'], { mcpTools: ['swarm_spawn', 'swarm_models', 'swarm_status', 'swarm_kill'], guidance: SWARM_GUIDANCE }],
+  [['call_mcp_tool', 'list_resources', 'read_resource'], { mcpTools: ['extensions_list', 'mcp_call'], guidance: 'Discover configured extensions with `extensions_list` and invoke MCP tools via Crossnode MCP `mcp_call`.' }],
 
   [['ask_question', 'ask_user_question', 'request_user_input'], { mcpTools: ['ask_user_questions'], guidance: 'Open the clarification wizard with questions and choices. Unattended workers report blockers via swarm_post.' }],
   [['schedule', 'cron_create', 'cron_list', 'cron_delete'], { mcpTools: ['swarm_schedule'], guidance: 'In a Swarm use action create, list or cancel. To create pass idempotency_key, prompt, and one of delay_seconds, interval_seconds or cron.' }],
@@ -72,7 +73,7 @@ const REDIRECT_ENTRIES: readonly RedirectEntry[] = [
   [['browser_list_tabs', 'browser_tabs'], { mcpTools: ['browser_tabs'], guidance: 'List task browser tabs before opening another.' }],
   [['browser_evaluate', 'browser_eval'], { mcpTools: ['browser_eval'], guidance: 'Inspect the active page using the task browser.' }],
   [['web_fetch', 'fetch_url', 'read_url_content'], { mcpTools: ['browser_open', 'browser_snapshot'], guidance: 'Inspect web pages via Crossnode MCP `browser_open` + `browser_snapshot`.' }],
-  [['web_search'], { mcpTools: ['browser_open', 'browser_snapshot'], guidance: 'Browse web pages via Crossnode MCP `browser_open` + `browser_snapshot` (or enable native web_search in your agent profile).' }],
+  [['web_search', 'search_web'], { mcpTools: ['browser_open', 'browser_snapshot'], guidance: 'Browse web pages via Crossnode MCP `browser_open` + `browser_snapshot` (or enable native web_search in your agent profile).' }],
 
   // Memory / History
   [['memory', 'memory_write', 'remember'], { mcpTools: ['memory_list', 'memory_read', 'memory_upsert'], guidance: 'Use Crossnode persistent memory: `memory_list`, `memory_read`, and `memory_upsert` (when memory writes are allowed for this turn).' }],

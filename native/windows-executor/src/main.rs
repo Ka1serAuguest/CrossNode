@@ -115,6 +115,104 @@ fn quote(arg: &OsStr) -> Vec<u16> {
     out
 }
 
+fn is_cmd_exe(exe: &OsStr) -> bool {
+    std::path::Path::new(exe)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
+}
+
+fn is_simple_cmd_switch(arg: &OsStr) -> bool {
+    arg.to_str().is_some_and(|s| {
+        s.starts_with('/')
+            && s.len() >= 2
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b':' || b == b'-')
+    })
+}
+
+fn build_command_line(args: &[OsString]) -> Vec<u16> {
+    let mut command = Vec::new();
+    if args.is_empty() {
+        return command;
+    }
+    if is_cmd_exe(&args[0]) {
+        if let Some(c_idx) = args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, a)| {
+                a.to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("/c") || s.eq_ignore_ascii_case("/k"))
+            })
+            .map(|(i, _)| i)
+        {
+            if c_idx + 2 == args.len() && args[1..c_idx].iter().all(|a| is_simple_cmd_switch(a)) {
+                command.extend(quote(&args[0]));
+                let has_s = args[1..c_idx]
+                    .iter()
+                    .any(|a| a.to_str().is_some_and(|s| s.eq_ignore_ascii_case("/s")));
+                for sw in &args[1..c_idx] {
+                    command.push(32);
+                    command.extend(sw.encode_wide());
+                }
+                if !has_s {
+                    command.push(32);
+                    command.extend("/s".encode_utf16());
+                }
+                command.push(32);
+                command.extend(args[c_idx].encode_wide());
+                command.push(32);
+                command.push(34);
+                command.extend(args[c_idx + 1].encode_wide());
+                command.push(34);
+                return command;
+            }
+        }
+    }
+    for (i, arg) in args.iter().enumerate() {
+        if i != 0 {
+            command.push(32);
+        }
+        command.extend(quote(arg));
+    }
+    command
+}
+
+#[cfg(test)]
+mod cmdline_tests {
+    use super::*;
+
+    fn to_string_from_wide(w: &[u16]) -> String {
+        String::from_utf16_lossy(w)
+    }
+
+    #[test]
+    fn cmd_exe_uses_unquoted_switches_and_raw_command_string() {
+        let args = vec![
+            OsString::from(r"C:\Windows\System32\cmd.exe"),
+            OsString::from("/d"),
+            OsString::from("/c"),
+            OsString::from(r#"echo "hello world" && ver"#),
+        ];
+        let rendered = to_string_from_wide(&build_command_line(&args));
+        assert_eq!(
+            rendered,
+            r#""C:\Windows\System32\cmd.exe" /d /s /c "echo "hello world" && ver""#
+        );
+    }
+
+    #[test]
+    fn non_cmd_executable_retains_crt_quoting() {
+        let args = vec![
+            OsString::from("powershell.exe"),
+            OsString::from("-NoProfile"),
+            OsString::from(r#"echo "hi""#),
+        ];
+        let rendered = to_string_from_wide(&build_command_line(&args));
+        assert_eq!(rendered, "\"powershell.exe\" \"-NoProfile\" \"echo \\\"hi\\\"\"");
+    }
+}
+
 unsafe fn pipe(sa: &SECURITY_ATTRIBUTES, child_reads: bool) -> io::Result<(Handle, Handle)> {
     let (mut read, mut write) = (null_mut(), null_mut());
     if unsafe { CreatePipe(&mut read, &mut write, sa, 0) } == 0 {
@@ -802,13 +900,7 @@ unsafe fn run(out: &Output, stdio_agent: bool) -> io::Result<u32> {
     }
 
     let exe = wide(&args[0]);
-    let mut command = Vec::new();
-    for (i, arg) in args.iter().enumerate() {
-        if i != 0 {
-            command.push(32);
-        }
-        command.extend(quote(arg));
-    }
+    let mut command = build_command_line(&args);
     command.push(0);
 
     let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };

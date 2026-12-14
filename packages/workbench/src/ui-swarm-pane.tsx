@@ -2712,13 +2712,25 @@ function OrchestrateTopology({
     setSubmitting(true);
     setSendError(null);
     try {
-      const authorized = new Set(data.authorized_slots.map((slot) => slot.agent_profile_id));
+      const slotKey = (
+        profileId: string,
+        model?: string | null,
+        effort?: string | null,
+        modelProvider?: string | null,
+      ) => `${profileId}|${model ?? ''}|${effort ?? ''}|${modelProvider ?? ''}`;
+      const authorized = new Set(
+        data.authorized_slots.map((slot) =>
+          slotKey(slot.agent_profile_id, slot.model, slot.reasoning_effort, slot.model_provider),
+        ),
+      );
       const slots: SwarmSendSlot[] = [];
       for (const node of state.present.nodes) {
-        if (node.role !== 'worker' || !node.profileId || authorized.has(node.profileId)) continue;
+        if (node.role !== 'worker' || !node.profileId) continue;
         const profile = profiles.find((candidate) => candidate.id === node.profileId);
         if (!profile) continue;
-        authorized.add(profile.id);
+        const key = slotKey(profile.id, node.model, node.reasoningEffort, profile.model_provider);
+        if (authorized.has(key)) continue;
+        authorized.add(key);
         slots.push({
           agent_profile_id: profile.id,
           provider: profile.provider as SwarmSendSlot['provider'],
@@ -2726,6 +2738,7 @@ function OrchestrateTopology({
           display_label: profile.name,
           ...(node.model ? { model: node.model } : {}),
           ...(node.reasoningEffort ? { reasoning_effort: node.reasoningEffort } : {}),
+          ...(profile.model_provider ? { model_provider: profile.model_provider } : {}),
         });
       }
       await mutate(

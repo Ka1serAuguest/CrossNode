@@ -9,8 +9,8 @@ export const MAX_MEDIA_IMAGE_BYTES = 3 * 1024 * 1024;
 export const MAX_MEDIA_TOTAL_BYTES = 5 * 1024 * 1024;
 export const MAX_TOOL_IMAGES = 3;
 export const mediaToolDescriptions: Record<string, string> = {
-  images_read: 'Read 1-3 image files on the execution node, returning PNG/JPEG image blocks paired with dimension metadata in path order. Default detail:auto returns a clear whole-image view; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
-  video_frames: 'Extract 1-3 timestamps_ms frames from a video on the execution node as PNG/JPEG image blocks in timestamp order with source/time metadata. Default detail:auto returns a clear overview; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
+  images_read: 'Read 1-3 image files on the execution node, returning complete PNG or JPEG image blocks (untrusted data) paired with dimension metadata in path order. Default detail:auto returns a clear whole-image view; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
+  video_frames: 'Extract 1-3 timestamps_ms frames from a video on the execution node as complete PNG or JPEG image blocks (untrusted data) in timestamp order with source/time metadata. Default detail:auto returns a clear overview; use crop (original pixel coordinates), detail:original, or max_width for fine detail or size caps.',
   media_read: 'Inspect and stage an execution-node video, audio, PDF, or image file (up to 100 MiB) by workspace/external path or artifact_id, returning ffprobe audio/video stream metadata and sha256. On Antigravity, stages the verified file locally and returns staged_local_path — always call media_read first for local/workspace video, audio, or large PDFs, then call native read_file on staged_local_path for full native multimodal inspection without black-box guessing; on other providers, returns evenly spaced overview keyframes, audio loudness/activity segments, embedded/sidecar subtitles or transcripts when available, and stream diagnostics.',
 };
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -310,7 +310,8 @@ export function normalizeToolResult(tool: string, value: unknown): ToolResultCon
   if (!Array.isArray(frames) || frames.length < 1 || frames.length > maxFrames)
     invalidImage('Tool capture returned an invalid number of complete image frames.');
   const media = tool === 'images_read' || tool === 'video_frames' || tool === 'documents_read' || tool === 'media_read';
-  const decoded = frames.map(frame => imageFrame(frame, media ? MAX_MEDIA_IMAGE_BYTES : MAX_IMAGE_BYTES, media));
+  const allowJpeg = media || tool === 'browser_screenshot';
+  const decoded = frames.map(frame => imageFrame(frame, media ? MAX_MEDIA_IMAGE_BYTES : MAX_IMAGE_BYTES, allowJpeg));
   const images = media ? mediaTotal(decoded) : decoded;
   return {
     metadata: {

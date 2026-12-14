@@ -1,5 +1,9 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { diffArrays } from 'diff';
 import { CrossnodeError, id as idSchema } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
@@ -2478,12 +2482,125 @@ export class NativeComDriver {
     }
   }
 
+  private resolveFfmpegExecutable(): string {
+    const explicit = process.env.CROSSNODE_FFMPEG_PATH ?? process.env.FFMPEG_PATH;
+    if (explicit && path.isAbsolute(explicit) && existsSync(explicit)) return explicit;
+    const name = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+    for (const rel of ['../../../dist/native/media-tools/' + name, './media-tools/' + name]) {
+      try {
+        const candidate = fileURLToPath(new URL(rel, import.meta.url));
+        if (path.isAbsolute(candidate) && existsSync(candidate)) return candidate;
+      } catch {}
+    }
+    return name;
+  }
+
+  private readImageDimensions(bytes: Buffer, mimeType: 'image/png' | 'image/jpeg'): { width: number; height: number } | null {
+    if (mimeType === 'image/png' && bytes.byteLength >= 24 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      if (width > 0 && height > 0) return { width, height };
+    }
+    if (mimeType === 'image/jpeg' && bytes.byteLength >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      let off = 2;
+      while (off + 1 < bytes.byteLength) {
+        while (off < bytes.byteLength && bytes[off] !== 0xff) off += 1;
+        while (off < bytes.byteLength && bytes[off] === 0xff) off += 1;
+        if (off >= bytes.byteLength) break;
+        const marker = bytes[off];
+        off += 1;
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (off + 2 > bytes.byteLength) break;
+        const len = bytes.readUInt16BE(off);
+        if (len < 2 || off + len > bytes.byteLength) break;
+        if (
+          ((marker >= 0xc0 && marker <= 0xc3) ||
+            (marker >= 0xc5 && marker <= 0xc7) ||
+            (marker >= 0xc9 && marker <= 0xcb) ||
+            (marker >= 0xcd && marker <= 0xcf)) &&
+          len >= 7
+        ) {
+          const height = bytes.readUInt16BE(off + 3);
+          const width = bytes.readUInt16BE(off + 5);
+          if (width > 0 && height > 0) return { width, height };
+          break;
+        }
+        off += len;
+      }
+    }
+    return null;
+  }
+
+  private cropImageBuffer(
+    bytes: Buffer,
+    mimeType: 'image/png' | 'image/jpeg',
+    clip: { x: number; y: number; width: number; height: number; vw: number; vh: number },
+  ): Buffer<ArrayBuffer> | null {
+    const dims = this.readImageDimensions(bytes, mimeType);
+    if (!dims || clip.vw <= 0 || clip.vh <= 0) return null;
+    const scaleX = dims.width / clip.vw;
+    const scaleY = dims.height / clip.vh;
+    const x = Math.max(0, Math.min(dims.width - 1, Math.floor(clip.x * scaleX)));
+    const y = Math.max(0, Math.min(dims.height - 1, Math.floor(clip.y * scaleY)));
+    const w = Math.max(1, Math.min(dims.width - x, Math.ceil(clip.width * scaleX)));
+    const h = Math.max(1, Math.min(dims.height - y, Math.ceil(clip.height * scaleY)));
+    if (w >= dims.width && h >= dims.height && x === 0 && y === 0) return Buffer.from(Uint8Array.from(bytes));
+    const codec = mimeType === 'image/jpeg' ? ['-vcodec', 'mjpeg', '-q:v', '3'] : ['-vcodec', 'png'];
+    const ffmpegExe = this.resolveFfmpegExecutable();
+    const proc = spawnSync(
+      ffmpegExe,
+      ['-hide_banner', '-loglevel', 'error', '-f', 'image2pipe', '-i', 'pipe:0', '-vf', `crop=${w}:${h}:${x}:${y}:exact=1`, '-frames:v', '1', '-f', 'image2pipe', ...codec, 'pipe:1'],
+      { input: bytes, timeout: 8_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true },
+    );
+    if (proc.status === 0 && proc.stdout && proc.stdout.byteLength > 0) {
+      return Buffer.from(Uint8Array.from(proc.stdout));
+    }
+    return null;
+  }
+
   async captureScreenshot(options: BrowserScreenshotOptions = {}): Promise<NativeComScreenshotResult> {
     this.requireOpen();
     const format = options.format ?? 'auto';
     let overlayInjected = false;
     try {
       await this.hideAgentCursor();
+      let elementClip: { x: number; y: number; width: number; height: number; vw: number; vh: number } | null = null;
+      if (options.ref || options.selector) {
+        const clipRes = await this.evalRaw<{ found?: boolean; x?: number; y?: number; width?: number; height?: number; vw?: number; vh?: number }>(
+          `(() => {
+            const ref = ${JSON.stringify(options.ref ?? null)};
+            const selector = ${JSON.stringify(options.selector ?? null)};
+            let el = null;
+            if (ref && window.__crossnodeRefMap && window.__crossnodeRefMap[ref]) {
+              el = window.__crossnodeRefMap[ref];
+            } else if (selector) {
+              try { el = document.querySelector(selector); } catch { return { found: false }; }
+            }
+            if (!(el instanceof Element) || !el.isConnected) return { found: false };
+            try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
+            const r = el.getBoundingClientRect();
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            const left = Math.max(0, Math.min(vw, r.left));
+            const top = Math.max(0, Math.min(vh, r.top));
+            const right = Math.max(left, Math.min(vw, r.right));
+            const bottom = Math.max(top, Math.min(vh, r.bottom));
+            return { found: true, x: left, y: top, width: right - left, height: bottom - top, vw, vh };
+          })()`,
+        );
+        if (!clipRes?.found || !clipRes.width || !clipRes.height) {
+          fail('ELEMENT_NOT_FOUND', `Element ${options.ref ?? options.selector} is not visible in viewport.`);
+        }
+        elementClip = {
+          x: clipRes.x ?? 0,
+          y: clipRes.y ?? 0,
+          width: clipRes.width,
+          height: clipRes.height,
+          vw: clipRes.vw ?? 0,
+          vh: clipRes.vh ?? 0,
+        };
+      }
       if (options.annotate_refs) {
         await this.captureSnapshot({ detail: 'compact', max_elements: 160, som_annotate: true });
         overlayInjected = true;
@@ -2498,6 +2615,10 @@ export class NativeComDriver {
       }
       let bytes = Buffer.from(res.base64, 'base64');
       let mimeType: 'image/png' | 'image/jpeg' = res.mime_type === 'image/jpeg' ? 'image/jpeg' : 'image/png';
+      if (elementClip) {
+        const cropped = this.cropImageBuffer(bytes, mimeType, elementClip);
+        if (cropped) bytes = cropped;
+      }
       if (bytes.byteLength > MAX_SCREENSHOT_BYTES && format === 'auto' && mimeType === 'image/png') {
         const retry = await this.postBridge<{ base64?: string; mime_type?: string }>(
           '/v1/screenshot',
@@ -2505,7 +2626,12 @@ export class NativeComDriver {
           20_000,
         );
         if (typeof retry.base64 === 'string' && retry.base64) {
-          bytes = Buffer.from(retry.base64, 'base64');
+          let retryBytes = Buffer.from(retry.base64, 'base64');
+          if (elementClip) {
+            const croppedRetry = this.cropImageBuffer(retryBytes, 'image/jpeg', elementClip);
+            if (croppedRetry) retryBytes = croppedRetry;
+          }
+          bytes = retryBytes;
           mimeType = 'image/jpeg';
         }
       }

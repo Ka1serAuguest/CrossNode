@@ -351,6 +351,7 @@ type PendingContextTransfer =
   | {
       kind: 'structured_handoff' | 'self_handoff';
       prefix_xml: string;
+      covered_board_seq?: number;
     };
 
 const COORDINATOR_ONLY_TOOLS = new Set([
@@ -3299,16 +3300,23 @@ export class SwarmService {
           mentions_me: args.mentions_me,
           viewer_name: args.mentions_me ? member.name : undefined,
         });
+        const firstSeq = page.messages[0]?.seq;
+        const isContiguousUnfiltered =
+          !args.sender &&
+          !args.mentions_me &&
+          (firstSeq === undefined || firstSeq <= member.delivered_seq + 1);
         const maxSeq = page.messages.reduce(
           (acc, item) => Math.max(acc, item.seq),
           member.delivered_seq,
         );
-        if (maxSeq > member.delivered_seq) {
-          this.store.advanceDeliveredSeq(swarm.id, member.name, maxSeq);
+        const nextDeliveredSeq =
+          isContiguousUnfiltered && maxSeq > member.delivered_seq ? maxSeq : member.delivered_seq;
+        if (nextDeliveredSeq > member.delivered_seq) {
+          this.store.advanceDeliveredSeq(swarm.id, member.name, nextDeliveredSeq);
         }
         return {
           board_head_seq: page.board_head_seq,
-          delivered_seq: maxSeq,
+          delivered_seq: nextDeliveredSeq,
           has_more: page.has_more,
           messages: page.messages,
         };
@@ -3643,6 +3651,7 @@ export class SwarmService {
                 this.pendingTransfer.set(this.memberKey(swarm.id, created.name), {
                   kind: 'structured_handoff',
                   prefix_xml: pack.text,
+                  covered_board_seq: currentSwarm.board_head_seq,
                 });
               }
             }
@@ -3681,6 +3690,7 @@ export class SwarmService {
               this.pendingTransfer.set(this.memberKey(swarm.id, created.name), {
                 kind: 'structured_handoff',
                 prefix_xml: pack.text,
+                covered_board_seq: currentSwarm.board_head_seq,
               });
             }
           }
@@ -3998,7 +4008,9 @@ export class SwarmService {
 
     const piggyback = this.router.consumePiggybackDelta(swarm.id, member.name);
     if (piggyback) {
-      data.piggyback_delta = piggyback;
+      const { messages: _omitted, ...compactPiggyback } = piggyback;
+      void _omitted;
+      data.piggyback_delta = compactPiggyback;
     }
     return data;
   }
@@ -5602,13 +5614,27 @@ export class SwarmService {
         member.depth === 0
           ? await this.getWorkspaceControlInfo(swarm.project_id, member.checkout_id)
           : null;
+      const handoffCoveredSeq =
+        transfer?.kind === 'structured_handoff' && typeof transfer.covered_board_seq === 'number'
+          ? transfer.covered_board_seq
+          : 0;
+      const envelopeFromSeq =
+        handoffCoveredSeq > member.delivered_seq ? handoffCoveredSeq + 1 : undefined;
       const envelope = this.router.buildWakeDeltaEnvelope(swarmId, memberName, {
         ...(workspaceControl ? { workspace: workspaceControl } : {}),
+        ...(envelopeFromSeq !== undefined ? { from_seq: envelopeFromSeq } : {}),
       });
       const pendingAttachments =
         member.role === 'coordinator' ? this.pendingMainTurnAttachments.get(swarmId) : undefined;
       const turnArtifactIdSet = new Set<string>();
-      for (const msg of envelope.messages) {
+      const attachmentMessages =
+        envelopeFromSeq !== undefined
+          ? this.store.readBoardMessages(swarmId, {
+              from_seq: member.delivered_seq + 1,
+              limit: 200,
+            }).messages
+          : envelope.messages;
+      for (const msg of attachmentMessages) {
         if (!msg.mentions.includes(memberName) && !msg.mentions.includes('all')) continue;
         for (const artifactId of msg.artifact_ids) {
           if (artifactId) turnArtifactIdSet.add(artifactId);

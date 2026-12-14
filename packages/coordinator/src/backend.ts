@@ -3738,13 +3738,23 @@ export class Backend {
       if (tool === 'skills_install_cancel') return this.skillInstalls.cancel(String(args.install_id),
         this.skillInstallSession(String(args.install_id), grant.session_id));
       if (tool === 'browser_tabs') return this.taskBrowsers.agentList(host, grant);
-      if (tool === 'browser_open')
-        return this.taskBrowsers.agentOpen(
+      if (tool === 'browser_open') {
+        const opened = await this.taskBrowsers.agentOpen(
           host,
           grant,
           args as Parameters<TaskBrowsers['agentOpen']>[2],
           beforeAction,
         );
+        if (!this.sessions.conversationRuntimes.refreshToolCatalogForSession(grant.session_id)) {
+          const convRow = this.db
+            .prepare('SELECT conversation_id FROM conversation_turns WHERE id=?')
+            .get(grant.session_id) as { conversation_id?: string } | undefined;
+          if (convRow?.conversation_id) {
+            this.sessions.conversationRuntimes.refreshToolCatalog(String(convRow.conversation_id));
+          }
+        }
+        return opened;
+      }
       if (tool === 'host_conversation_read')
         return this.conversationCalls.readHostConversation(grant, args as Parameters<ConversationCalls['readHostConversation']>[1]);
       if (tool === 'call_result_read')

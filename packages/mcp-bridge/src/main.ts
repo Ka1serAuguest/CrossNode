@@ -146,13 +146,13 @@ const descriptions: Record<string, string> = {
   workspace_info:
     'Inspect the execution workspace and node (project_name, workspace_root, checkout, permission_mode, and node_command). Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
   files_list:
-    'List files in the workspace (or non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx"), sort_by:"mtime" (newest first), and include_ignored:true.',
+    'List files in the workspace (or non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx"), include_ignored:true, offset, and limit (1-500).',
   files_read:
     'Read text files (UTF-8/UTF-16/GB18030) and whole-file hashes concurrently. Pass paths[] (optional shared range) or items:[{path,range?,if_none_match?}] with optional continue_on_error:true. Streams line ranges for files >2 MiB and supports external paths under ask/auto/full_access. Keep whole-file hash for edits.',
   files_stat:
     'Batch stat up to 50 paths on the execution node, returning exists, kind, size, mtime_ms, and sha256 hash (files <=2 MiB when include_hash:true) with per-item errors.',
   files_search:
-    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access). Supports output_mode ("content"|"files_with_matches"|"count"), regex:true, glob (e.g. "*.ts"), context_lines (0-20), case_sensitive:false, include_ignored:true, and next_cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
+    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access). Supports regex:true, glob (e.g. "*.ts"), context_lines (0-5), case_sensitive:false, include_ignored:true, limit (1-200), and cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
   changes_preview:
     'Preview UTF-8 edits/deletions (up to 30 files) without writing. Each entry takes expected_hash (null to create) plus content, replacements:[{old_text,new_text,replace_all?}], or delete:true. Supports external paths under ask/auto/full_access.',
   changes_apply:
@@ -160,7 +160,7 @@ const descriptions: Record<string, string> = {
   changes_restore:
     'Restore a completed changes_apply operation if current file hashes still match. External absolute path writes outside the workspace pause for one-time owner approval under ask/auto (direct under full_access).',
   commands_start:
-    'Run an authorized command profile on the execution node. Pass wait_ms (up to 600000 ms for builds/tests) to wait in one call, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id; read output via commands_output.',
+    'Run an authorized command profile on the execution node. Pass wait_ms (up to 30000 ms) to wait inline, or wait_ms:0 for background processes then poll commands_status (wait_ms up to 300000 ms) with returned op_... data.id; read output via commands_output.',
   commands_exec:
     'Run a command on the execution node: either pass one-line/multi-statement script (with optional shell:"default"|"pwsh"|"powershell"|"cmd"|"bash"|"sh") OR pass executable + args (mutually exclusive; supports cwd; refused in read_only). Pass wait_ms (up to 300000 ms for long builds/tests) to wait in one call, or wait_ms:0 for background processes (completions piggyback on subsequent tool calls or poll commands_status up to 300000 ms). Preserve idempotency_key.',
   commands_cancel: 'Cancel an owned live command operation.',

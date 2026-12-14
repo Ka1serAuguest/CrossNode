@@ -811,6 +811,18 @@ export class ConversationRuntimes {
     void entry.transport.write('catalog-refresh-' + entry.lease, entry.active.id, true).catch(() => {});
   }
 
+  refreshToolCatalogForSession(sessionId: string): boolean {
+    let refreshed = false;
+    for (const entry of this.entries.values()) {
+      if (!entry.alive || !entry.active || entry.active.id !== sessionId) continue;
+      if (!entry.transport || !entry.catalogVersionSupported) continue;
+      entry.catalogSignalSent = true;
+      void entry.transport.write('catalog-refresh-' + entry.lease, entry.active.id, true).catch(() => {});
+      refreshed = true;
+    }
+    return refreshed;
+  }
+
   hasResident(conversationId: string): boolean {
     return this.entries.get(conversationId)?.alive === true;
   }

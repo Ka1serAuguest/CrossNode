@@ -428,9 +428,9 @@ export async function prepareDshProfile(options: {
         env: crossnode.env,
         cwd: options.nativeControls ? path.dirname(options.mcpConfig) : options.cwd,
         failOnStartupError: true,
-        // Public browser startup includes DNS, Chromium startup and navigation.
-        // Keep the MCP envelope longer than the bridge's bounded 90s window.
-        toolCallTimeoutMs: 120000,
+        // Keep the MCP envelope above commands_exec / commands_status max wait_ms (300000ms)
+        // and public browser startup windows.
+        toolCallTimeoutMs: 330000,
         reconnect: { enabled: false },
       }),
       row('agent', 'dsh-agent'),

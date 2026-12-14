@@ -248,3 +248,13 @@ test('media identity changes are rejected and Host shutdown closes active decodi
   await queued;
   assert.equal(media.children.size, 0);
 });
+
+test('images_read decodes static VP8X WebP files cleanly under modern FFmpeg', async (t) => {
+  const f = await setup(t);
+  const srcWebp = path.resolve('docs/assets/hero-dark.webp');
+  await fs.copyFile(srcWebp, path.join(f.root, 'hero-dark.webp'));
+  const result = await f.call('images_read', { paths: ['hero-dark.webp'], detail: 'auto' });
+  assert.equal(result.data.frames.length, 1);
+  assert.ok(result.data.frames[0].width > 100 && result.data.frames[0].height > 100);
+  assert.ok(result.data.frames[0].mime_type === 'image/png' || result.data.frames[0].mime_type === 'image/jpeg');
+});

@@ -400,7 +400,10 @@ export class Media {
     return bytes;
   }
   private input(source: Source) {
-    return ['-protocol_whitelist', 'file,pipe', '-format_whitelist', source.format, '-f', source.format,
+    const formatFlags = source.format === 'webp_pipe'
+      ? ['-format_whitelist', 'webp_pipe,webp_anim,image2']
+      : ['-format_whitelist', source.format, '-f', source.format];
+    return ['-protocol_whitelist', 'file,pipe', ...formatFlags,
       '-probesize', '5242880', '-analyzeduration', '5000000',
       ...(source.format === 'mov' ? ['-enable_drefs', '0', '-use_absolute_path', '0'] : []), '-i', source.filename];
   }

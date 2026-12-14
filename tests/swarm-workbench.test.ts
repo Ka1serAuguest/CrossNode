@@ -1010,3 +1010,16 @@ test('a settled dispatch keeps its in-progress plan live only while the attached
     assert.equal(conversationPlanLive(false, host, { ...snapshot, swarm: { ...host, status } }, activity), false);
   }
 });
+
+test('queued or spawning workers keep in-progress execution plans live', () => {
+  const host = { id: 'sw_plan_q', status: 'active' };
+  for (const state of ['queued', 'spawning'] as const) {
+    assert.equal(
+      conversationPlanLive(false, host, {
+        swarm: host,
+        members: [{ member_state: 'waiting' }, { member_state: state }],
+      }),
+      true,
+    );
+  }
+});

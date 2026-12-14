@@ -825,3 +825,45 @@ test('tasks spawn keeps every assigned slice intact when the shared brief is at 
     .messages.find((m) => m.kind === 'brief' && m.mentions.includes('small-1'))?.body;
   assert.equal(smallBrief, 'Shared context\n\nAssigned slice (1/1):\nonly task');
 });
+
+test('consumePiggybackDelta advances delivered_seq and suppresses pure self-echo', (t) => {
+  const { db, store, router, created } = setupSwarm();
+  const swarmId = created.swarm.id;
+  t.after(() => db.close());
+  store.spawnMembers(swarmId, SWARM_COORDINATOR_NAME, {
+    idempotency_key: 'spawn_self_echo',
+    name: 'worker-a',
+    brief: 'Run check',
+    permission: 'read_only',
+  });
+  // Advance worker-a past initial brief
+  const first = router.consumePiggybackDelta(swarmId, 'worker-a');
+  assert.ok(first !== null);
+  // worker-a posts a message itself -> piggyback should advance cursor and return null
+  const selfPost = store.appendBoardMessage(swarmId, 'worker-a', {
+    idempotency_key: 'self_post_1',
+    kind: 'status_update',
+    body: 'Self progress update',
+    mentions: [SWARM_COORDINATOR_NAME],
+    priority: 'normal',
+    artifact_ids: [],
+    evidence_op_ids: [],
+  });
+  const selfEcho = router.consumePiggybackDelta(swarmId, 'worker-a');
+  assert.equal(selfEcho, null);
+  assert.equal(store.getMember(swarmId, 'worker-a').delivered_seq, selfPost.message.seq);
+  // Another member posts -> piggyback returns delta
+  store.appendBoardMessage(swarmId, SWARM_COORDINATOR_NAME, {
+    idempotency_key: 'coord_post_2',
+    kind: 'directive',
+    body: 'Follow-up for @worker-a',
+    mentions: ['worker-a'],
+    priority: 'normal',
+    artifact_ids: [],
+    evidence_op_ids: [],
+  });
+  const peerDelta = router.consumePiggybackDelta(swarmId, 'worker-a');
+  assert.ok(peerDelta !== null);
+  assert.equal(peerDelta.messages.length, 1);
+  assert.equal(peerDelta.messages[0]?.sender_name, SWARM_COORDINATOR_NAME);
+});

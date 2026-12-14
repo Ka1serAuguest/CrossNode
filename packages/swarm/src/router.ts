@@ -727,6 +727,9 @@ export class SwarmBoardRouter {
 
       this.store.advanceDeliveredSeq(swarmId, memberName, swarm.board_head_seq);
       this.store.markMemberWakeCounted(swarmId, memberName, swarm.board_head_seq);
+      if (envelope.messages.length === 0 || envelope.messages.every((msg) => msg.sender_name === memberName)) {
+        return null;
+      }
       return {
         ...envelope,
         previous_delivered_seq: previousDelivered,

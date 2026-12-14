@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { commandShell } from '../packages/p0-host/src/command-shell.ts';
+import { commandShell, resolveRequestedShell } from '../packages/p0-host/src/command-shell.ts';
 import { commandEnvironment, decodeCommandOutput } from '../packages/p0-host/src/commands.ts';
 import { createFixture } from '../scripts/fixture.ts';
 import { Host } from '../packages/p0-host/src/host.ts';
@@ -217,4 +217,27 @@ test('stdio MCP client exposes files_search options and commands_exec wait_ms en
   const execData = (execRes.structuredContent as any).data;
   assert.equal(execData.status, 'succeeded');
   assert.equal(execData.result.exit_code, 0);
+});
+
+test('Windows cmd.exe executes quoted scripts via crossnode-executor without CRT quote corruption', { skip: process.platform !== 'win32' }, async (t) => {
+  const { windowsExecution } = await import('../packages/p0-host/src/windows-executor.ts');
+  const shell = await resolveRequestedShell('cmd');
+  let stdout = '';
+  let stderr = '';
+  const exec = windowsExecution(
+    shell.executable,
+    [...shell.args_prefix, 'echo "hello cmd world" && echo ok-line-2'],
+    process.cwd(),
+    process.env,
+    (stream, data) => {
+      if (stream === 'stdout') stdout += data.toString('utf8');
+      else stderr += data.toString('utf8');
+    },
+  );
+  await new Promise<void>((resolve) => exec.child.once('close', () => resolve()));
+  assert.equal(exec.error, null, stderr);
+  assert.equal(exec.exitCode, 0, stderr);
+  assert.match(stdout, /"hello cmd world"/);
+  assert.match(stdout, /ok-line-2/);
+  void t;
 });

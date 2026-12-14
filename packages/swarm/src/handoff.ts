@@ -635,19 +635,19 @@ function buildRelevantBoardWindowXml(
   const formatCursorHint = (includedSeqs: readonly number[], truncated: boolean): string => {
     const earliestIncluded = includedSeqs.length > 0 ? includedSeqs[0]! : null;
     if (safeMaxSeq === 0) {
-      return '    <cursor_hint tool="swarm_read_board" after_seq="0" to_seq="0">No prior board messages exist yet; use swarm_read_board to inspect future posts.</cursor_hint>';
+      return '    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="0">No prior board messages exist yet; use swarm_read_board to inspect future posts.</cursor_hint>';
     }
     if (earliestIncluded !== null && earliestIncluded > 1) {
       const olderToSeq = earliestIncluded - 1;
       const reasonText = truncated
         ? `Earlier or lower-priority posts up to seq ${safeMaxSeq} were omitted.`
         : `Messages prior to seq ${earliestIncluded} are not in this window.`;
-      return `    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="${olderToSeq}" max_seq="${safeMaxSeq}">${escapeXmlText(reasonText)} Call swarm_read_board(from_seq=1, to_seq=${olderToSeq}) or swarm_read_board(after_seq=0, to_seq=${safeMaxSeq}) to inspect older messages.</cursor_hint>`;
+      return `    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="${olderToSeq}" max_seq="${safeMaxSeq}">${escapeXmlText(reasonText)} Call swarm_read_board(from_seq=1, to_seq=${olderToSeq}) or swarm_read_board(from_seq=1, to_seq=${safeMaxSeq}) to inspect older messages.</cursor_hint>`;
     }
     if (truncated) {
       return `    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="${safeMaxSeq}">Some posts up to seq ${safeMaxSeq} were omitted or truncated due to size limits. Call swarm_read_board(from_seq=1, to_seq=${safeMaxSeq}) to inspect full history.</cursor_hint>`;
     }
-    return `    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="${safeMaxSeq}">All provided posts up to seq ${safeMaxSeq} are included. Use swarm_read_board(after_seq=0, to_seq=${safeMaxSeq}) to re-query history at any time.</cursor_hint>`;
+    return `    <cursor_hint tool="swarm_read_board" from_seq="1" to_seq="${safeMaxSeq}">All provided posts up to seq ${safeMaxSeq} are included. Use swarm_read_board(from_seq=1, to_seq=${safeMaxSeq}) to re-query history at any time.</cursor_hint>`;
   };
 
   const renderWindow = (
