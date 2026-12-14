@@ -1,3 +1,4 @@
+import { snapshotPriorityElements } from './browser-snapshot-priority.ts';
 import { randomUUID } from 'node:crypto';
 import { diffArrays } from 'diff';
 import type { CDPSession, ElementHandle, Frame, Page } from 'playwright-core';
@@ -26,6 +27,7 @@ export interface BrowserAxSnapshotOptions {
   selector?: string;
   max_text_chars?: number;
   max_elements?: number;
+  priority_selectors?: string[];
   diff?: boolean;
   /** A screenshot can issue refs but must not consume the client's snapshot diff. */
   preserveDiffBase?: boolean;
@@ -745,7 +747,8 @@ export class BrowserAxTracker {
     let elements: BrowserAxElement[];
     let elementsTruncated: boolean;
 
-    const cdpResult = await this.tryCaptureViaCdp(page, {
+    // DOM identities are needed to reserve recipe controls before assigning refs.
+    const cdpResult = options.priority_selectors?.length ? null : await this.tryCaptureViaCdp(page, {
       snapshotId,
       docEpoch,
       selector,
@@ -761,6 +764,7 @@ export class BrowserAxTracker {
       elementsTruncated = cdpResult.elementsTruncated;
     } else {
       const fallback = await this.captureViaDomFallback(page, {
+        prioritySelectors: options.priority_selectors,
         snapshotId,
         docEpoch,
         selector,
@@ -1246,6 +1250,7 @@ export class BrowserAxTracker {
   private async captureViaDomFallback(
     page: Page,
     params: {
+      prioritySelectors?: string[];
       snapshotId: number;
       docEpoch: number;
       selector?: string;
@@ -1260,8 +1265,12 @@ export class BrowserAxTracker {
     elementsTruncated: boolean;
   }> {
     const region = page.locator(params.selector ?? 'body');
-    const storageKey = `__cnAxFallback_${params.snapshotId}`;
+    // Keep page-side element references bounded to the same window as the host.
+    const storageKey = `__cnAxFallback_${params.snapshotId % MAX_RETAINED_SNAPSHOTS}`;
 
+    const pinned = params.prioritySelectors?.length
+      ? await region.evaluateHandle(snapshotPriorityElements, params.prioritySelectors)
+      : undefined;
     const collected = await region.evaluate(
       (root, args) => {
         const g = globalThis as Record<string, unknown>;
@@ -1334,6 +1343,8 @@ export class BrowserAxTracker {
           return false;
         };
 
+        const regularBudget = Math.max(0, args.maxElements - (args.pinned?.size ?? 0));
+        let regularCount = 0;
         const walk = (node: ParentNode) => {
           const children = node.children;
           for (let i = 0; i < children.length; i++) {
@@ -1347,10 +1358,12 @@ export class BrowserAxTracker {
             if (!isVisible(el)) continue;
             const role = inferRole(el);
             if (isInteractive(el, role)) {
-              if (records.length >= args.maxElements) {
+              const priority = args.pinned?.has(el);
+              if (records.length >= args.maxElements || (!priority && regularCount >= regularBudget)) {
                 truncated = true;
               } else {
-                const key = `fb_${++idx}`;
+                if (!priority) regularCount++;
+                const key = `fb_${args.snapshotId}_${++idx}`;
                 refStore.set(key, el);
                 const tag = el.tagName.toLowerCase();
                 const inputEl = el as HTMLInputElement;
@@ -1363,7 +1376,7 @@ export class BrowserAxTracker {
 
                 let value: string | undefined;
                 if (tag === 'input' || tag === 'textarea') {
-                  if (inputEl.type !== 'checkbox' && inputEl.type !== 'radio' && inputEl.value) {
+                  if (!['password', 'checkbox', 'radio'].includes(inputEl.type) && inputEl.value) {
                     value = inputEl.value;
                   }
                 } else if (tag === 'select') {
@@ -1433,11 +1446,13 @@ export class BrowserAxTracker {
       },
       {
         storageKey,
+        snapshotId: params.snapshotId,
+        pinned,
         maxElements: params.maxElements,
         includeHidden: params.includeHidden,
         textLimit: params.textLimit,
       },
-    );
+    ).finally(() => pinned?.dispose());
 
     const refs: BrowserRefEntry[] = [];
     const elements: BrowserAxElement[] = [];

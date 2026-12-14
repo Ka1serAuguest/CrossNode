@@ -460,7 +460,7 @@ export const toolSchemas = {
       frame_offsets_ms: z.array(z.number().int().min(0).max(3000)).min(1).max(3).default([0]),
     })
     .strict(),
-  browser_tabs: z.object({}).strict(),
+  browser_tabs: z.object({ include_closed: z.boolean().optional() }).strict(),
   browser_release: z.object({ browser_id: id }).strict(),
   browser_open: z
     .object({

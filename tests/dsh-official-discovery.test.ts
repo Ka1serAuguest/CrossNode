@@ -301,6 +301,27 @@ const schema={reasoningEffort:z.union(['off','high'])};`,
   return { root, npmPrefix, dshPkg, dshBin, home, profile };
 }
 
+test('DSH discovery prefers the installed desktop patch and respects an explicit web profile', async (t) => {
+  const f = await globalNpmFixture(t);
+  await fs.cp(f.profile, path.join(f.home, 'profiles', 'desktop'), { recursive: true });
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = f.home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+  });
+  const profile = { node_id: 'local', provider: 'dsh' };
+  const options = { location: f.dshBin, include_catalog: false };
+  const native = (await loadLocalAgent({ profile, ...options })).profile.native_config;
+  assert.ok(native?.kind === 'dsh');
+  assert.equal(native.profile, 'desktop');
+  const explicit = await loadLocalAgent({
+    ...options, profile: { ...profile, native_config: { ...native, profile: 'web' } },
+  });
+  assert.ok(explicit.profile.native_config?.kind === 'dsh');
+  assert.equal(explicit.profile.native_config.profile, 'web');
+});
+
 test('DSH desktop-only official route survives deferred registration and catalog refresh (#19)', async (t) => {
   const f = await globalNpmFixture(t, 'desktop');
   const originalHome = process.env.DSH_HOME;

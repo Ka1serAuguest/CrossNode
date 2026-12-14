@@ -1,3 +1,4 @@
+import { snapshotPriorityElements } from './browser-snapshot-priority.ts';
 import { spawnSync } from 'node:child_process';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
@@ -253,6 +254,7 @@ export interface NativeComSnapshotOptions {
   selector?: string;
   max_text_chars?: number;
   max_elements?: number;
+  priority_selectors?: string[];
   diff?: boolean;
   include_hidden?: boolean;
   som_annotate?: boolean;
@@ -320,6 +322,7 @@ function buildSnapshotScript(options: {
   selector?: string;
   maxTextChars: number;
   maxElements: number;
+  prioritySelectors?: string[];
   includeHidden: boolean;
   docEpoch: number;
 }): string {
@@ -327,6 +330,7 @@ function buildSnapshotScript(options: {
     selector: options.selector ?? null,
     maxTextChars: options.maxTextChars,
     maxElements: options.maxElements,
+    prioritySelectors: options.prioritySelectors ?? [],
     includeHidden: options.includeHidden,
     docEpoch: options.docEpoch,
   });
@@ -502,8 +506,10 @@ function buildSnapshotScript(options: {
     let treeTruncated = false;
     let refCounter = 0;
 
-    function pushTreeLine(depth, line) {
-      if (treeLines.length >= maxTreeLines) {
+    function pushTreeLine(depth, line, hasRef = false) {
+      // Leave space for refs even when a long sidebar fills the text budget.
+      const reserved = pinned.size && !hasRef ? cfg.maxElements - elements.length : 0;
+      if (treeLines.length >= maxTreeLines - reserved) {
         treeTruncated = true;
         return;
       }
@@ -511,6 +517,9 @@ function buildSnapshotScript(options: {
       treeLines.push(indent + line);
     }
 
+    const pinned = (${snapshotPriorityElements.toString()})(rootEl, cfg.prioritySelectors);
+    const regularBudget = Math.max(0, cfg.maxElements - pinned.size);
+    let regularCount = 0;
     function walk(node, depth) {
       if (!node || depth > 40) return;
       if (node.nodeType === 1) {
@@ -526,7 +535,9 @@ function buildSnapshotScript(options: {
           const rect = el.getBoundingClientRect();
           const hasBox = rect.width > 0 && rect.height > 0;
           if (hasBox || cfg.includeHidden || el.tagName === 'OPTION') {
-            if (elements.length < cfg.maxElements) {
+            const priority = pinned.has(el);
+            if (elements.length < cfg.maxElements && (priority || regularCount < regularBudget)) {
+              if (!priority) regularCount++;
               ref = 'e' + (++refCounter);
               refMap[ref] = el;
               if (hasBox) {
@@ -583,7 +594,7 @@ function buildSnapshotScript(options: {
               if (expanded === true) flags.push('expanded');
               const valPart = value ? ' value=' + JSON.stringify(value) : '';
               const flagPart = flags.length ? ' (' + flags.join(', ') + ')' : '';
-              pushTreeLine(depth, '- ' + role + (name ? ' ' + JSON.stringify(name) : '') + ' [ref=' + ref + ']' + valPart + flagPart);
+              pushTreeLine(depth, '- ' + role + (name ? ' ' + JSON.stringify(name) : '') + ' [ref=' + ref + ']' + valPart + flagPart, true);
             } else {
               elementsTruncated = true;
             }
@@ -1917,6 +1928,7 @@ export class NativeComDriver {
     const maxElements = options.max_elements ?? (detail === 'full' ? 100 : 25);
     const script = buildSnapshotScript({
       selector: options.selector,
+      prioritySelectors: options.priority_selectors,
       maxTextChars,
       maxElements,
       includeHidden: Boolean(options.include_hidden),

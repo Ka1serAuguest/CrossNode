@@ -239,6 +239,12 @@ const snapshotOptionsSchema = z
   })
   .strict();
 
+function recipeSelectors(recipe: WebAiRecipe | undefined, selector?: string) {
+  if (!recipe || selector) return undefined;
+  return [...new Set([recipe.editor, recipe.send, recipe.stop]
+    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0))];
+}
+
 export class Browsers {
   live = new Map<string, Surface>();
   onTabClosed?: (id: string) => void;
@@ -1452,6 +1458,7 @@ export class Browsers {
         selector: parsed.selector,
         max_text_chars: maxText,
         max_elements: maxElements,
+        priority_selectors: recipeSelectors(initialRecipe, parsed.selector),
         diff: parsed.diff,
         include_hidden: parsed.include_hidden,
       });
@@ -1557,6 +1564,7 @@ export class Browsers {
         selector: parsed.selector,
         max_text_chars: maxText,
         max_elements: maxElements,
+        priority_selectors: recipeSelectors(initialRecipe, parsed.selector),
         diff: parsed.diff,
         include_hidden: parsed.include_hidden,
       })

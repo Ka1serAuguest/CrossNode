@@ -402,6 +402,14 @@ test('swarm_status exposes a sanitized last_error per member and null for health
 
   const status = await h.service.invoke(grant, 'swarm_status', {});
   const members = status.members as Array<{ name: string; last_error: unknown }>;
+  assert.deepEqual(members.map((m) => m.name), [SWARM_COORDINATOR_NAME, 'probe-2', 'probe-1']);
+  h.store.updateMemberState(swarmId, 'probe-2', { member_state: 'killed' });
+  const compact = await h.service.invoke(grant, 'swarm_status', {});
+  assert.equal(compact.killed_members_count, 1);
+  assert.deepEqual(compact.killed_member_names, ['probe-2']);
+  assert.deepEqual((compact.members as typeof members).map((m) => m.name), [SWARM_COORDINATOR_NAME, 'probe-1']);
+  const full = await h.service.invoke(grant, 'swarm_status', { include_killed: true });
+  assert.deepEqual((full.members as typeof members).map((m) => m.name), [SWARM_COORDINATOR_NAME, 'probe-1', 'probe-2']);
   const failed = members.find((m) => m.name === 'probe-1');
   assert.ok(failed && 'last_activity_age_ms' in failed && Number(failed.last_activity_age_ms) >= 0);
   assert.ok('local_process_alive' in failed && failed.local_process_alive === null);

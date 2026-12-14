@@ -105,7 +105,7 @@ test('MCP stdio advertises exact authorized schemas, forwards original key, and 
  extension.definition_hash=previousHash;
  await gate.deactivate();await gate.activate(mcp,new AbortController().signal,{mode:'plan'});
  assert.deepEqual(await local.list(),[]);
- await gate.deactivate();await gate.activate(mcp,new AbortController().signal);failCatalog=true;
+ await gate.deactivate();failCatalog=true;await gate.activate(mcp,new AbortController().signal);
  await assert.rejects(local.list());failCatalog=false;assert.equal((await local.list()).length,1);
 });
 
@@ -204,15 +204,20 @@ test('RuntimeBridgeGate.waitForCatalogRefresh synchronizes dynamic MCP tool upda
     await fs.rm(directory, { recursive: true, force: true });
   });
 
+  assert.equal(await gate.waitForInitialCatalog(), 'inactive');
   // Before any client connects, waitForCatalogRefresh returns no_client immediately.
   await gate.activate(mcp, new AbortController().signal);
   assert.equal(await gate.waitForCatalogRefresh({ timeoutMs: 2000, settleMs: 0 }), 'no_client');
 
+  assert.equal(await gate.waitForInitialCatalog({ timeoutMs: 15 }), 'timeout');
+  const initial = gate.waitForInitialCatalog({ settleMs: 0 });
   // Turn 1: client connects with no MCP extensions.
   await client.connect(transport);
   const turn1Tools = (await client.listTools()).tools.map((tool) => tool.name);
   assert.ok(!turn1Tools.some((n) => n.startsWith('ext_')));
   assert.ok(!turn1Tools.includes('mcp_call'));
+  assert.equal(await initial, 'ready');
+  assert.equal(await gate.waitForInitialCatalog({ timeoutMs: 0 }), 'ready');
   await gate.deactivate();
 
   // Turn 2: add MCP extension; client refreshes listTools after a 120ms delay on list_changed.
@@ -255,7 +260,10 @@ test('ScopedExtensionTools.watch recovers from watcher errors via polling and re
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-watch-recover-'));
   const signalFile = path.join(directory, 'catalog.signal');
   await fs.writeFile(signalFile, '0');
-  const tools = new ScopedExtensionTools({} as BridgeClient, true);
+  const tools = new ScopedExtensionTools(
+    new BridgeClient({ endpoint: 'http://127.0.0.1:12345', token_file: path.join(directory, 'token') }),
+    true,
+  );
   t.after(async () => {
     tools.close();
     await fs.rm(directory, { recursive: true, force: true });

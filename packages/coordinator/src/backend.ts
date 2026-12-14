@@ -3739,7 +3739,7 @@ export class Backend {
         this.skillInstallSession(String(args.install_id), grant.session_id));
       if (tool === 'skills_install_cancel') return this.skillInstalls.cancel(String(args.install_id),
         this.skillInstallSession(String(args.install_id), grant.session_id));
-      if (tool === 'browser_tabs') return this.taskBrowsers.agentList(host, grant);
+      if (tool === 'browser_tabs') return this.taskBrowsers.agentList(host, grant, args);
       if (tool === 'browser_open') {
         const opened = await this.taskBrowsers.agentOpen(
           host,

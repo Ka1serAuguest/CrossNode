@@ -199,7 +199,10 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       ];
     } else {
       const home = previous?.home ?? process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
-      let nativeProfile = previous?.profile ?? 'web';
+      const desktopPatch = !previous?.profile && !previous?.provider &&
+        await fs.stat(path.join(home, 'profiles', 'desktop', 'cordis.patch.yml'))
+          .then((stat) => stat.isFile(), () => false);
+      let nativeProfile = previous?.profile ?? (desktopPatch ? 'desktop' : 'web');
       try {
         dshProfileData = await readDshNativeProfile(home, nativeProfile, dshOptions);
       } catch (error) {
@@ -207,8 +210,8 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
           !previous?.profile &&
           (error as { code?: string })?.code === 'NATIVE_CONFIG_UNAVAILABLE'
         ) {
-          dshProfileData = await readDshNativeProfile(home, 'desktop', dshOptions);
-          nativeProfile = 'desktop';
+          nativeProfile = nativeProfile === 'web' ? 'desktop' : 'web';
+          dshProfileData = await readDshNativeProfile(home, nativeProfile, dshOptions);
         } else {
           throw error;
         }

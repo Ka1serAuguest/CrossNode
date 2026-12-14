@@ -1,6 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "type": "object",
-  "properties": {},
+  "properties": {
+    "include_killed": {
+      "type": "boolean"
+    }
+  },
   "additionalProperties": false
 }

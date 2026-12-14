@@ -3041,8 +3041,14 @@ export class SwarmService {
     let data: Record<string, unknown>;
     switch (tool) {
       case 'swarm_status': {
-        swarmToolSchemas.swarm_status.parse(rawArgs);
+        const args = swarmToolSchemas.swarm_status.parse(rawArgs);
         const snap = this.snapshotWithBadges(swarm.id);
+        const killed = snap.members.filter((m) => m.member_state === 'killed');
+        const order = ['working', 'spawning', 'queued', 'waiting', 'waiting_for_user', 'paused', 'stopped', 'failed', 'unknown', 'killing', 'killed'];
+        const rank = (m: SwarmMemberRecord) => { if (m.role === 'coordinator') return -1; const i = order.indexOf(m.member_state); return i < 0 ? order.length : i; };
+        const members = snap.members
+          .filter((m) => args.include_killed || m.member_state !== 'killed' || m.role === 'coordinator' || m.name === member.name)
+          .sort((a, b) => rank(a) - rank(b));
         data = {
           swarm: {
             id: snap.swarm.id,
@@ -3064,7 +3070,11 @@ export class SwarmService {
             permission: member.permission,
             checkout_id: member.checkout_id,
           },
-          members: this.memberProbes(snap.swarm, snap.members).map(({ member: m, ...probe }) => ({
+          killed_members_count: killed.length,
+          ...(!args.include_killed && killed.length > 0
+            ? { killed_member_names: killed.slice(-10).map((m) => m.name) }
+            : {}),
+          members: this.memberProbes(snap.swarm, members).map(({ member: m, ...probe }) => ({
             last_activity_age_ms: Math.max(0, this.nowMs() - probe.last_activity_ms),
             activity_phase: probe.activity_phase,
             activity_source: probe.activity_source,

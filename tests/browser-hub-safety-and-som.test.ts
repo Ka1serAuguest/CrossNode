@@ -1,3 +1,6 @@
+import { chromium } from 'playwright-core';
+import { BrowserAxTracker } from '../packages/coordinator/src/browser-ax.ts';
+import { NativeComDriver } from '../packages/coordinator/src/browser-native-com.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { EventEmitter } from 'node:events';
@@ -409,7 +412,17 @@ test('Agent browser_tabs, browser_open, and browser_snapshot expose web_ai_recip
   ).run(now);
 
   // browser_tabs (agentList) exposes web_ai_hub recipes + per-tab web_ai_recipe
+  db.prepare(
+    "INSERT INTO browser_instances(id,project_id,origin,navigation_mode,status,created_at,updated_at,last_url) VALUES('old','proj-1','https://grok.com','public_web','closed',?,?,?)",
+  ).run(now, now, webAiHubSites.grokbot);
+  db.prepare(
+    "INSERT INTO task_browser_tabs(browser_id,project_id,kind,target_id,service_id,request_hash,created_at) VALUES('old','proj-1','conversation','conv-1','','old',?)",
+  ).run('2020-01-01T00:00:00Z');
   const listed = tasks.agentList(host, grant);
+  assert.equal(listed.closed_tabs_count, 1);
+  assert.deepEqual(listed.tabs.map((tab) => tab.browser_id), ['tab-grok']);
+  const all = tasks.agentList(host, grant, { include_closed: true });
+  assert.deepEqual(all.tabs.map((tab) => tab.browser_id), ['tab-grok', 'old']);
   assert.ok(listed.target);
   assert.equal('web_ai_hub' in listed ? listed.web_ai_hub?.profile_id : undefined, WEB_AI_HUB_PROFILE);
   assert.equal(
@@ -427,6 +440,11 @@ test('Agent browser_tabs, browser_open, and browser_snapshot expose web_ai_recip
   assert.equal(snap.web_ai_recipe?.send_confirmation_required, true);
   assert.equal(snap.text.length, 2800);
   assert.equal(snap.elements.length, 24);
+  const recipe = snap.web_ai_recipe!;
+  assert.deepEqual(mock.getLastCaptureOpts()?.priority_selectors,
+    [...new Set([recipe.editor, recipe.send, recipe.stop].filter(Boolean))]);
+  await browsers.snapshot(host, 'tab-grok', { selector: 'main' }, { session_id: 'turn-1' });
+  assert.equal(mock.getLastCaptureOpts()?.priority_selectors, undefined);
   assert.equal(snap.text_truncated, true);
   assert.equal(snap.elements_truncated, true);
   assert.match(('truncation_hint' in snap ? snap.truncation_hint : undefined) ?? '', /web_ai_hub/);
@@ -937,4 +955,38 @@ test('GrokBot confirmation races: idempotent confirmation_id reuse, atomic docEp
     () => mock.live.resolveSendConfirmation(reqBeforeNav.confirmation_id, 'approve'),
     { code: 'VERSION_CONFLICT' },
   );
+});
+
+test('both snapshot walkers reserve refs for shadow editor and send after 30 links', async (t) => {
+  const browser = await chromium.launch(process.platform === 'win32' ? { channel: 'msedge' } : {});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.setContent('<p>History</p>'.repeat(90) + '<input type="password" value="never-echo">' +
+    '<a href="#">History</a>'.repeat(30) +
+    '<rich-textarea style="display:contents"></rich-textarea><button id="send" aria-label="Send">Send</button>');
+  await page.evaluate(() => {
+    document.querySelector('rich-textarea')!.attachShadow({ mode: 'open' }).innerHTML =
+      '<div id="editor" contenteditable="true">hello</div>';
+  });
+  const options = { max_elements: 10, priority_selectors: ['rich-textarea', 'button[aria-label="Send"]'] };
+  const native = new NativeComDriver({
+    browserId: 'tab', projectId: 'project', origin: 'https://example.org',
+    nativeUrl: 'http://127.0.0.1:1234', token: 'test', width: 800, height: 600,
+  });
+  native.evalRaw = async <T>(script: string) => page.evaluate<T>(script);
+  const tracker = new BrowserAxTracker();
+  t.after(() => tracker.dispose());
+  for (const snap of [await native.captureSnapshot(options), await tracker.capture(page, 1, options)]) {
+    assert.ok(!JSON.stringify(snap).includes('never-echo'));
+    assert.equal(snap.elements.length, 10);
+    assert.equal(snap.elements_truncated, true);
+    assert.deepEqual(snap.elements.slice(-2).map((el) => el.id), ['editor', 'send']);
+    snap.elements.forEach((el, index) => {
+      assert.equal(el.ref, 'e' + (index + 1));
+      assert.ok(snap.tree.includes('[ref=' + el.ref + ']'));
+    });
+  }
+  const resolved = await tracker.resolveRef(page, 'e9', 1);
+  assert.equal(await resolved.element?.getAttribute('id'), 'editor');
+  await resolved.element?.dispose();
 });

@@ -132,7 +132,7 @@ function validateSchedule(value: z.infer<typeof scheduleShape>, ctx: z.Refinemen
 }
 
 export const swarmToolSchemas = {
-  swarm_status: z.object({}).strict(),
+  swarm_status: z.object({ include_killed: z.boolean().optional() }).strict(),
   swarm_post: z
     .object({
       idempotency_key: id,

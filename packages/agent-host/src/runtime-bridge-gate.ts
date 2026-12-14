@@ -297,6 +297,16 @@ export class RuntimeBridgeGate {
     } finally { this.deactivating--; }
   }
 
+  async waitForInitialCatalog(options: {
+    timeoutMs?: number;
+    settleMs?: number;
+    signal?: AbortSignal;
+  } = {}): Promise<'ready' | 'timeout' | 'inactive'> {
+    const status = await this.waitForCatalog(options, true);
+    if (status === 'inactive' || status === 'timeout') return status;
+    return 'ready';
+  }
+
   /**
    * Wait for a previously connected mcp-bridge client to refresh `/v1/tool-catalog` for the
    * active turn epoch when the advertised tool catalog changed (or was previously served while
@@ -308,11 +318,18 @@ export class RuntimeBridgeGate {
     settleMs?: number;
     signal?: AbortSignal;
   } = {}): Promise<'refreshed' | 'unchanged' | 'no_client' | 'timeout' | 'inactive'> {
+    return this.waitForCatalog(options, false);
+  }
+
+  private async waitForCatalog(
+    options: { timeoutMs?: number; settleMs?: number; signal?: AbortSignal },
+    initial: boolean,
+  ): Promise<'refreshed' | 'unchanged' | 'no_client' | 'timeout' | 'inactive'> {
     const epoch = this.active;
     if (!epoch || epoch.controller.signal.aborted || epoch.disableTools) return 'inactive';
-    if (!this.catalogClientSeen) return 'no_client';
+    if (!initial && !this.catalogClientSeen) return 'no_client';
     options.signal?.throwIfAborted();
-    if (epoch.catalogUnchanged) return 'unchanged';
+    if (!initial && epoch.catalogUnchanged) return 'unchanged';
     const settle = async () => {
       const ms = (options.settleMs ?? 20) - (performance.now() - this.catalogServedAt);
       if (ms <= 0 || options.signal?.aborted || epoch.controller.signal.aborted) return;
@@ -323,9 +340,10 @@ export class RuntimeBridgeGate {
     };
     if (this.catalogServedGeneration >= epoch.generation) {
       await settle();
-      return 'refreshed';
+      options.signal?.throwIfAborted();
+      return this.active === epoch && !epoch.controller.signal.aborted ? 'refreshed' : 'inactive';
     }
-    const timeoutMs = options.timeoutMs ?? 2500;
+    const timeoutMs = options.timeoutMs ?? (initial ? 1500 : 2500);
     let unchanged = false;
     let done = false;
     let wake!: () => void;
@@ -351,7 +369,7 @@ export class RuntimeBridgeGate {
     this.catalogWaiters.add(waiter);
     const timer = setTimeout(wake, timeoutMs);
     timer.unref();
-    void this.catalog(epoch)
+    if (!initial) void this.catalog(epoch)
       .then((next) => {
         if (
           this.active === epoch &&
@@ -379,7 +397,8 @@ export class RuntimeBridgeGate {
     if (this.active !== epoch || epoch.controller.signal.aborted) return 'inactive';
     if (this.catalogServedGeneration >= epoch.generation) {
       await settle();
-      return 'refreshed';
+      options.signal?.throwIfAborted();
+      return this.active === epoch && !epoch.controller.signal.aborted ? 'refreshed' : 'inactive';
     }
     if (unchanged) return 'unchanged';
     return 'timeout';

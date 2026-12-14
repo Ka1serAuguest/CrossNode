@@ -24,6 +24,27 @@ async function setup(t: TestContext) {
   return {...f,host,call,otherCall};
 }
 
+for (const tool of ['browser_action', 'browser_batch'] as const) {
+  test(tool + ' returns live prompt text only on fresh success', async (t) => {
+    const f = await setup(t);
+    const value = '请生成一张图片 with flowers';
+    const step = { action: 'fill', selector: 'textarea', value };
+    const args = {
+      browser_id: 'tab-test', idempotency_key: 'live-prompt',
+      ...(tool === 'browser_action' ? step : { steps: [step] }),
+    };
+    f.host.scopedResourceTool = async () => ({ diff: value });
+    const fresh = await f.call(tool, args);
+    assert.equal(fresh.status, 'succeeded');
+    assert.deepEqual(fresh.result, { diff: value });
+    const masked = { diff: '[REDACTED]' };
+    assert.deepEqual(f.host.store.localGet(fresh.id).result, masked);
+    const row = f.host.store.db.prepare('SELECT result_json FROM operations WHERE id=?').get(fresh.id);
+    assert.deepEqual(JSON.parse(String(row?.result_json)), masked);
+    assert.deepEqual((await f.call(tool, args)).result, masked);
+  });
+}
+
 test('unknown public page opening preserves evidence without blocking subsequent opens, local edits, or commands',async t=>{
   const f=await setup(t);let calls=0;
   f.host.scopedResourceTool=async(_grant,_tool,args,beforeNavigate)=>{

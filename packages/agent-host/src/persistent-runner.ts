@@ -1734,6 +1734,10 @@ async function execute(command: Command): Promise<void> {
       const refresh = gate.waitForCatalogRefresh({ signal: abort.signal });
       timing.observe('catalog', refresh);
       catalog = await refresh;
+    } else if (!reusedRuntime && runtime.alive && !command.input.control && command.input.provider === 'antigravity') {
+      const initial = gate.waitForInitialCatalog({ timeoutMs: 1500, signal: abort.signal });
+      timing.observe('catalog', initial);
+      catalog = await initial;
     }
     // Each provider resets its per-turn collector synchronously at prompt entry.
     // Keep the previous ID during preparation awaits so late usage cannot leak.

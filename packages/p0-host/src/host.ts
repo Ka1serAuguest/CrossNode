@@ -2964,6 +2964,8 @@ export class Host {
       return this.evidence(this.store.get(record.operation.id, grant.id));
     }
     if (checkoutMutation) this.checkoutBusy.set(ctx.physical_key, record.operation.id);
+    let liveResult: unknown;
+    let hasLiveResult = false;
     try {
       this.store.finish(record.operation.id, 'running', null);
       const result = await work(record.operation.id);
@@ -2972,6 +2974,10 @@ export class Host {
         tool === 'mcp_call' &&
         (result as { effect_status?: string } | null)?.effect_status === 'unknown';
       this.store.finish(record.operation.id, uncertainMcp ? 'unknown' : 'succeeded', result);
+      if (!uncertainMcp && (tool === 'browser_action' || tool === 'browser_batch')) {
+        liveResult = result;
+        hasLiveResult = true;
+      }
     } catch (error) {
       const changes = this.store.changes(record.operation.id);
       this.store.finish(
@@ -2993,7 +2999,8 @@ export class Host {
         this.checkoutBusy.delete(ctx.physical_key);
       }
     }
-    return this.evidence(this.store.get(record.operation.id, grant.id));
+    const op = this.store.get(record.operation.id, grant.id);
+    return this.evidence(hasLiveResult ? { ...op, result: liveResult } : op);
   }
   async listen() {
     const server = createServer(async (req, res) => {
