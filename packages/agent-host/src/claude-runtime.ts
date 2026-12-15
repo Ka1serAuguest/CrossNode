@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { randomUUID } from 'node:crypto';
@@ -57,6 +57,7 @@ export interface ClaudeRuntimeOptions {
   mcpConfig: string;
   model?: string;
   reasoningEffort?: string;
+  autoCompact?: import('./inference-options.ts').AutoCompactOption;
   subagentPolicy?: SubagentPolicy;
   webSearch?: 'disabled' | 'live';
   /** Deprecated compatibility field; ordinary executions ignore this limit. */
@@ -208,6 +209,25 @@ class ClaudeBackgroundReports {
   }
 }
 
+const compactSupport = new Map<string, Promise<boolean>>();
+export async function claudeAutoCompactArgs(executable: string, args: string[], env: NodeJS.ProcessEnv,
+  setting?: ClaudeRuntimeOptions['autoCompact']): Promise<string[]> {
+  const tokens = setting?.mode === 'window' ? setting.window_tokens : null;
+  if (!tokens || tokens < 100000 || args.includes('--autocompact')) return [];
+  const key = JSON.stringify([executable, args]);
+  let supported = compactSupport.get(key);
+  if (!supported) {
+    supported = new Promise<boolean>(resolve => {
+      execFile(executable, [...args, '--help'], { env, windowsHide: true, timeout: 5000 }, (error, stdout) => {
+        if (error) compactSupport.delete(key);
+        resolve(!error && /^\s*--autocompact(?:\s|$)/m.test(stdout));
+      });
+    });
+    compactSupport.set(key, supported);
+  }
+  return await supported ? ['--autocompact', String(tokens)] : [];
+}
+
 /** A streaming-input Claude process. Its Crossnode MCP endpoint must fence each active turn. */
 export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transportFactory?: ClaudeRuntimeTransportFactory): Promise<ClaudeRuntime> {
   options.signal?.throwIfAborted();
@@ -253,6 +273,7 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
   options.progress?.('starting_cli');
   options.signal?.throwIfAborted();
   if(nativeFork)await assertClaudeNativeForkSource(nativeFork,options.signal);
+  spec.args.push(...await claudeAutoCompactArgs(resolved.executable, options.executableArgs ?? [], environment, options.autoCompact));
   const launchArgs = [...(options.executableArgs ?? []), ...spec.args];
   const effectiveEnvironment = claudeArgsDisableUserSettings(launchArgs)
     ? await mergeClaudeSettingsSafeEnvFromDisk(environment, { nativeConfig: options.nativeConfig })

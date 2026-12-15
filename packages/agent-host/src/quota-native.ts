@@ -8,7 +8,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { dashboardUpdateSchema } from '../../contracts/src/dashboard.ts';
-import type { DashboardQuota, DashboardUpdate } from '../../contracts/src/dashboard.ts';
+import type { DashboardQuota, DashboardUpdate, ResetCreditResponse } from '../../contracts/src/dashboard.ts';
 import { claudeModelQuotaId, normalizeClaudeQuota } from '../../contracts/src/claude-quota.ts';
 import { agentEnvironment, runtimeSettingsSchema } from './runtime-settings.ts';
 import { mergeClaudeSettingsSafeEnvFromDisk } from './claude-settings-env.ts';
@@ -176,6 +176,61 @@ function runReader(
   });
 }
 
+function resetCredits(result: RecordValue | undefined): DashboardQuota['reset_credits'] {
+  const summary = record(result?.rateLimitResetCredits ?? result?.rate_limit_reset_credits);
+  if (!summary) return;
+  const text = (v: unknown) => typeof v === 'string' ? v : undefined;
+  const date = (v: unknown) => finite(v) && Math.abs(v) <= 8.64e12 ? new Date(v * 1000).toISOString() : text(v);
+  const credits = Array.isArray(summary.credits) ? summary.credits.flatMap(value => {
+    const card = record(value);
+    if (!card || typeof card.id !== 'string' || !card.id || (card.status != null && card.status !== 'available')) return [];
+    return [{
+      id: card.id, title: text(card.title), description: text(card.description),
+      reset_type: text(card.resetType ?? card.reset_type), status: text(card.status),
+      granted_at: date(card.grantedAt ?? card.granted_at), expires_at: date(card.expiresAt ?? card.expires_at),
+    }];
+  }) : undefined;
+  const count = summary.availableCount ?? summary.available_count;
+  return { available_count: finite(count) && Number.isSafeInteger(count) && count >= 0 ? count : credits?.length ?? 0,
+    ...(credits ? { credits } : {}) };
+}
+
+export async function consumeCodexBankedReset(options: {
+  executable: string; executableArgs?: string[]; env?: NodeJS.ProcessEnv; runtime?: Input['runtime'];
+  creditId?: string; idempotencyKey: string; signal?: AbortSignal;
+}): Promise<ResetCreditResponse> {
+  const timeout = AbortSignal.timeout(15000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+  const input = nativeQuotaInputSchema.parse({ provider: 'codex', executable: options.executable,
+    executable_args: options.executableArgs, runtime: options.runtime });
+  const env = options.env ?? process.env;
+  const environment = input.runtime ? await nativeAgentEnvironment('codex', input.runtime, env) : env;
+  const outcomes = new Map<string, ResetCreditResponse['outcome']>([
+    ['reset', 'reset'], ['nothingToReset', 'nothing_to_reset'],
+    ['noCredit', 'no_credit'], ['alreadyRedeemed', 'already_redeemed'],
+  ] as const);
+  let initialized = false;
+  const result = await runReader(input, [...nativeCodexArguments(input.runtime?.native_config), 'app-server', '--listen', 'stdio://'],
+    environment, signal, {
+      initial: { id: 1, method: 'initialize', params: {
+        clientInfo: { name: 'crossnode_quota_reader', version: '0.1.0' }, capabilities: { experimentalApi: true },
+      } },
+      receive(message, send, done) {
+        if (message.method || message.id !== (initialized ? 2 : 1)) return;
+        if (message.error) return done({ value: record(message.error)?.code === -32601 ? 'unsupported' : 'failed' });
+        if (!initialized) {
+          initialized = true;
+          send({ method: 'initialized', params: {} });
+          send({ id: 2, method: 'account/rateLimitResetCredit/consume', params: {
+            idempotencyKey: options.idempotencyKey, ...(options.creditId ? { creditId: options.creditId } : {}),
+          } });
+        } else done({ value: record(message.result)?.outcome });
+      },
+    });
+  return { outcome: result.value === 'unsupported' ? 'unsupported' :
+    outcomes.get(String(result.value)) ?? 'failed' };
+}
+
 async function codexQuota(
   input: Input,
   environment: NodeJS.ProcessEnv,
@@ -239,11 +294,13 @@ async function codexQuota(
         send({ id: 3, method: 'account/rateLimits/read', params: {} });
       } else {
         const windows = codexQuotaWindows(message.result);
+        const credits = resetCredits(response);
         const key = account && codexQuotaAccountKey(account);
         done({
           value: {
             status: windows.length ? 'available' : 'unavailable',
             windows,
+            ...(credits ? { reset_credits: credits } : {}),
             ...(key ? { account_key: key } : {}),
             ...(!windows.length ? { reason: 'not_reported' } : {}),
           },

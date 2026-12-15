@@ -16,7 +16,7 @@ import { nativeAgentEnvironment } from './native-config.ts';
 import { dshNativeResolutionOptions } from './dsh-native.ts';
 import { nodeChildEnvironment, runtimeSettingsSchema } from './runtime-settings.ts';
 import type { AutoCompactOption } from './inference-options.ts';
-import { nativeImageInputsSchema, attachmentTransportLimits } from './image-input.ts';
+import { inlineMediaSchema, type InlineMedia, nativeImageInputsSchema, attachmentTransportLimits } from './image-input.ts';
 import { TurnImageCache } from './turn-image-cache.ts';
 import type { AgentImageInput } from './image-input.ts';
 import type { BridgeClient } from '../../mcp-bridge/src/client.ts';
@@ -140,6 +140,7 @@ const commandSchema = z
         control: z.literal('compact').optional(),
         compact_instructions: z.string().trim().min(1).max(4000).optional(),
         images: nativeImageInputsSchema.default([]),
+        media: z.array(inlineMediaSchema).optional(),
         image_refs: z.literal(true).optional(),
         catalog_hint: z.object({scope:z.unknown(),key:z.string().regex(/^sha256:[a-f0-9]{64}$/)}).strict().optional(),
         model: z.string().min(1).max(200).optional(),
@@ -204,6 +205,7 @@ interface Runtime {
     nativeElicitation?: NativeElicitationHandler;
     nativeUserDialog?: NativeUserDialogHandler;
     images?: AgentImageInput[];
+    media?: InlineMedia[];
     onSubmissionStarted?: () => void;
     signal: AbortSignal;
     emit: (event: Record<string, any>) => void;
@@ -776,6 +778,7 @@ async function create(
     : (await import('./claude-runtime.ts')).createClaudeRuntime;
   return createRuntime({
     ...base,
+    autoCompact: input.runtime?.auto_compact,
     nativeUserDialogSupported: !!input.native_controls && input.native_controls.permission_mode !== 'crossnode_read_only' && !input.runtime?.swarm?.unattended,
     mcpConfig: bridgeGate.mcpConfig,
     env: environment,
@@ -1763,6 +1766,7 @@ async function execute(command: Command): Promise<void> {
             : command.input.provider === 'codex' ? nativeElicitationBroker(bridge,command.input.execution_node ?? 'local',abort.signal,undefined,'codex') : undefined,
           nativeUserDialog: command.input.provider === 'claude' ? nativeUserDialogBroker(bridge,command.input.execution_node ?? 'local',abort.signal) : undefined,
           images: command.input.images,
+          media: command.input.media,
           startupTiming: timing,
           onSubmissionStarted: () => {
             submitted = true;
@@ -1889,6 +1893,7 @@ async function execute(command: Command): Promise<void> {
     // The resident provider may keep callbacks closing over command.input.
     // Do not keep this turn's images alive outside the bounded worker cache.
     command.input.images=[];
+    command.input.media = undefined;
     write({
       type: 'crossnode.runtime.done',
       ...(imageCache ? {image_cache:imageCache} : {}),

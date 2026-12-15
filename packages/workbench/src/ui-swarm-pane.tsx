@@ -447,9 +447,9 @@ function StateLine({ member, calmStandby = false }: { member: SwarmMember; calmS
   );
 }
 
-export function SwarmPane({ host }: { host: SwarmHostConfig }) {
+export function SwarmPane({ host, seedSnapshot }: { host: SwarmHostConfig; seedSnapshot?: SwarmSnapshot }) {
   useLocale();
-  const snapshot = useSwarmSnapshot(host.projectId, host.swarmId);
+  const snapshot = useSwarmSnapshot(host.projectId, host.swarmId, seedSnapshot);
   const [tab, setTab] = useState<Tab>('overview');
   const [boardMemberFilter, setBoardMemberFilter] = useState<string | null>(null);
   const action = useAction();

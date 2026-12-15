@@ -8,7 +8,7 @@ import { resumeAcpSession } from './acp-session-resume.ts';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import type { AgentImageInput } from './image-input.ts';
-import { attachmentTransportLimits, imageLimitsForProvider, isCanonicalBase64 } from './image-input.ts';
+import { canInlineMedia, type InlineMedia, attachmentTransportLimits, imageLimitsForProvider, isCanonicalBase64 } from './image-input.ts';
 import type { NativeApprovalRequest, NativeApprovalDecision } from './native-approval.ts';
 import {
   awaitInterjectionReceipt,
@@ -153,7 +153,28 @@ export interface AntigravityRuntimeOptions {
   knownSubagents?: SeededSubagent[];
   maxFrameBytes?: number;
 }
+// Every attachment remains in the artifact manifest, including those skipped here.
+export function antigravityMediaBlocks(files: InlineMedia[], capabilities: unknown) {
+  const blocks: unknown[] = [];
+  if (!record(capabilities)) return blocks;
+  let used = 0;
+  for (const { id, mime_type: mimeType, bytes, data } of files) {
+    if (!canInlineMedia(mimeType, bytes, used) || data.length !== Math.ceil(bytes / 3) * 4 ||
+        !isCanonicalBase64(data) || Buffer.byteLength(data, 'base64') !== bytes) continue;
+    if (mimeType.startsWith('audio/') && capabilities.audio === true) {
+      blocks.push({ type: 'audio', mimeType, data });
+    } else if (capabilities.embeddedContext === true) {
+      blocks.push({ type: 'resource', resource: {
+        uri: 'crossnode://artifact/' + encodeURIComponent(id), mimeType, blob: data,
+      } });
+    } else continue;
+    used += bytes;
+  }
+  return blocks;
+}
+
 export interface AntigravityRuntimePrompt {
+  media?: InlineMedia[];
   prompt: string;
   mode?: 'default' | 'plan';
   nativeControls?: { permission_mode?: string; provider?: string };
@@ -1667,6 +1688,8 @@ async function startAntigravityProcess(
       }
       input.signal.throwIfAborted();
       const prompt: unknown[] = splitAntigravitySlashPrompt(input.prompt);
+      if (input.media?.length && record(initialized.agentCapabilities))
+        prompt.push(...antigravityMediaBlocks(input.media, initialized.agentCapabilities.promptCapabilities));
       if (input.images?.length && (!record(initialized.agentCapabilities) || !record(initialized.agentCapabilities.promptCapabilities) || initialized.agentCapabilities.promptCapabilities.image !== true))
         throw error('IMAGE_INPUT_UNSUPPORTED', 'Antigravity did not advertise image prompts.');
       const imageLimits = imageLimitsForProvider('antigravity');

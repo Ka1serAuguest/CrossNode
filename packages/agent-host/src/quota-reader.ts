@@ -1,7 +1,7 @@
 import { catalogProfileSchema, type CatalogProfile } from './model-catalog.ts';
 import { runtimeSettingsSchema } from './runtime-settings.ts';
 import { readMiniMaxQuota } from './quota-minimax.ts';
-import { readNativeQuota } from './quota-native.ts';
+import { consumeCodexBankedReset, readNativeQuota } from './quota-native.ts';
 import { readDshQuota } from './quota-dsh.ts';
 import { readAntigravityQuota } from './quota-antigravity.ts';
 import { readGrokQuota } from './quota-grok.ts';
@@ -11,6 +11,15 @@ import {
   type QuotaReaderResult,
 } from './quota-reader-contract.ts';
 import { quotaExecutable } from './quota-executable.ts';
+
+export async function consumeProfileReset(profile: CatalogProfile, idempotencyKey: string, creditId?: string) {
+  return consumeCodexBankedReset({
+    executable: (await quotaExecutable(profile)) ?? 'codex', executableArgs: profile.executable_args,
+    runtime: runtimeSettingsSchema.parse({ environment_keys: profile.environment_keys,
+      native_config: profile.native_config, model_provider: profile.model_provider }),
+    idempotencyKey, creditId,
+  });
+}
 
 export async function readQuotaProfile(
   input: CatalogProfile,

@@ -78,6 +78,14 @@ export const dashboardSpeedSchema = z.object({
   }).strict()).max(24).optional(),
 }).strict();
 export const dashboardQuotaSchema = z.object({
+  reset_credits: z.object({
+    available_count: z.number().int().nonnegative(),
+    credits: z.array(z.object({
+      id: z.string(), title: z.string().optional(), description: z.string().optional(),
+      reset_type: z.string().optional(), status: z.string().optional(),
+      granted_at: z.string().optional(), expires_at: z.string().optional(),
+    })).optional(),
+  }).optional(),
   status: z.enum(['available', 'unavailable', 'error']),
   // Opaque provider-side identifier only; never an email, token, or API key.
   account_key: z.string().regex(/^[a-z0-9:_-]{1,160}$/i).optional(),
@@ -171,6 +179,17 @@ export type DashboardContextCategory = z.infer<typeof dashboardContextCategorySc
 export type DashboardContextBreakdown = z.infer<typeof dashboardContextBreakdownSchema>;
 export type DashboardContext = z.infer<typeof dashboardContextSchema>;
 export type DashboardSpeed = z.infer<typeof dashboardSpeedSchema>;
+export const resetCreditRequestFields = {
+  idempotency_key: z.string().min(1),
+  credit_id: z.string().min(1).optional(),
+};
+export const resetCreditResponseSchema = z.object({
+  outcome: z.enum(['reset', 'nothing_to_reset', 'no_credit', 'already_redeemed', 'unsupported', 'failed']),
+  message: z.string().optional(),
+  quota: dashboardQuotaSchema.optional(),
+});
+export type ResetCreditResponse = z.infer<typeof resetCreditResponseSchema>;
+
 export type DashboardQuota = z.infer<typeof dashboardQuotaSchema>;
 export type DashboardUsageEntry = z.infer<typeof dashboardUsageEntrySchema>;
 export type DashboardUsage = z.infer<typeof dashboardUsageSchema>;

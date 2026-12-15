@@ -77,6 +77,7 @@ const input = z
       executable:input.executable,executableArgs:input.executable_args,
       cwd:input.native_controls?(input.native_cwd??path.dirname(input.mcp_config)):path.dirname(input.mcp_config),imageOutputDir:path.dirname(input.mcp_config),mcpConfig:gate?.mcpConfig??input.mcp_config,
       model:input.model,resume:input.resume,reasoningEffort:input.runtime?.reasoning_effort,
+      autoCompact:input.runtime?.auto_compact,
       webSearch:input.runtime?.web_search==='disabled'?'disabled':'live',
       env:input.runtime?await nativeAgentEnvironment('claude',input.runtime):nodeChildEnvironment(),
       nativeControls:input.native_controls,signal:abort.signal,

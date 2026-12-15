@@ -58,3 +58,7 @@ SDK 根显式导出 39 项；声明表含 156 classes、263 fields、181 methods
 6. 本地工具授权、CNS持久任务、断线/重启恢复、未知结果对账与停止后的进程复用。
 
 具体验收计划见 [Crossnode接入准备](CROSSNODE-INTEGRATION.md)。本轮验证只检查JSON可解析、清单唯一键、官方快照摘要及本地文档链接；结果见 [coverage.json](coverage.json)。不能将这些档案校验升级为模型、权限或断线恢复已经验证。
+
+## 2026-12-14 补充验证
+
+agy 1.5.30 仅发送 ACP initialize，返回 image、audio、embeddedContext 均为 true。按 [ACP 内容块](https://agentclientprotocol.com/protocol/v1/content) 构造音频和嵌入资源，隔离脚本验证 session/prompt 与附件引用回退。单文件上限 20 MiB，合计 50 MiB。未实测旧版本或线上模型对各媒体类型的解析。

@@ -1,17 +1,18 @@
+import { catalogProfileRuntimeFields } from '../../agent-host/src/runtime-settings.ts';
 import * as fs from 'node:fs/promises';
 import { createHmac, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import type { DatabaseSync } from 'node:sqlite';
 import { catalogProfileSchema, type CatalogProfile } from '../../agent-host/src/model-catalog.ts';
-import { readQuotaProfile } from '../../agent-host/src/quota-reader.ts';
+import { consumeProfileReset, readQuotaProfile } from '../../agent-host/src/quota-reader.ts';
 import { minimaxPlan, minimaxPlanIdentity } from '../../agent-host/src/quota-minimax.ts';
 import { minimaxDataDirectory } from '../../agent-host/src/minimax-account.ts';
 import { zcodeV2Dir } from '../../agent-host/src/zcode-credentials.ts';
 import { grokHomeDirectory } from '../../agent-host/src/grok-account.ts';
 import { resolveAgentExecutable } from '../../agent-host/src/quota-executable.ts';
 import { quotaReaderResultSchema, unavailableQuota, type QuotaReaderResult } from '../../agent-host/src/quota-reader-contract.ts';
-import type { DashboardQuota, DashboardSnapshot, DashboardUpdate } from '../../contracts/src/dashboard.ts';
+import type { DashboardQuota, DashboardSnapshot, DashboardUpdate, ResetCreditResponse } from '../../contracts/src/dashboard.ts';
 import { normalizeClaudeQuota } from '../../contracts/src/claude-quota.ts';
 import { canonical, hash } from '../../p0-host/src/hash.ts';
 import { nodeRuntimeHash, type Nodes } from './nodes.ts';
@@ -288,7 +289,7 @@ export class DashboardQuotas {
       if (!frozen || typeof frozen !== 'object' || !frozen.runtime || typeof frozen.runtime !== 'object' ||
         typeof frozen.executable !== 'string' || frozen.provider !== row.provider || frozen.node_id !== row.node_id ||
         (base.agent_profile_id && frozen.profile_id !== base.agent_profile_id)) return false;
-      const { swarm: _swarm, ...runtime } = frozen.runtime as Record<string, unknown>;
+      const runtime = catalogProfileRuntimeFields(frozen.runtime);
       const parsed = catalogProfileSchema.safeParse({ provider: frozen.provider, node_id: frozen.node_id,
         executable: frozen.executable, executable_args: frozen.executable_args, ...runtime });
       if (!parsed.success) return false;
@@ -417,6 +418,8 @@ export class DashboardQuotas {
       previous?.update.provider === 'claude'
         ? normalizeClaudeQuota(previous.update.quota)
         : previous?.update.quota;
+    if (profile.provider === 'codex' && priorQuota?.account_key === incomingQuota.account_key)
+      baseQuota.reset_credits = incomingQuota.reset_credits ?? priorQuota?.reset_credits;
     const merged = mergeQuota(baseQuota, priorQuota, this.now());
     entry.result = {
       source: 'native_session',
@@ -497,7 +500,7 @@ export class DashboardQuotas {
         frozen.node_id !== row.node_id
       )
         return false;
-      const { swarm: _swarm, ...runtime } = frozen.runtime as Record<string, unknown>;
+      const runtime = catalogProfileRuntimeFields(frozen.runtime);
       const parsed = catalogProfileSchema.safeParse({
         provider: frozen.provider,
         node_id: frozen.node_id,
@@ -679,6 +682,26 @@ export class DashboardQuotas {
       entry.pending = queued;
     } else {
       entry.pending=perform().catch(()=>{}).finally(()=>{entry.pending=undefined;entry.abort=undefined;});
+    }
+  }
+  async consumeResetCredit(profile: CatalogProfile | null, base: DashboardSnapshot, key: string, creditId?: string): Promise<ResetCreditResponse> {
+    if (!profile || profile.provider !== 'codex' || this.closed) return { outcome: 'unsupported' };
+    if (profile.node_id !== 'local') return { outcome: 'unsupported', message: 'Remote nodes do not support reset credit redemption.' };
+    const binding = await this.key(profile);
+    const result = await consumeProfileReset(profile, key, creditId).catch(() => ({ outcome: 'failed' as const }));
+    if (result.outcome !== 'reset') return result;
+    // Drain pre-reset reads before replacing the persisted reading and bypassing the manual cooldown.
+    try {
+      const entry = this.entry(binding, profile);
+      await entry.pending;
+      this.entries.delete(binding);
+      this.db.prepare('DELETE FROM dashboard_quota_sources WHERE binding=?').run(binding);
+      if (profile.id) this.profileQuotaCache.delete(profile.id);
+      const refreshed = await this.get(profile, withoutNativeQuota(base), true);
+      const { status, windows, provider_label, reason, reset_credits } = refreshed.quota;
+      return { ...result, quota: { status, windows, provider_label, reason, reset_credits } };
+    } catch {
+      return { ...result, message: 'Quota refresh failed.' };
     }
   }
   async get(profile: CatalogProfile | null, base: DashboardSnapshot, force = false): Promise<DashboardSnapshot> {

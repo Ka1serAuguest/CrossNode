@@ -1354,3 +1354,22 @@
     padding: 10px;
   }
 }
+
+.dashboard-reset-credit {
+  display: grid;
+  gap: 6px;
+  padding: 10px 0;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.dashboard-reset-credit button {
+  color: inherit;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  border: 0;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.dashboard-reset-credit button + button { margin-inline-start: 6px; }
+.dashboard-reset-credit button:hover { background: color-mix(in srgb, currentColor 15%, transparent); }

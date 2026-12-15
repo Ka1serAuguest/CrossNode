@@ -1,4 +1,5 @@
 {
+  "supplemental_checks": { "2026-12-14": "agy 1.5.30 仅发送 ACP initialize，返回 image、audio、embeddedContext 均为 true。按 [ACP 内容块](https://agentclientprotocol.com/protocol/v1/content) 构造音频和嵌入资源，隔离脚本验证 session/prompt 与附件引用回退。单文件上限 20 MiB，合计 50 MiB。未实测旧版本或线上模型对各媒体类型的解析。" },
   "date": "2026-11-10",
   "inventories": {
     "cli": {

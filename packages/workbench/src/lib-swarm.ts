@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import { read, type Data } from './lib-api.ts';
 import { useCoalesced, useResource } from './lib-hooks.ts';
+import { useLiveResource } from './lib-live-resource.ts';
 import { useVisiblePoll } from './lib-hooks2.ts';
 import { t as tr } from './lib-i18n.ts';
 import { useSwarmTick } from './lib-store.ts';
@@ -38,18 +39,26 @@ export function useConversationSwarmRecord(projectId: string | null, conversatio
   return { swarm, loading: list.loading, error: list.error, reload: list.reload };
 }
 
-/** Full snapshot for the Swarm panel; `swarm.*` events are coalesced into one refetch. */
-export function useSwarmSnapshot(projectId: string | null, swarmId: string | null) {
+const snapshots = new Map<string, SwarmSnapshot>();
+export function useSwarmSnapshot(projectId: string | null, swarmId: string | null, seedSnapshot?: SwarmSnapshot) {
   const tick = useSwarmTick(projectId);
-  const snapshot = useResource(
-    swarmId ? 'swarm-snapshot:' + swarmId : null,
-    (signal) => read('swarm.snapshot', { swarm_id: swarmId!, recent_messages_limit: 120 }, signal),
-  );
+  const recentLimit = 40;
+  const key = JSON.stringify([projectId, swarmId, recentLimit]);
+  const seed = seedSnapshot?.swarm.id === swarmId && seedSnapshot.swarm.project_id === projectId ? seedSnapshot : undefined;
+  const snapshot = useLiveResource(key, async signal => {
+    const data = await read('swarm.snapshot', { swarm_id: swarmId!, recent_messages_limit: recentLimit }, signal);
+    if (!signal.aborted) {
+      snapshots.delete(key);
+      snapshots.set(key, data);
+      if (snapshots.size > 24) snapshots.delete(snapshots.keys().next().value!);
+    }
+    return data;
+  }, snapshots.get(key) ?? seed, { enabled: !!projectId && !!swarmId });
   const refresh = useCoalesced(() => snapshot.reload(), 250);
   useEffect(() => { if (tick) refresh(); }, [tick, refresh]);
   // Safety net while the event stream reconnects.
   useVisiblePoll(() => { if (isSwarmOpen(snapshot.data?.swarm)) refresh(); }, 8000);
-  return snapshot;
+  return snapshot.data || !seed ? snapshot : { ...snapshot, data: seed, loading: false };
 }
 
 export function swarmStatusLabel(status: string): string {

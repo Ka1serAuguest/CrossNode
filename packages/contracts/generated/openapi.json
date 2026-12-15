@@ -269,6 +269,9 @@
                     "$ref": "#/components/schemas/dashboard.quota.refresh"
                   },
                   {
+                    "$ref": "#/components/schemas/dashboard.quota.consume_reset_credit"
+                  },
+                  {
                     "$ref": "#/components/schemas/dashboard.profile_quota"
                   },
                   {
@@ -1647,6 +1650,76 @@
             },
             "required": [
               "project_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "dashboard.quota.consume_reset_credit": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "dashboard.quota.consume_reset_credit"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "team_conversation_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "session_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "agent_profile_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "swarm_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "swarm_member_name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "idempotency_key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "credit_id": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "project_id",
+              "idempotency_key"
             ],
             "additionalProperties": false
           }
@@ -29928,6 +30001,7 @@
   "x-crossnode-procedures": [
     "dashboard.get",
     "dashboard.quota.refresh",
+    "dashboard.quota.consume_reset_credit",
     "dashboard.profile_quota",
     "dashboard.capabilities",
     "dashboard.events",

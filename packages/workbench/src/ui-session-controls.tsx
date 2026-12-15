@@ -411,19 +411,21 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
         ));
       },
     },
+  ] : [];
+  const effortCommands: SlashCommand[] = (isAntigravity || c.agent_profile?.provider === 'codex') && onUpdateRuntime ? [
     {
       name: 'effort',
       description: c.runtime_options.reasoning_effort
         ? tr("切换思考强度（当前：{0}）", "Switch thinking effort (current: {0})", { 0: c.runtime_options.reasoning_effort })
-        : tr("切换 Antigravity 思考强度（下一轮原地生效）", "Switch Antigravity thinking effort (applies live on next turn)"),
+        : tr("切换思考强度（下一轮原地生效）", "Switch thinking effort (applies live on next turn)"),
       argumentHint: agyEffortHints.length
         ? '[' + agyEffortHints.join('|') + '|default]'
-        : '[low|medium|high|xhigh|default]',
+        : '[low|medium|high|xhigh|persistent|default]',
       disabled: busy || blocked || active || continuing,
       acceptsArgument: true,
       requiresArgument: true,
       run: async (argument: string) => {
-        const resolved = resolveAntigravityEffortSelection(argument, agyCatalog, c.runtime_options.model);
+        const resolved = resolveAntigravityEffortSelection(argument, isAntigravity ? agyCatalog : null, c.runtime_options.model);
         if (!resolved.ok) {
           if (resolved.reason === 'empty') return false;
           if (resolved.reason === 'unsupported_model') {
@@ -432,7 +434,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
           if (resolved.reason === 'not_found' && resolved.supported?.length) {
             throw new Error(tr("当前模型支持的思考强度：{0}（或 default）", "Supported levels for this model: {0} (or default)", { 0: resolved.supported.join(', ') }));
           }
-          throw new Error(tr("用法：/effort <low|medium|high|xhigh|default>", "Usage: /effort <low|medium|high|xhigh|default>"));
+          throw new Error(tr("用法：/effort <low|medium|high|xhigh|persistent|default>", "Usage: /effort <low|medium|high|xhigh|persistent|default>"));
         }
         return !!(await run('effort-slash', () =>
           onUpdateRuntime(
@@ -451,6 +453,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   const managedSwarm = !!onSwarm;
   const nativeSlashCommands: SlashCommand[] = (nativeCapabilities?.slash_commands ?? [])
     .filter(item => !['schedule', 'compact', 'auto_compact'].includes(item.name.toLowerCase()))
+    .filter(item => !effortCommands.length || item.name.toLowerCase() !== 'effort')
     .filter(item => !(managedBtw && item.name.toLowerCase() === 'btw'))
     .filter(item => !(managedSwarm && item.name.toLowerCase() === 'swarm'))
     .filter(item => !(codexFast && item.name.toLowerCase() === 'fast'))
@@ -578,6 +581,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     ...claudeModeCommands,
     ...codexModeCommands,
     ...antigravityConfigCommands,
+    ...effortCommands,
     ...sideQuestionSlashCommands,
     ...nativeSlashCommands,
   ];

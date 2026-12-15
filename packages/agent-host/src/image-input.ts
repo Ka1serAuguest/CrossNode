@@ -52,6 +52,15 @@ export const attachmentTransportLimits = {
   imageTotalBytes: 256 * 1024 * 1024,
   totalBytes: 4 * 1024 * 1024 * 1024,
 } as const;
+export const inlineMediaSchema = z.object({
+  id: z.string(), mime_type: z.string(), data: z.string(), bytes: z.number().int(),
+});
+export type InlineMedia = z.infer<typeof inlineMediaSchema>;
+export function canInlineMedia(mime: string, bytes: number, used: number) {
+  return (mime.startsWith('audio/') || mime.startsWith('video/') || mime === 'application/pdf') &&
+    bytes > 0 && bytes <= 20 * 1024 * 1024 && used + bytes <= 50 * 1024 * 1024;
+}
+
 const defaultProviderImageLimits: AgentImageLimits = {
   maxImages: null,
   maxImageBytes: 128 * 1024 * 1024,

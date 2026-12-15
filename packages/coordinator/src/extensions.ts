@@ -867,6 +867,24 @@ export class ManagedExtensions {
       canonical({ snapshot_hash: snapshot.snapshot_hash, catalog_hash: catalog.catalog_hash }),
     );
   }
+  /** Legacy rows embedded definitions and full tool schemas. Only replace them if the
+   * pinned revisions reconstruct exactly the same historical snapshot. */
+  compactTerminalSession(id: string) {
+    try {
+      const row = this.db.prepare(`SELECT extension_snapshot_json,extension_catalog_json FROM agent_sessions
+        WHERE id=? AND status IN ('succeeded','completed','cancelled','failed','interrupted','unknown')
+        AND (json_extract(extension_snapshot_json,'$.storage') IS NULL
+          OR (extension_catalog_json IS NOT NULL AND json_extract(extension_catalog_json,'$.storage') IS NULL))`).get(id);
+      if (!row?.extension_snapshot_json) return;
+      const snapshot = this.registry.readSnapshot(String(row.extension_snapshot_json));
+      const encoded = this.registry.encodeSnapshot(snapshot);
+      if (canonical(this.registry.readSnapshot(encoded)) !== canonical(snapshot)) return;
+      const catalog = this.sessionCatalog(id);
+      this.storeSession(id, snapshot, catalog ?? undefined);
+    } catch {
+      // Missing historical revisions or malformed legacy data must not block settlement.
+    }
+  }
   /** Keep catalog and per-turn references atomic even outside an outer transaction. */
   storeSession(sessionId: string, snapshot: ExtensionSnapshot, catalog?: SessionExtensionCatalog) {
     this.db.exec('SAVEPOINT store_session_extensions');

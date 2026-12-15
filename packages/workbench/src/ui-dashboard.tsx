@@ -1,7 +1,7 @@
 import { t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { DashboardSnapshot } from '../../contracts/src/dashboard.ts';
+import type { DashboardSnapshot, ResetCreditResponse } from '../../contracts/src/dashboard.ts';
 import { read, toApiError } from './lib-api.ts';
 import { useEventCallback } from './lib-store.ts';
 import {
@@ -52,11 +52,65 @@ interface DashboardProps {
   /** The conversation view knows whether the current turn is still active. */
   active?: boolean;
 }
-type DashboardRequest = { project_id: string } & (
+type DashboardRequest = { project_id: string; agent_profile_id?: string } & (
   | { conversation_id: string }
-  | { team_conversation_id: string; agent_profile_id?: string }
+  | { team_conversation_id: string }
   | { session_id: string }
 );
+function BankedReset({ quota, target, onReset }: {
+  quota: DashboardSnapshot['quota']; target: DashboardRequest;
+  onReset: (result: ResetCreditResponse) => void;
+}) {
+  const summary = quota.reset_credits;
+  const card = summary?.credits?.[0];
+  const [attempt, setAttempt] = useState<{ key: string; id?: string }>();
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const apply = async () => {
+    if (!attempt || busy || attempt.id !== card?.id) return;
+    setBusy(true);
+    try {
+      const result = await read('dashboard.quota.consume_reset_credit', {
+        ...target, idempotency_key: attempt.key, credit_id: attempt.id,
+      });
+      const messages = {
+        reset: tr('已成功重置 Codex 额度', 'Codex quota reset'),
+        nothing_to_reset: tr('当前无需重置', 'Nothing to reset'),
+        no_credit: tr('暂无可用重置卡', 'No reset credits available'),
+        already_redeemed: tr('该重置卡已被核销', 'Reset credit already redeemed'),
+        unsupported: tr('此节点或版本不支持应用重置卡', 'This node or version does not support banked resets'),
+        failed: tr('结果未确认，请先刷新额度', 'Reset unconfirmed. Refresh quota before retrying.'),
+      };
+      setFeedback(result.message ?? messages[result.outcome]);
+      if (result.outcome === 'reset') onReset(result);
+    } catch {
+      setFeedback(tr('结果未确认，请先刷新额度', 'Reset unconfirmed. Refresh quota before retrying.'));
+    } finally {
+      setAttempt(undefined);
+      setBusy(false);
+    }
+  };
+  if (!summary?.available_count && !feedback && !busy) return null;
+  return <section className="dashboard-reset-credit">
+    {!!summary?.available_count && <>
+      <strong>{tr('重置卡', 'Banked resets')} ×{summary.available_count} · {card?.title || card?.reset_type || tr('下一张可用卡', 'Next available credit')}</strong>
+      {attempt && attempt.id === card?.id ? <>
+        <span>{tr('确认消耗这张卡？当前用量', 'Consume this credit? Current usage')}</span>
+        <span>{quota.windows.map(win => (win.window_minutes === 300 ? '5h' : win.window_minutes === 10080
+          ? tr('每周', 'Weekly') : win.label || win.id) + ' ' + (win.used_percent == null ? '—' : win.used_percent + '%')).join(' · ')}</span>
+        <div>
+          <button type="button" disabled={busy} onClick={() => setAttempt(undefined)}>{tr('取消', 'Cancel')}</button>
+          <button type="button" disabled={busy} onClick={() => void apply()}>{busy ? '…' : tr('确认', 'Confirm')}</button>
+        </div>
+      </> : <button type="button" disabled={busy} onClick={() => {
+        setFeedback('');
+        setAttempt({ key: crypto.randomUUID(), id: card?.id });
+      }}>{tr('应用重置卡', 'Apply Banked Reset')}</button>}
+    </>}
+    {feedback && <span role="status">{feedback}</span>}
+  </section>;
+}
+
 type Reading = { key: string; data?: DashboardReading; error?: string; loading: boolean };
 type QuotaReading = {
   key: string;
@@ -818,6 +872,25 @@ function DashboardSurface({
                       void refreshQuotaRef.current();
                     }}
                   />
+                )}
+                {params && data?.provider === 'codex' && quota && (
+                  <BankedReset key={JSON.stringify([requestKey, quota.source_identity, quota.account_identity])}
+                    target={{ ...params, ...(data.agent_profile_id ? { agent_profile_id: data.agent_profile_id } : {}) }} quota={quota} onReset={result => {
+                      const current = latestSnapshot.current;
+                      if (current?.key !== requestKey || dashboardQuotaScopeChanged(data, current.data)) return;
+                      quotaRequest.current?.controller.abort();
+                      quotaGeneration.current++;
+                      const next = { ...current.data.quota, ...result.quota,
+                        reason: result.quota?.reason, reset_credits: result.quota?.reset_credits,
+                        observed_at: new Date().toISOString(), stale: result.quota?.status !== 'available',
+                        refreshing: false, retry_after: null };
+                      const updated = { ...current.data, quota: next };
+                      latestQuota.current = { key: requestKey, quota: next };
+                      latestSnapshot.current = { key: requestKey, data: updated };
+                      rememberDashboardReading(requestKey, updated);
+                      setReading({ key: requestKey, loading: false, data: updated });
+                      setQuotaReading({ key: requestKey, busy: false, quota: next });
+                    }} />
                 )}
                 <DashboardSpeedSection derived={derived} />
               </div>

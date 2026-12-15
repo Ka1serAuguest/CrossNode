@@ -227,6 +227,9 @@ const ANTIGRAVITY_EFFORT_ALIASES: Record<string, string> = {
   高: 'high',
   更高: 'xhigh',
   最高: 'max',
+  持续: 'persistent',
+  持久: 'persistent',
+  persistent: 'persistent',
   极高: 'ultra',
   極高: 'ultra',
 };

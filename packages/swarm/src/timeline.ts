@@ -78,19 +78,71 @@ export function listSwarmTimelineRuns(
 export function timelineLinks(runs: SwarmTimelineRun[], messages: SwarmBoardMessage[], members: SwarmMemberRecord[]) {
   const lanes = new Map(members.map(member => [member.name, member]));
   const links: SwarmTimelineLink[] = [];
-  for (const run of runs) run.parent_lane_id = lanes.get(run.member_name)?.spawned_by ?? null;
+  const unordered = new Set<string>();
+  const runsByMember = new Map<string, SwarmTimelineRun[]>();
+  for (const run of runs) {
+    run.parent_lane_id = lanes.get(run.member_name)?.spawned_by ?? null;
+    const group = runsByMember.get(run.member_name) ?? [];
+    if (group.length && group[group.length - 1].started_at > run.started_at) unordered.add(run.member_name);
+    group.push(run);
+    runsByMember.set(run.member_name, group);
+  }
+
+  // Board rows arrive in sequence order. Once a run is too old it cannot match
+  // a later query. Keep independent cursors because replies may arrive out of order
+  // relative to their requests. Rewind for imported rows with a clock regression.
+  const repliesBySeq = new Map<number, Map<string, SwarmBoardMessage[]>>();
+  const replyRuns = new Map<SwarmBoardMessage, SwarmTimelineRun>();
+  const replyCursor = new Map<string, number>();
+  const requestCursor = new Map<string, number>();
+  let previous = '';
+  let sequence = 0;
+  for (const reply of messages) {
+    if (reply.reply_to_seq == null || !reply.sender_name) continue;
+    const sender = reply.sender_name;
+    const bySender = repliesBySeq.get(reply.reply_to_seq) ?? new Map<string, SwarmBoardMessage[]>();
+    const group = bySender.get(sender) ?? [];
+    group.push(reply);
+    bySender.set(sender, group);
+    repliesBySeq.set(reply.reply_to_seq, bySender);
+    if (reply.created_at < previous) replyCursor.clear();
+    previous = reply.created_at;
+    const candidates = runsByMember.get(sender) ?? [];
+    let cursor = replyCursor.get(sender) ?? 0;
+    while (candidates[cursor]?.ended_at && candidates[cursor].ended_at! < reply.created_at) cursor++;
+    replyCursor.set(sender, cursor);
+    // A caller may supply runs in another order than the store's ascending starts.
+    const candidate = unordered.has(sender)
+      ? candidates.find(run => run.started_at <= reply.created_at && (!run.ended_at || run.ended_at >= reply.created_at))
+      : candidates[cursor];
+    if (candidate && candidate.started_at <= reply.created_at) replyRuns.set(reply, candidate);
+  }
+  previous = '';
   for (const request of messages) {
-    const replies = messages.filter(message => message.reply_to_seq === request.seq);
-    const targets = new Set([...request.mentions, ...(request.delivery_receipts ?? []).map(r => r.target_name)]);
-    for (const reply of replies) if (reply.sender_name) targets.add(reply.sender_name);
+    if (request.created_at < previous || request.seq < sequence) requestCursor.clear();
+    previous = request.created_at;
+    sequence = request.seq;
+    const replies = repliesBySeq.get(request.seq);
+    const receipts = new Map<string, NonNullable<SwarmBoardMessage['delivery_receipts']>[number]>();
+    for (const receipt of request.delivery_receipts ?? [])
+      if (!receipts.has(receipt.target_name)) receipts.set(receipt.target_name, receipt);
+    const targets = new Set([...request.mentions, ...receipts.keys(), ...(replies?.keys() ?? [])]);
     for (const to of targets) {
-      const receipt = request.delivery_receipts?.find(item => item.target_name === to);
-      const responses = replies.filter(reply => reply.sender_name === to);
-      for (const reply of responses.length ? responses : [null]) {
-        const run = runs.find(candidate => candidate.member_name === to &&
-          (reply ? candidate.started_at <= reply.created_at && (!candidate.ended_at || candidate.ended_at >= reply.created_at)
-            : (candidate.board_seq_at_settle ?? 0) >= request.seq ||
-              (candidate.started_at >= request.created_at && (candidate.failed || !candidate.ended_at))));
+      const receipt = receipts.get(to);
+      for (const reply of replies?.get(to) ?? [null]) {
+        let run = reply ? replyRuns.get(reply) : undefined;
+        if (!reply) {
+          const candidates = runsByMember.get(to) ?? [];
+          let cursor = requestCursor.get(to) ?? 0;
+          while (cursor < candidates.length) {
+            const candidate = candidates[cursor];
+            if ((candidate.board_seq_at_settle ?? 0) >= request.seq ||
+                (candidate.started_at >= request.created_at && (candidate.failed || !candidate.ended_at))) break;
+            cursor++;
+          }
+          requestCursor.set(to, cursor);
+          run = candidates[cursor];
+        }
         const undelivered = !reply && (receipt?.status.startsWith('skipped_') ??
           (!lanes.has(to) || lanes.get(to)!.delivered_seq < request.seq));
         const failed = run?.failed ?? (!reply && lanes.get(to)?.member_state === 'failed');

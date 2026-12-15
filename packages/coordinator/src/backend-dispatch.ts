@@ -786,6 +786,14 @@ export async function dispatchManagementProcedure(
   if (method === 'nodes.share.export') return exportNodeShare(backend, p);
   if (method === 'nodes.share.preview') return previewNodeShare(backend, p);
   if (method === 'nodes.share.import') return importNodeShare(backend, p);
+  if (method === 'dashboard.quota.consume_reset_credit') {
+    if (!backend.dashboardQuotas) return { outcome: 'unsupported' };
+    const { idempotency_key, credit_id, ...target } = p;
+    const snapshot = backend.dashboard.get(target);
+    return backend.dashboardQuotas.consumeResetCredit(
+      backend.dashboard.quotaProfile(target, snapshot), snapshot, idempotency_key, credit_id,
+    );
+  }
   if (method === 'dashboard.get' || method === 'dashboard.quota.refresh') {
     const snapshot = backend.dashboard.get(p);
     return backend.dashboardQuotas

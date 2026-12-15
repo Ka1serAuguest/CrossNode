@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
+import { resetCreditRequestFields } from '../../contracts/src/dashboard.ts';
 
 const dashboardTargetFields = {
   project_id: id,
@@ -50,6 +51,7 @@ export const dashboardGetSchema = z
 export const dashboardProcedures = {
   'dashboard.get': dashboardGetSchema,
   'dashboard.quota.refresh': dashboardTargetSchema,
+  'dashboard.quota.consume_reset_credit': dashboardTargetSchema.safeExtend(resetCreditRequestFields),
   'dashboard.profile_quota': z.object({
     project_id: id,
     agent_profile_id: id,

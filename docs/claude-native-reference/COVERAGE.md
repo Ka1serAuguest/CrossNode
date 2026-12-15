@@ -151,3 +151,7 @@ CLI/SDK 预热按执行端 UID 统一 allow-bypass 声明；root 普通模式可
 ### 首次输入前的初始上下文（2026-11-11）
 
 使用现有公开 `SpareProcess.claim/claimed` 和 `Query.getContextUsage({detail:'summary'})`，没有新增原生 wire 接口。空会话提前绑定实际运行目录，以估算质量展示初始 token 数和原生窗口容量；首轮输入复用同一 Query，仍执行原授权和身份校验。只读 dashboard 不启动进程，配置失效或断线不沿用旧读数。美9区 CLI **2.1.322**／SDK **0.3.312** 的原生、公开 SDK、生产方法和完整 CNS 隔离链路均有证据；没有真实用户消息或模型推理。回归、资源边界和实际加载状态见 [记录](../CLAUDE_INITIAL_CONTEXT_20261111.md)。
+
+## 2026-12-14 补充验证
+
+Claude Code 2.1.340 本机 `--help` 确认 `--autocompact <auto|tokens>` 的数值下限为 100000。CLI 及 SDK 0.3.312 预热路径按帮助探测结果传参。隔离用例覆盖新旧帮助、未设置和阈值边界。未进行线上压缩验收。

@@ -49,6 +49,11 @@ async function fixture(
       const reply=data=>new Response(JSON.stringify({api_version:'1',ok:true,request_id:request.request_id,data}),{headers:{'Content-Type':'application/json'}});
       if(request.method==='system.capabilities')return reply({features:{agent_dashboard:true,dashboard_quota_refresh:true}});
       if(request.method==='dashboard.get')return reply(window.byProfile[request.params.agent_profile_id]??window.snapshot);
+      if(request.method==='dashboard.quota.consume_reset_credit'){
+        window.snapshot.quota.reset_credits={available_count:0};
+        window.snapshot.quota.windows.forEach(item=>item.used_percent=0);
+        return reply({outcome:'reset',quota:window.snapshot.quota});
+      }
       if(request.method!=='dashboard.quota.refresh')throw Error('Unexpected method '+request.method);
       return new Promise((resolve,reject)=>{
         const pending={done:false,ok:data=>{pending.done=true;resolve(reply(data));},fail:()=>{pending.done=true;reject(Error('Synthetic quota read failure'));}};
@@ -894,4 +899,26 @@ test('Antigravity speed stats show recent rolling average while Claude retains t
   // The status bar weights recent calls by tokens (600 tok over 1 s + 2 s), not the latest call's 250.
   assert.equal((await page.locator('.dashboard-usage-speed').innerText()).trim(), '200 tok/s');
   assert.match(await page.locator('.dashboard-speed-value').last().innerText(), /250/, 'the popover still leads with the latest call');
+});
+
+test('Codex banked reset requires confirmation and displays the refreshed quota', async t => {
+  const data = snapshot();
+  data.provider = 'codex';
+  data.quota.provider_label = 'Codex';
+  data.quota.reset_credits = { available_count: 1, credits: [{ id: 'credit', title: 'Full reset' }] };
+  const { page, calls } = await fixture(t, data);
+  await open(page);
+  const row = page.locator('.dashboard-reset-credit');
+  assert.match(await row.innerText(), /×1 · Full reset/);
+  await row.getByText('应用重置卡').click();
+  assert.match(await row.innerText(), /5h 80%.*40%/);
+  await row.getByText('取消', { exact: true }).click();
+  const resets = async () => (await calls()).filter(call => call.method === 'dashboard.quota.consume_reset_credit');
+  assert.equal((await resets()).length, 0);
+  await row.getByText('应用重置卡').click();
+  await row.getByText('确认', { exact: true }).click();
+  await row.getByText('已成功重置 Codex 额度').waitFor();
+  assert.equal((await resets()).length, 1);
+  assert.equal((await resets())[0].params.credit_id, 'credit');
+  assert.equal(await row.locator('button').count(), 0);
 });

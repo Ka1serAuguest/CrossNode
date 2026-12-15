@@ -477,9 +477,9 @@ export function ConversationDetail({
       registerSwarmHost(null);
       return;
     }
-    registerSwarmHost({ projectId: project.id, conversationId, swarmId: swarmHostId, status: swarmHostStatus });
+    registerSwarmHost({ projectId: project.id, conversationId, swarmId: swarmHostId, status: swarmHostStatus, seedSnapshot: swarmStatusSnapshot.data });
     return () => registerSwarmHost(null);
-  }, [registerSwarmHost, project.id, conversationId, swarmHostId, swarmHostStatus]);
+  }, [registerSwarmHost, project.id, conversationId, swarmHostId, swarmHostStatus, swarmStatusSnapshot.data]);
   const swarmInlineStatus = useMemo<{
     tone: 'live' | 'done' | 'attention' | 'paused' | 'muted';
     label: string;

@@ -54,9 +54,13 @@ export async function claudeConfigurationScopeSnapshot(input: RuntimeConfigurati
     for (const name of await fs.readdir(parts)) if (name.endsWith('.json')) files.add(path.join(parts, name));
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const metadata = await configurationMetadata(files);
+  // The native compact window is a launch flag, so a changed threshold needs a cold resume.
+  const compact = input.runtime?.auto_compact;
+  const compactTokens = compact?.mode === 'window' && (compact.window_tokens ?? 0) >= 100000
+    ? compact.window_tokens : undefined;
   const environment = [...(input.runtime?.environment_keys ?? [])].sort().map(key => [key, process.env[key] ?? null]);
   return {
-    stamp: createHash('sha256').update(JSON.stringify({ metadata, environment })).digest('hex'),
+    stamp: createHash('sha256').update(JSON.stringify({ metadata, environment, compactTokens })).digest('hex'),
     hasProjectSettings: metadata.some(item => projectFiles.has(item[0]) && item[1] !== 'missing'),
   };
 }

@@ -182,7 +182,7 @@
         "本机根 --help",
         "https://code.claude.com/docs/en/cli-reference#cli-flags"
       ],
-      "note": "设置自动压缩窗口"
+      "note": "设置自动压缩窗口。2.1.340 本机帮助为 auto 或至少 100000 个 token。Crossnode 仅透传已配置且达到下限的数值。"
     },
     {
       "id": "--ax-screen-reader",

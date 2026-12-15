@@ -71,3 +71,13 @@ test('Claude session modes stay preserved across permission switches and mode pa
   assert.equal(cleared.output_style,'Concise');
   assert.equal(cleared.advisor_model,'off');
 });
+
+test('persistent effort aliases preserve catalog selection and ordering', async () => {
+  const { resolveAntigravityEffortSelection } = await import('../packages/workbench/src/lib-native-controls.ts');
+  const { effortOrderRank } = await import('../packages/workbench/src/lib-effort-order.ts');
+  for (const argument of ['持续', '持久', 'persistent']) {
+    assert.deepEqual(resolveAntigravityEffortSelection(argument, null, null),
+      { ok: true, effort: 'persistent', display: 'persistent' });
+  }
+  assert.equal(effortOrderRank('persistent'), 10);
+});

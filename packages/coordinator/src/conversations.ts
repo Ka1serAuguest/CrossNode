@@ -1083,7 +1083,7 @@ export class Conversations {
       session.result?.error?.code === 'NATIVE_SESSION_MISMATCH'
     )
       return null;
-    const saved = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(session.id);
+    const saved = this.db.prepare('SELECT project_id,node_id,provider,runtime_directory,node_runtime_hash,request_json FROM agent_sessions WHERE id=?').get(session.id);
     if (!saved || typeof saved.runtime_directory !== 'string') return null;
     const branchIds = this.branchStore.ids(conversationId);
     const branchReset = new Set(
@@ -1118,7 +1118,7 @@ export class Conversations {
           if (branchReset.has(id)) return null;
         }
       }
-      const priorRow = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(priorId);
+      const priorRow = this.db.prepare('SELECT project_id,node_id,provider,runtime_directory,node_runtime_hash,request_json FROM agent_sessions WHERE id=?').get(priorId);
       const priorSession = this.session(priorId);
       if (
         !priorRow ||

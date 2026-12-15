@@ -57,7 +57,7 @@ import { buildResumeCompatibility, compareRuntimeCompatibility, explicitDshProvi
 import { readRuntimeResumeEvidence } from './runtime-compatibility-reader.ts';
 import type { AgentRuntimeSnapshot } from './agent-runtime.ts';
 import { normalizeDshEvent, releaseDshLease } from '../../agent-host/src/dsh.ts';
-import { imageLimitsForProvider } from '../../agent-host/src/image-input.ts';
+import { canInlineMedia, type InlineMedia, imageLimitsForProvider } from '../../agent-host/src/image-input.ts';
 import { sanitizeToolEvent } from '../../mcp-bridge/src/content.ts';
 import { Artifacts } from './artifacts.ts';
 import { AssistantOutputStore } from './assistant-output-store.ts';
@@ -379,6 +379,10 @@ export type CheckoutPeer = {
   conversation_title: string | null;
 };
 
+// Shared recovery projections deliberately exclude pinned extension payloads.
+const sessionIdentityColumns = 'id,project_id,node_id,provider,node_runtime_hash,runtime_directory,agent_profile_json,status,native_session_id';
+const sessionRecoveryColumns = sessionIdentityColumns + ',grant_id,request_hash,request_json,result_json,updated_at,created_at,node_snapshot_json,last_activity_at,inference_options_json';
+
 export class Sessions {
   checkoutLeases?: CheckoutLeases;
   conversationTitle?: (conversationId: string) => string | null;
@@ -665,7 +669,7 @@ export class Sessions {
   }
 
   private durableBinding(record:SessionDurableTurn){
-    const row=this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(record.session_id);
+    const row=this.db.prepare(`SELECT ${sessionRecoveryColumns} FROM agent_sessions WHERE id=?`).get(record.session_id);
     if(!row||row.node_id==='local'||row.node_id!==record.node_id||row.project_id!==record.project_id||
        row.node_runtime_hash!==record.node_runtime_hash||row.runtime_directory!==record.runtime_directory)
       fail('SCOPE_DENIED','Durable runtime does not belong to this accepted turn.');
@@ -1261,7 +1265,7 @@ export class Sessions {
       if(registered?.record_json!==canonical(record))fail('VERSION_CONFLICT','Durable runtime identity changed.');
       reconcileControl?.();
       if(frame.id!==record.session_id)return;
-      const row=this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(record.session_id)!;
+      const row=this.db.prepare('SELECT provider,request_json,native_session_id,status,result_json FROM agent_sessions WHERE id=?').get(record.session_id)!;
       if(frame.type==='crossnode.runtime.event'&&frame.event&&typeof frame.event==='object'){
         const native=frame.event;
         if(row.provider==='codex'&&native.method==='turn/completed'){
@@ -1450,10 +1454,10 @@ export class Sessions {
   }
 
   private compactJobBinding(sessionId:string) {
-    const row=this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(sessionId);
+    const row=this.db.prepare(`SELECT ${sessionRecoveryColumns} FROM agent_sessions WHERE id=?`).get(sessionId);
     if(!row||row.provider!=='claude'||row.node_id==='local')fail('SCOPE_DENIED','Compact job needs its owned remote Claude session.');
     const request=JSON.parse(String(row.request_json));
-    const parent=request.resume_from?this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(request.resume_from):undefined;
+    const parent=request.resume_from?this.db.prepare(`SELECT ${sessionIdentityColumns} FROM agent_sessions WHERE id=?`).get(request.resume_from):undefined;
     if(request.control!=='compact'||request.fork_from||!parent||!parent.native_session_id||
        parent.project_id!==row.project_id||parent.provider!==row.provider||parent.node_id!==row.node_id||
        parent.node_runtime_hash!==row.node_runtime_hash||
@@ -1548,6 +1552,7 @@ export class Sessions {
       const changed=this.db.prepare("UPDATE agent_sessions SET status='succeeded',native_session_id=?,result_json=?,updated_at=? WHERE id=? AND status=? AND updated_at=? AND result_json IS ?")
         .run(receipt.native_session_id,JSON.stringify(result),now,sessionId,row.status as string,row.updated_at as string,row.result_json as string|null);
       if(Number(changed.changes)!==1)fail('VERSION_CONFLICT','Compact status changed during reconciliation.');
+      this.extensions?.compactTerminalSession(sessionId);
       const emit=(kind:string,payload:unknown)=>{
         this.db.prepare('INSERT INTO session_events(session_id,kind,payload_json,created_at) VALUES(?,?,?,?)').run(sessionId,kind,JSON.stringify(payload),now);
         notifications.push({kind,payload});
@@ -1677,13 +1682,22 @@ export class Sessions {
   get(id: string) {
     const row = this.db
       .prepare(
-        'SELECT id,project_id,node_id,grant_id,provider,status,native_session_id,result_json,created_at,updated_at,node_snapshot_json,agent_profile_json,extension_snapshot_json,extension_changes_json,request_json,last_activity_at FROM agent_sessions WHERE id=?',
+        `SELECT id,project_id,node_id,grant_id,provider,status,native_session_id,result_json,created_at,updated_at,
+          node_snapshot_json,agent_profile_json,request_json,last_activity_at
+          ${this.extensions ? `,extension_snapshot_json,extension_changes_json,
+            CASE WHEN extension_snapshot_json IS NOT NULL THEN
+              json_extract(extension_snapshot_json,'$.storage') IS NULL
+              OR octet_length(extension_catalog_json) > 256 END AS legacy_extensions` : ''}
+          FROM agent_sessions WHERE id=?`,
       )
       .get(id);
     if (!row) fail('NOT_FOUND', 'Session not found.');
     const request = JSON.parse(String(row.request_json)) as Partial<SessionInput>;
     const live = this.live.get(id);
     const rawStatus = String(row.status);
+    // Upgrade pre-reference history lazily when inspected, without a startup table scan.
+    if (!live && row.legacy_extensions)
+      this.extensions?.compactTerminalSession(id);
     let status = rawStatus;
     // Older Claude runtimes returned a successful compact result without the
     // separate compact_boundary event. Those turns were persisted as
@@ -1838,7 +1852,7 @@ export class Sessions {
   }
   /** Cheap display eligibility. Reads neither processes nor provider files. */
   recoveryEligibility(id: string): { available: boolean; reason?: string } {
-    const row = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(id);
+    const row = this.db.prepare(`SELECT ${sessionIdentityColumns},request_json,result_json FROM agent_sessions WHERE id=?`).get(id);
     if (!row || row.status !== 'unknown') return { available: false, reason: 'session_not_unknown' };
     const result = row.result_json ? JSON.parse(String(row.result_json)) : {};
     const restarted = result.interrupted_by_restart === true ||
@@ -1868,7 +1882,7 @@ export class Sessions {
       const request = JSON.parse(String(row.request_json));
       if (request.control !== 'compact' || typeof request.resume_from !== 'string' || request.fork_from)
         return null;
-      const parent = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(request.resume_from);
+      const parent = this.db.prepare(`SELECT ${sessionIdentityColumns} FROM agent_sessions WHERE id=?`).get(request.resume_from);
       if (!parent?.native_session_id || !parent.runtime_directory ||
           !['succeeded', 'failed', 'cancelled'].includes(String(parent.status)) ||
           this.live.has(String(parent.id)) || parent.project_id !== row.project_id ||
@@ -1945,7 +1959,7 @@ export class Sessions {
   }
 
   private recoveryFacts(id: string, host: Host) {
-    const row = this.db.prepare('SELECT * FROM agent_sessions WHERE id=?').get(id);
+    const row = this.db.prepare(`SELECT ${sessionRecoveryColumns} FROM agent_sessions WHERE id=?`).get(id);
     if (!row || row.project_id !== host.config.workspace.id) fail('SCOPE_DENIED', '恢复会话不属于当前项目。');
     const operations = host.store.db.prepare(`SELECT o.id,o.tool,o.status,
       EXISTS(SELECT 1 FROM reconciliations r WHERE r.operation_id=o.id) reconciled
@@ -2008,6 +2022,7 @@ export class Sessions {
     this.db.prepare('UPDATE agent_sessions SET status=?,result_json=?,updated_at=?,native_session_id=COALESCE(native_session_id,?) WHERE id=? AND status=?').run(
       'failed', JSON.stringify({ ...original, error, interruption_recovery: recovery }), now,
       retained?.native_session_id ?? null, prepared.session_id, 'unknown');
+    this.extensions?.compactTerminalSession(prepared.session_id);
     this.db.prepare('INSERT INTO session_events(session_id,kind,payload_json,created_at) VALUES(?,?,?,?)').run(
       prepared.session_id, 'session.interruption_recovered', JSON.stringify({ ...prepared.recovery,
         recovered_at: now, stopped_reason: prepared.stopped_reason, original_error_code: original?.error?.code ?? null,
@@ -2155,7 +2170,10 @@ export class Sessions {
       .run(status, JSON.stringify(result), new Date().toISOString(), id);
     if(['succeeded','failed','cancelled'].includes(status))this.db.prepare("UPDATE session_durable_turns SET state='settled',updated_at=? WHERE session_id=?").run(new Date().toISOString(),id);
     else if(status==='unknown')this.db.prepare("UPDATE session_durable_turns SET state='interrupted',updated_at=? WHERE session_id=? AND state IN ('pending','cancel_requested')").run(new Date().toISOString(),id);
-    if (['succeeded', 'failed', 'cancelled', 'unknown'].includes(status)) void this.onSessionClosed?.(id);
+    if (['succeeded', 'failed', 'cancelled', 'unknown'].includes(status)) {
+      this.extensions?.compactTerminalSession(id);
+      void this.onSessionClosed?.(id);
+    }
     this.event(id, 'session.' + status, result);
     if(['succeeded','failed','cancelled'].includes(status)&&!this.durableNotifications){
       this.recoveredActivities.delete(id);this.durableConnections.delete(id);
@@ -3627,6 +3645,8 @@ export class Sessions {
         (args.attachments ?? []).map((item) => artifacts.get(item.artifact_id, args.project_id)),
         imageLimits,
       );
+      const media: InlineMedia[] = [];
+      let mediaBytes = 0;
       const images = [];
       for (const file of attached) {
         if (nativeSessionImage(file, imageLimits))
@@ -3650,6 +3670,11 @@ export class Sessions {
             }
           }
           await artifacts.openVerifiedFile(host, file.id); // Recheck immutable bytes before exporting a reference.
+          if (args.provider === 'antigravity' && file.mime_type && canInlineMedia(file.mime_type, file.bytes, mediaBytes)) {
+            const data = await artifacts.read(host, file.id, 0, file.bytes);
+            media.push({ id: file.id, mime_type: file.mime_type, bytes: file.bytes, data: data.content });
+            mediaBytes += file.bytes;
+          }
         }
       }
       validateSessionAttachments(attached, imageLimits);
@@ -3835,6 +3860,7 @@ export class Sessions {
             (extensionSnapshot ? this.extensions!.prompt(extensionSnapshot, extensionChanges) : '') +
             memoryContext,
           images,
+          media,
           resume,
           fork,
           ...(knownSubagents?.length ? { knownSubagents } : {}),

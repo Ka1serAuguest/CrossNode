@@ -2,6 +2,11 @@
   "snapshot_date": "2026-11-10",
   "scope": "Documented reference tables + headless fields + ACP flags + native Windows 1.3.2 help; no model/API acceptance",
   "native_version": "1.3.2",
+  "acp_initialize_observation": {
+    "version": "1.5.30",
+    "promptCapabilities": { "image": true, "audio": true, "embeddedContext": true },
+    "model_called": false
+  },
   "items": [
     {
       "id": "slash:/add-dir",

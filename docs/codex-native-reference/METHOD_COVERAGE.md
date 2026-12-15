@@ -17,8 +17,8 @@
 | ClientRequest | `account/login/cancel` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |
 | ClientRequest | `account/login/start` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |
 | ClientRequest | `account/logout` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |
-| ClientRequest | `account/rateLimitResetCredit/consume` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |
-| ClientRequest | `account/rateLimits/read` | 默认导出 | authentication_account | implemented_needs_current_validation | [dashboard-codex.ts:300](../../packages/agent-host/src/dashboard-codex.ts#L300)、[quota-native.ts:233](../../packages/agent-host/src/quota-native.ts#L233) |
+| ClientRequest | `account/rateLimitResetCredit/consume` | 默认导出 | authentication_account | implemented_needs_current_validation | [quota-native.ts:224](../../packages/agent-host/src/quota-native.ts#L224) |
+| ClientRequest | `account/rateLimits/read` | 默认导出 | authentication_account | implemented_needs_current_validation | [dashboard-codex.ts:300](../../packages/agent-host/src/dashboard-codex.ts#L300)、[quota-native.ts:294](../../packages/agent-host/src/quota-native.ts#L294) |
 | ClientRequest | `account/read` | 默认导出 | authentication_account | implemented_needs_current_validation | [codex-account.ts:70](../../packages/agent-host/src/codex-account.ts#L70)、[dashboard-codex.ts:282](../../packages/agent-host/src/dashboard-codex.ts#L282) |
 | ClientRequest | `account/sendAddCreditsNudgeEmail` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |
 | ClientRequest | `account/usage/read` | 默认导出 | authentication_account | not_integrated | 无精确字面量引用 |

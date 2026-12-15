@@ -212,3 +212,24 @@ test('references reuse immutable revisions and catalogs, preserve old JSON, and 
   assert.throws(() => managed.sessionSnapshot('turn'), { code: 'INVALID_EXTENSION_SNAPSHOT' });
   assert.throws(() => managed.sessionCatalog('turn'), { code: 'INVALID_EXTENSION_SNAPSHOT' });
 });
+
+test('terminal legacy rows share pinned definitions without changing inspection or resume', t => {
+  const { managed, registry, db, addMcp, save } = setup(t);
+  addMcp(4096);
+  const snapshot = save();
+  const catalog = managed.sessionCatalog('turn');
+  db.prepare('UPDATE agent_sessions SET extension_snapshot_json=?, extension_catalog_json=?')
+    .run(JSON.stringify(snapshot), JSON.stringify(catalog));
+  const row = () => db.prepare('SELECT extension_snapshot_json, extension_catalog_json FROM agent_sessions').get()!;
+  managed.compactTerminalSession('turn');
+  assert.equal(row().extension_catalog_json, JSON.stringify(catalog));
+  db.exec("UPDATE agent_sessions SET status='succeeded'");
+  managed.compactTerminalSession('turn');
+  assert.ok(String(row().extension_catalog_json).length < JSON.stringify(catalog).length);
+  assert.deepEqual(registry.readSnapshot(String(row().extension_snapshot_json)), snapshot);
+  assert.deepEqual(managed.sessionSnapshot('turn'), snapshot);
+  assert.deepEqual(managed.sessionCatalog('turn'), catalog);
+  const resumed = managed.resumeSnapshot({ ...context, session_id: 'next' }, 'turn', { error: new Error('resolve') });
+  assert.deepEqual(resumed.snapshot.extensions, snapshot.extensions);
+  assert.deepEqual(resumed.changes, { added: [], updated: [], removed: [], skipped: [] });
+});

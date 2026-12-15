@@ -1,4 +1,5 @@
 {
+  "supplemental_checks": { "2026-12-14": "Claude Code 2.1.340 本机 `--help` 确认 `--autocompact <auto|tokens>` 的数值下限为 100000。CLI 及 SDK 0.3.312 预热路径按帮助探测结果传参。隔离用例覆盖新旧帮助、未设置和阈值边界。未进行线上压缩验收。" },
   "checked_at": "2026-11-10T07:28:20.522Z",
   "scope": "fixed official snapshots and installed declaration/help inventories",
   "passed": true,

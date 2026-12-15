@@ -718,16 +718,20 @@
       "category": "authentication_account",
       "review_decision": {
         "priority": "P1",
-        "product_relation": "账号诊断/额度为现有能力；账号管理为可选表面",
-        "decision": "account/read/rateLimits与外部token刷新核对生命周期；登录切换、Bedrock/GCP配置、消费重置额度及发邮件属于显式用户账号动作，复盘记录但本目标不自动执行或顺带新增产品按钮。",
-        "pending": "账号metadata复用、声明能力与token刷新职责核实；非账号动作不触发认证变更"
+        "product_relation": "Codex 额度",
+        "decision": "仅在用户确认后核销，按次生成幂等键。",
+        "pending": "真实账号验收与远程核销"
       },
-      "status": "not_integrated",
-      "disposition": "optional_product_surface",
-      "reason": "已列入复盘；对应Codex独立管理/产品表面，未发现当前Crossnode显式调用。先判定是否能改进已有能力，不为清单强加新产品功能。",
-      "source_references": [],
-      "test_references": [],
-      "verification": "static_inventory_only"
+      "status": "implemented_needs_current_validation",
+      "disposition": "review_existing_contract",
+      "reason": "0.177.1 生成合同与隔离 App Server 脚本核对通过，未核销真实额度。",
+      "source_references": [
+        { "file": "packages/agent-host/src/quota-native.ts", "line": 224 }
+      ],
+      "test_references": [
+        { "file": "tests/codex-banked-reset.test.ts", "line": 31 }
+      ],
+      "verification": "isolated_protocol_test"
     },
     {
       "id": "ClientRequest:account/rateLimits/read",
@@ -764,7 +768,7 @@
         },
         {
           "file": "packages/agent-host/src/quota-native.ts",
-          "line": 233
+          "line": 294
         }
       ],
       "test_references": [

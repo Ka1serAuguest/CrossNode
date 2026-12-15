@@ -104,3 +104,13 @@ test('legacy configuration evidence falls back without waiting for another unsup
  const f=await fixture(t,'legacy-config');assert.equal(await f.runtime.readConfigurationState(AbortSignal.timeout(1000)),undefined);
  assert.equal((await f.calls()).filter(c=>c.method==='configRequirements/read').length,0);assert.equal(f.runtime.alive,true);
 });
+
+test('persistent effort survives boot, live settings and turn submission', async t => {
+  const f = await fixture(t, '', { reasoningEffort: 'persistent' });
+  assert.equal(await f.runtime.configureTurn({ model: 'other-model', reasoningEffort: 'persistent' }, AbortSignal.timeout(3000)), true);
+  await f.runtime.prompt(prompt());
+  const calls = await f.calls();
+  assert.equal(calls.find(call => call.method === 'thread/start').params.config.model_reasoning_effort, 'persistent');
+  for (const method of ['thread/settings/update', 'turn/start'])
+    assert.equal(calls.find(call => call.method === method).params.collaborationMode.settings.reasoning_effort, 'persistent');
+});

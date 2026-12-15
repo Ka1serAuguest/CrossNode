@@ -216,7 +216,7 @@ const IDEMPOTENT_READ_EXACT = new Set<Procedure>([
 export function isIdempotentReadMethod(method: Procedure): boolean {
   if (IDEMPOTENT_READ_EXACT.has(method)) return true;
   if (
-    method.startsWith('dashboard.') ||
+    (method.startsWith('dashboard.') && method !== 'dashboard.quota.consume_reset_credit') ||
     method.startsWith('usage.') ||
     method.startsWith('history.')
   ) {

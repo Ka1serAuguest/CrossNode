@@ -33,7 +33,7 @@ if(grouped && scenario!=='select-missing')
 const rl=createInterface({input:process.stdin});
 rl.on('close',()=>{if(scenario==='degraded-network-buffered'){const logDir=process.env.ACP_LOG_DIR;if(logDir){fs.mkdirSync(logDir,{recursive:true});fs.writeFileSync(logDir+'/acp-server-test-'+process.pid+'.log','E1122 23:57:23.535 264 errorreport.go:282] Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF\\n');}}});
 rl.on('line',line=>{let f=JSON.parse(line);fs.appendFileSync(process.env.ACP_LOG,JSON.stringify(f)+'\\n');
-if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:scenario==='bad-version'?2:1,agentInfo:{name:scenario==='other-agent'?'Different ACP Agent':'Antigravity ACP Server',version:process.env.ACP_VERSION??(scenario==='unverified-version'?'1.3.2':scenario==='legacy-version'?'1.4.12':scenario==='future-version'?'1.6.0':'1.5.4')},agentCapabilities:{loadSession:scenario!=='no-load',sessionCapabilities:scenario.startsWith('fast-resume')?{resume:{}}:{},promptCapabilities:{image:scenario!=='no-image'}}}});return;}
+if(f.method==='initialize'){send({id:f.id,result:{protocolVersion:scenario==='bad-version'?2:1,agentInfo:{name:scenario==='other-agent'?'Different ACP Agent':'Antigravity ACP Server',version:process.env.ACP_VERSION??(scenario==='unverified-version'?'1.3.2':scenario==='legacy-version'?'1.4.12':scenario==='future-version'?'1.6.0':'1.5.4')},agentCapabilities:{loadSession:scenario!=='no-load',sessionCapabilities:scenario.startsWith('fast-resume')?{resume:{}}:{},promptCapabilities:{image:scenario!=='no-image',...(scenario==='media'?{audio:true,embeddedContext:true}:{})}}}});return;}
 if(f.method==='session/resume'&&scenario==='fast-resume-unavailable'){send({id:f.id,error:{code:-32601,message:'method not found'}});return;}
 if(f.method==='session/resume'&&scenario==='fast-resume-rejected'){send({id:f.id,error:{code:-32602,message:'invalid'}});return;}
 if(f.method==='session/new'||f.method==='session/load'||f.method==='session/resume'){
@@ -1130,4 +1130,18 @@ test('createAntigravityRuntime forwards webSearch to PreToolUse hook (disabled b
   await fLive.create();
   assert.equal(probeHook(fLive.directory, 'search_web').decision, 'allow');
   assert.equal(probeHook(fLive.directory, 'run_command').decision, 'deny');
+});
+
+for (const scenario of ['media', 'normal']) test('ACP media keeps the same artifact fallback: ' + scenario, async t => {
+  const f = await fixture(t, scenario, {}, { ACP_VERSION: '1.5.30' });
+  const runtime = await f.create();
+  const prompt = '<crossnode_message_attachments>fixture</crossnode_message_attachments>';
+  const media = ['audio/wav', 'application/pdf', 'video/mp4'].map((mime_type, i) => ({
+    id: String(i), bytes: 3, data: 'YWJj', mime_type,
+  }));
+  await runtime.prompt({ ...input(), prompt, media });
+  const blocks = (await f.wire()).find(frame => frame.method === 'session/prompt')?.params.prompt;
+  assert.equal(blocks[0].text, prompt);
+  assert.deepEqual(blocks.slice(1).map((block: {type: string}) => block.type),
+    scenario === 'media' ? ['audio', 'resource', 'resource'] : []);
 });

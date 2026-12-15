@@ -1,5 +1,5 @@
 import { t as tr, useLocale, getLocale } from './lib-i18n.ts';
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Activity, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { forgetIntent, intents, mutate, newId, read, toApiError, type Data, type Intent } from './lib-api.ts';
 import { createStore, useStore, dockToolOpenStore, consumeDockToolOpen } from './lib-store.ts';
@@ -67,7 +67,14 @@ import type { SideQuestionHostConfig, SideQuestionOpenRequest } from './ui-side-
 const SwarmPane = lazyView(async () => ({ default: (await import('./ui-swarm-pane.tsx')).SwarmPane }));
 import type { SwarmHostConfig } from './ui-swarm-pane.tsx';
 /** The conversation's Swarm, as registered by the chat; `status` drives the strip badge. */
-export type SwarmDockHost = SwarmHostConfig & { status: string };
+export type SwarmDockHost = SwarmHostConfig & { status: string; seedSnapshot?: import('./lib-swarm.ts').SwarmSnapshot };
+
+// Activity retains state and DOM while disconnecting effects (polls, subscriptions and timers).
+function VisitedPane({ visible, children }: { visible: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(visible);
+  useEffect(() => { if (visible) setVisited(true); }, [visible]);
+  return visible || visited ? <Activity mode={visible ? 'visible' : 'hidden'}>{children}</Activity> : null;
+}
 import { OverviewPane, type OverviewHostConfig } from './ui-overview-pane.tsx';
 import type { OverviewFocusRequest } from './ui-overview-context.tsx';
 import { TitlebarToolsPortal, useTitlebarSlots } from './ui-titlebar.tsx';
@@ -346,6 +353,7 @@ export function TaskBrowserWorkspace({
   const hostedInTitlebar = Boolean(titlebarSlots?.toolsEl) && !viewer;
   const preferenceKey = 'crossnode.task-browser.v1.' + projectId + '.' + target.kind + '.' + target.id;
   const targetKind=target.kind,targetId=target.id;
+  const paneScope = JSON.stringify([projectId, targetKind, targetId]);
   const currentScope=useRef(preferenceKey);currentScope.current=preferenceKey;
   const closeStates=useStore(browserCloses),savedIntents=useStore(intents);
   const [closeFailures,setCloseFailures]=useState<Record<string,BrowserClose>>({});
@@ -475,7 +483,7 @@ export function TaskBrowserWorkspace({
     setSwarmHost((previous) => {
       if (!config) return previous ? null : previous;
       if (previous && previous.projectId === config.projectId && previous.conversationId === config.conversationId &&
-        previous.swarmId === config.swarmId && previous.status === config.status) return previous;
+        previous.swarmId === config.swarmId && previous.status === config.status && previous.seedSnapshot === config.seedSnapshot) return previous;
       return config;
     });
   }, []);
@@ -2165,20 +2173,22 @@ export function TaskBrowserWorkspace({
               </Button>
             </div>
           ) : null}
-          {tool === 'overview' && canShowOverview ? (
-            <OverviewPane
-              host={overviewHost}
-              subagents={subagentHost}
-              projectId={projectId}
-              workspaceId={overviewHost?.workspaceId ?? workspaceId ?? null}
-              changesRequest={defaultChangesScope}
-              hideHeader
-              focusRequest={overviewFocus}
-              onOpenChanges={openChanges}
-              onOpenFiles={() => selectTool('files')}
-              onOpenFile={openFile}
-              onOpenExternal={(action) => void openExternal({ path: '.' }, action)}
-            />
+          {canShowOverview ? (
+            <VisitedPane key={'overview' + paneScope} visible={active && open && tool === 'overview'}>
+              <OverviewPane
+                host={overviewHost}
+                subagents={subagentHost}
+                projectId={projectId}
+                workspaceId={overviewHost?.workspaceId ?? workspaceId ?? null}
+                changesRequest={defaultChangesScope}
+                hideHeader
+                focusRequest={overviewFocus}
+                onOpenChanges={openChanges}
+                onOpenFiles={() => selectTool('files')}
+                onOpenFile={openFile}
+                onOpenExternal={(action) => void openExternal({ path: '.' }, action)}
+              />
+            </VisitedPane>
           ) : null}
           {sideQuestionHost && (sideQuestionVisited || tool === 'side_questions') ? (
             <div style={{ display: tool === 'side_questions' ? 'contents' : 'none' }}>
@@ -2192,10 +2202,11 @@ export function TaskBrowserWorkspace({
               />
             </div>
           ) : null}
-          {tool === 'swarm' ? (
-            swarmHost ? (
-              <SwarmPane key={swarmHost.swarmId} host={{ projectId: swarmHost.projectId, conversationId: swarmHost.conversationId, swarmId: swarmHost.swarmId }} />
-            ) : (
+          {swarmHost && swarmHost.projectId === projectId && swarmHost.conversationId === targetId ? (
+            <VisitedPane key={'swarm' + paneScope + swarmHost.swarmId} visible={active && open && tool === 'swarm'}>
+              <SwarmPane host={swarmHost} seedSnapshot={swarmHost.seedSnapshot} />
+            </VisitedPane>
+          ) : tool === 'swarm' ? (
               <div
                 className="swarm-pane"
                 data-swarm-loading="true"
@@ -2203,22 +2214,23 @@ export function TaskBrowserWorkspace({
               >
                 <Loading label={tr('读取协作编队', 'Loading swarm')} />
               </div>
-            )
           ) : null}
           {terminalVisited?<TerminalPane base={base} active={active && open && tool==='terminal'} focusRequest={terminalFocus} onPreview={tab=>{
             setList(previous=>previous?{...previous,tabs:[tab,...previous.tabs.filter(item=>item.browser_id!==tab.browser_id)]}:previous);
             setSelected(tab.browser_id);setAdding(false);selectTool('browser',false);void reload();
           }}/>:null}
-          {tool==='changes' && activeChangesRequest ? (
-            <ConversationChangesPane
-              request={activeChangesRequest}
-              focusNonce={changesState?.nonce ?? 0}
-              conversationScope={defaultChangesScope ?? undefined}
-              onSwitchScope={(nextRequest) => {
-                setChangesState({ request: nextRequest, nonce: Date.now() });
-              }}
-              onOpenFile={openFile}
-            />
+          {activeChangesRequest ? (
+            <VisitedPane key={'changes' + paneScope} visible={active && open && tool === 'changes'}>
+              <ConversationChangesPane
+                request={activeChangesRequest}
+                focusNonce={changesState?.nonce ?? 0}
+                conversationScope={defaultChangesScope ?? undefined}
+                onSwitchScope={(nextRequest) => {
+                  setChangesState({ request: nextRequest, nonce: Date.now() });
+                }}
+                onOpenFile={openFile}
+              />
+            </VisitedPane>
           ) : null}
           {tool==='files'?<>
             {viewer ? fileTabStrip : null}

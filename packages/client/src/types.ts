@@ -239,6 +239,7 @@ type KnownResults = {
   'terminals.close': Awaited<ReturnType<Terminals['close']>>;
   'terminals.preview': Awaited<ReturnType<Backend['terminalPreviews']['open']>>;
   'dashboard.get': import('../../contracts/src/dashboard.ts').DashboardSnapshot;
+  'dashboard.quota.consume_reset_credit': import('../../contracts/src/dashboard.ts').ResetCreditResponse,
   'dashboard.quota.refresh': import('../../contracts/src/dashboard.ts').DashboardSnapshot;
   'dashboard.profile_quota': import('../../contracts/src/dashboard.ts').DashboardSnapshot;
   'dashboard.events': ReturnType<Backend['dashboard']['events']>;

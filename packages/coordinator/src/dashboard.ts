@@ -1,3 +1,4 @@
+import { catalogProfileRuntimeFields } from '../../agent-host/src/runtime-settings.ts';
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { z } from 'zod';
@@ -252,8 +253,7 @@ export class Dashboard {
       const frozen = parseJsonRecord(row?.agent_profile_json);
       if (frozen && (input.session_id || active.has(String(row?.status)))) {
         const request = parseJsonRecord(row?.request_json) ?? {};
-        const { swarm: _swarm, ...runtime } =
-          frozen.runtime && typeof frozen.runtime === 'object' ? frozen.runtime : {};
+        const runtime = catalogProfileRuntimeFields(frozen.runtime);
         target = {
           id: profile.id,
           name: profile.name,
