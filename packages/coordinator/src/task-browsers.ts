@@ -1661,8 +1661,12 @@ export class TaskBrowsers {
     const list = this.list(host, target);
     const webAllowed = this.allowedWeb(host, grant, target);
     const accessible = list.tabs.filter((tab) => this.canAccess(host, grant, tab.browser_id));
-    const open = accessible.filter((tab) => tab.status !== 'closed');
-    const closed = accessible.filter((tab) => tab.status === 'closed');
+    const isOpenTab = (tab: (typeof accessible)[number]) =>
+      (tab.active || tab.status === 'creating') &&
+      tab.status !== 'closed' &&
+      tab.status !== 'closed_after_restart';
+    const open = accessible.filter(isOpenTab);
+    const closed = accessible.filter((tab) => !isOpenTab(tab));
     const webAiHubRecipes = webAllowed
       ? listWebAiRecipes(this.db, host.config.workspace.id, host.files?.root).map(
           ({ builtin: _b, has_override: _h, updated_at: _u, ...recipe }) => recipe,

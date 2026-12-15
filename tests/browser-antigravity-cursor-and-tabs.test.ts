@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { EmbeddedBrowsers } from '../packages/coordinator/src/browser-embedded.ts';
+import { NativeComDriver } from '../packages/coordinator/src/browser-native-com.ts';
+import { TaskBrowsers } from '../packages/coordinator/src/task-browsers.ts';
+
+test('EmbeddedBrowsers.isNativeComAvailable retries transient cold-start health failures', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'crossnode-native-health-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  let attempts = 0;
+  const token = 't'.repeat(48);
+  const server = createServer((req, res) => {
+    attempts++;
+    assert.equal(req.url, '/v1/health');
+    assert.equal(req.headers.authorization, 'Bearer ' + token);
+    if (attempts === 1) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== 'string');
+  await writeFile(
+    path.join(root, '.native-com-bridge.json'),
+    JSON.stringify({ port: addr.port, token }),
+    'utf8',
+  );
+  const prevRoot = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+  process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = root;
+  t.after(() => {
+    if (prevRoot === undefined) delete process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
+    else process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT = prevRoot;
+  });
+  const embedded = new EmbeddedBrowsers();
+  const available = await embedded.isNativeComAvailable();
+  assert.equal(available, true);
+  assert.equal(attempts, 2);
+});
+
+test('NativeComDriver re-injects thinking cursor on redirect and load completion and stops keepalive on close', async () => {
+  const driver = new NativeComDriver({
+    browserId: 'tab-cursor',
+    projectId: 'proj-1',
+    origin: 'https://gemini.google.com',
+    nativeUrl: 'http://127.0.0.1:1234',
+    token: 't'.repeat(32),
+    width: 1280,
+    height: 800,
+  });
+  const scripts: string[] = [];
+  driver.evalRaw = async <T>(script: string) => {
+    scripts.push(script);
+    return { glideMs: 0 } as T;
+  };
+  (driver as unknown as { postBridge: () => Promise<unknown> }).postBridge = async () => ({ ok: true });
+  driver.observe({ session_id: 'sess-1', label: 'Gemini' });
+  await driver.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
+  const initialCount = scripts.length;
+  assert.ok(initialCount >= 1);
+  // Simulate redirect from / to /app while loading
+  (driver as unknown as { applyBridgeState: (s: Record<string, unknown>) => void }).applyBridgeState({
+    url: 'https://gemini.google.com/app',
+    loading: true,
+    document_id: 2,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(scripts.length > initialCount, 'expected cursor re-injection on redirect');
+  const afterRedirectCount = scripts.length;
+  // Simulate loading completing (true -> false)
+  (driver as unknown as { applyBridgeState: (s: Record<string, unknown>) => void }).applyBridgeState({
+    loading: false,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(scripts.length > afterRedirectCount, 'expected cursor re-injection after load finishes');
+  assert.ok(scripts.at(-1)?.includes('思考中'));
+  await driver.close();
+  assert.equal((driver as unknown as { cursorKeepaliveTimer?: unknown }).cursorKeepaliveTimer, undefined);
+});
+
+test('TaskBrowsers.agentList folds closed_after_restart and inactive tabs into closed_tabs_count', () => {
+  const fake = Object.create(TaskBrowsers.prototype) as TaskBrowsers;
+  const sampleTabs = [
+    { browser_id: 'b-active', active: true, status: 'open', source: 'web' },
+    { browser_id: 'b-creating', active: false, status: 'creating', source: 'web' },
+    { browser_id: 'b-restart', active: false, status: 'closed_after_restart', source: 'web' },
+    { browser_id: 'b-failed', active: false, status: 'failed', source: 'web' },
+    { browser_id: 'b-closed', active: false, status: 'closed', source: 'web' },
+  ];
+  Object.assign(fake as unknown as Record<string, unknown>, {
+    targetForGrant: () => ({ kind: 'conversation' as const, id: 'c1' }),
+    settings: () => ({ enabled: true, autoOpen: true, webEnabled: false, somAnnotateDefault: false }),
+    list: () => ({
+      auto_open: true,
+      web_enabled: false,
+      som_annotate_default: false,
+      tabs: sampleTabs,
+      services: [],
+    }),
+    allowedWeb: () => false,
+    canAccess: () => true,
+    allowedService: () => true,
+  });
+  const host = { config: { workspace: { id: 'p1' }, node_id: 'local' } } as unknown as Parameters<TaskBrowsers['agentList']>[0];
+  const grant = { modes: ['read', 'execute'] } as unknown as Parameters<TaskBrowsers['agentList']>[1];
+
+  const compact = fake.agentList(host, grant, { include_closed: false });
+  assert.deepEqual(compact.tabs.map((tab) => tab.browser_id), ['b-active', 'b-creating']);
+  assert.equal(compact.closed_tabs_count, 3);
+
+  const full = fake.agentList(host, grant, { include_closed: true });
+  assert.equal(full.tabs.length, 5);
+  assert.equal(full.closed_tabs_count, 3);
+});

@@ -829,10 +829,10 @@ export class BrowserLive {
     this.onNavigationHook?.();
     void this.showVisualCursor({ mode: 'reading', label: '正在打开网页…' });
     if (hadPendingConfirmation) this.emitState();
-    this.loaded();
+    this.finishLoading(false);
     this.requestFrame(true);
   };
-  private loaded = () => {
+  private finishLoading(reinjectCursor: boolean) {
     if (this.loading && !this.stoppedNavigationIds.has(this.navigationId)) {
       this.loading = false;
       if (this.loadPhase !== 'error') this.loadPhase = 'idle';
@@ -840,6 +840,18 @@ export class BrowserLive {
     this.requestFrame(true);
     void this.refreshTitle();
     void this.refreshNavigationHistory().finally(() => this.emitState());
+    if (
+      reinjectCursor &&
+      !this.closed &&
+      this.mode === 'agent' &&
+      this.agentId &&
+      this.screenshotHiding === 0
+    ) {
+      void this.showVisualCursor({ mode: 'thinking', label: this.agentLabel + ' 思考中…' });
+    }
+  }
+  private loaded = () => {
+    this.finishLoading(true);
   };
   private requestFailed = (request: { isNavigationRequest?: () => boolean; frame?: () => unknown; failure?: () => { errorText?: string } | null; url?: () => string }) => {
     if (this.closed || !this.isRealPage()) return;
@@ -1324,11 +1336,15 @@ export class BrowserLive {
     await this.showVisualCursor({ mode: 'attention', label });
   }
 
+  private screenshotHiding = 0;
+
   async hideVisualCursorForScreenshot() {
+    this.screenshotHiding++;
     await this.visualScript(buildVisualCursorHideForScreenshotScript());
   }
 
   async restoreVisualCursorAfterScreenshot() {
+    this.screenshotHiding = Math.max(0, this.screenshotHiding - 1);
     await this.visualScript(buildVisualCursorRestoreAfterScreenshotScript());
   }
 

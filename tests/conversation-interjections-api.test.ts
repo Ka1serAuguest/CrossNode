@@ -281,13 +281,15 @@ test(
     assert.notEqual(delivered.delivered_session_id, sent.turn.id);
     assert.equal((await f.done(delivered.delivered_session_id)).status, 'succeeded');
     assert.deepEqual(
-      (await f.history()).filter((row) => row.method === 'claude/prompt').map((row) => row.userPrompt),
+      (await f.history())
+        .filter((row) => row.method === 'claude/prompt')
+        .map((row) => String(row.userPrompt ?? '').split('\n\n[Crossnode progress guidance]')[0]),
       ['wait for release', 'next turn'],
     );
     const stopped = await f.send('stopped-turn', 'wait until stopped');
     await f.wait(
       () => f.history(),
-      (rows) => rows.some((row) => row.userPrompt === 'wait until stopped'),
+      (rows) => rows.some((row) => String(row.userPrompt ?? '').startsWith('wait until stopped')),
       'second waiting prompt',
     );
     const pending = await f.input('paused-input', 'must not run');
@@ -331,12 +333,14 @@ test(
     });
     assert.equal(edited.text, 'edited urgent second');
     assert.equal(edited.status, 'paused');
-    // Promote edited req2 with send_now: interrupts waiting turn and dispatches edited text ahead of req1
+    // Promote edited req2 with send_now: queues ahead of req1 without interrupting the active turn
     await f.call('conversations.interjection.send_now', {
       conversation_id: f.chat.id,
       id: req2.id,
       interrupt_if_unsteerable: true,
     });
+    // Release the active turn naturally so promoted req2 drains ahead of req1
+    await fs.writeFile(f.release, 'release');
     const delivered2 = await f.wait(
       () => f.record(req2.id),
       (row) => row.status === 'accepted',
@@ -368,7 +372,9 @@ test(
     );
     assert.equal((await f.done(delivered1.delivered_session_id)).status, 'succeeded');
     assert.deepEqual(
-      (await f.history()).filter((row) => row.method === 'claude/prompt').map((row) => row.userPrompt),
+      (await f.history())
+        .filter((row) => row.method === 'claude/prompt')
+        .map((row) => String(row.userPrompt ?? '').split('\n\n[Crossnode progress guidance]')[0]),
       ['wait for edit', 'edited urgent second', 'initial first'],
     );
   },
@@ -401,7 +407,9 @@ test(
     );
     assert.equal((await f.done(delivered.delivered_session_id)).status, 'succeeded');
     assert.deepEqual(
-      (await f.history()).filter((row) => row.method === 'claude/prompt').map((row) => row.userPrompt),
+      (await f.history())
+        .filter((row) => row.method === 'claude/prompt')
+        .map((row) => String(row.userPrompt ?? '').split('\n\n[Crossnode progress guidance]')[0]),
       ['wait before steer', 'follow up without cancel'],
     );
   },

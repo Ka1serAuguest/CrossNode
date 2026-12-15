@@ -184,26 +184,24 @@ test('Queued inputs can be paused for editing, edited in place including attachm
   } finally {await f.close();}
 });
 
-test('sendNow jumps ahead of earlier queued items and only interrupts when interrupt_if_unsteerable is true',async()=>{
+test('sendNow promotes priority ahead of earlier queued items without ever interrupting the running turn',async()=>{
   const f=fixture();f.setCapability(false);
   try {
     f.store.submit({...f.args('q1'),mode:'queue',text:'First queued'});
     f.store.submit({...f.args('q2'),mode:'queue',text:'Second queued'});
     f.store.submit({...f.args('q3'),mode:'queue',text:'Third queued'});
     assert.equal(f.interrupts.length,0);
-    // sendNow with interrupt_if_unsteerable: false promotes q3 without interrupting the running turn
     const noInterrupt=f.store.sendNow({conversation_id:'chat',id:'q3',interrupt_if_unsteerable:false});
     assert.equal(noInterrupt.status,'queued');
     assert.deepEqual(f.interrupts,[]);
-    // Promote q2 with sendNow + interrupt_if_unsteerable: true interrupts running turn and jumps ahead of q3 and q1
+    // Even if a legacy caller passes interrupt_if_unsteerable: true, sendNow never interrupts the active turn
     const promoted=f.store.sendNow({conversation_id:'chat',id:'q2',interrupt_if_unsteerable:true});
     assert.equal(promoted.status,'queued');
-    assert.deepEqual(f.interrupts,[{conversationId:'chat',sessionId:'turn'}]);
-    f.c.active_session_id=null;f.c.status='cancelled';
+    assert.deepEqual(f.interrupts,[]);
+    f.c.active_session_id=null;f.c.status='idle';
     await f.store.reconcile();
     assert.equal(f.sends.length,1);
     assert.equal(f.sends[0].text,'Second queued');
-    // Once promoted turn finishes cleanly, q3 (higher priority than q1) drains next, then q1
     f.c.active_session_id=null;f.c.status='idle';
     await f.store.reconcile();
     assert.equal(f.sends.length,2);
@@ -237,15 +235,15 @@ test('Steer mode alone never interrupts the running reply when native delivery i
   } finally {await f.close();}
 });
 
-test('Steer mode with an explicit interrupt falls back to interrupt when native delivery returns a retryable rejection, but explicit Stop still pauses it',async()=>{
+test('Steer mode never auto-interrupts even if interrupt_if_unsteerable is true, and explicit Stop pauses queued items',async()=>{
   const f=fixture();
   f.delivery(async()=>({status:'rejected',delivery:'current_turn',reason:'TURN_NOT_READY'}));
   try {
     f.store.submit({...f.args('steer-1'),mode:'steer',interrupt_if_unsteerable:true,text:'Urgent correction'});
     await tick();
-    assert.deepEqual(f.interrupts,[{conversationId:'chat',sessionId:'turn'}]);
+    assert.deepEqual(f.interrupts,[]);
     assert.equal(f.store.get({conversation_id:'chat',id:'steer-1'}).status,'queued');
-    // Explicit user Stop overrides steer and pauses the item
+    // Explicit user Stop pauses the queued item
     f.store.pause('chat','OWNER_STOPPED');
     assert.equal(f.store.get({conversation_id:'chat',id:'steer-1'}).status,'paused');
     f.c.active_session_id=null;f.c.status='cancelled';

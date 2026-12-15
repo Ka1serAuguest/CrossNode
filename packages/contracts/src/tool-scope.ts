@@ -219,7 +219,6 @@ export function filterAgentToolNames(
 
     if (name.startsWith('browser_')) {
       if (scope.browser_enabled === false && !scope.has_open_browser_tabs) return false;
-      if (scope.has_open_browser_tabs === false && name !== 'browser_tabs' && name !== 'browser_open') return false;
     }
     if (BROWSER_MUTATION_TOOLS.has(name)) return canExecute;
     if (name === 'visual_capture') return scope.has_visual_origins;

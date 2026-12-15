@@ -7,76 +7,25 @@
 .conversation-interjection-error { margin: 0; color: var(--ink-3); text-align: right; font-size: 12px; overflow-wrap: anywhere; }
 
 /* ---------- queue tray above the composer ---------- */
-.interjection-queue-wrap { display: grid; gap: 4px; min-width: 0; }
 .interjection-queue { display: grid; gap: 2px; width: 100%; margin: 0; padding: 4px; list-style: none; border: 1px solid var(--line); border-radius: 12px; background: var(--paper-2); }
-/* A row plus its in-place editor: the item is a grid so the editor can unfold underneath. */
-.interjection-queue-item { display: grid; gap: 0; min-width: 0; border-radius: 8px; }
-.interjection-queue-row { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 40px; padding: 6px 4px 6px 10px; border-radius: 8px; }
-.interjection-queue-item:hover .interjection-queue-row,
-.interjection-queue-item:focus-within .interjection-queue-row { background: color-mix(in srgb, var(--paper-3) 60%, transparent); }
+.interjection-queue-item { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 40px; padding: 6px 4px 6px 10px; border-radius: 8px; }
+.interjection-queue-item:hover { background: color-mix(in srgb, var(--paper-3) 60%, transparent); }
 .interjection-queue-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--ink-3); }
 .interjection-queue-item[data-status='dispatching'] .interjection-queue-dot { background: var(--persimmon); }
 .interjection-queue-item[data-status='paused'] .interjection-queue-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
-.interjection-queue-item[data-editing='1'] .interjection-queue-dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--saffron, var(--persimmon)); }
 .interjection-queue-item[data-status='rejected'] .interjection-queue-dot,
 .interjection-queue-item[data-status='unknown'] .interjection-queue-dot { background: var(--persimmon); }
 .interjection-queue-main { display: grid; gap: 1px; flex: 1; min-width: 0; }
 .interjection-queue-text { margin: 0; overflow: hidden; color: var(--ink); font-size: 13px; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 .interjection-queue-text > i { color: var(--ink-3); font-style: normal; }
 .interjection-queue-state { overflow: hidden; color: var(--ink-3); font-size: 11px; line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
-.interjection-queue-item[data-editing='1'] .interjection-queue-state { color: var(--saffron-ink, var(--persimmon)); }
 .interjection-queue-item[data-status='rejected'] .interjection-queue-state,
 .interjection-queue-item[data-status='unknown'] .interjection-queue-state { color: var(--persimmon); }
 .interjection-queue-actions { display: flex; flex: none; align-items: center; gap: 2px; }
 .interjection-queue-actions:empty { display: none; }
 
-/* Compact 22px icon actions that fade in on hover or keyboard focus. */
-.interjection-queue-quick { display: flex; flex: none; align-items: center; gap: 2px; opacity: 0; transition: opacity 160ms var(--ease); }
-.interjection-queue-item:hover .interjection-queue-quick,
-.interjection-queue-item:focus-within .interjection-queue-quick,
-.interjection-queue-item[data-editing='1'] .interjection-queue-quick { opacity: 1; }
-/* No hover to discover them on: touch and narrow panes always show the buttons. */
-@media (hover: none), (max-width: 720px) { .interjection-queue-quick { opacity: 1; } }
-.interjection-queue-icon { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 1px solid transparent; border-radius: var(--r-s); background: transparent; color: var(--ink-3); cursor: pointer; }
-.interjection-queue-icon:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
-.interjection-queue-icon-steer { color: var(--saffron-ink, var(--persimmon)); }
-.interjection-queue-icon-steer:hover:not(:disabled) { background: color-mix(in srgb, var(--saffron, var(--persimmon)) 16%, transparent); color: var(--saffron-ink, var(--persimmon)); }
-.interjection-queue-icon:focus-visible { outline: 2px solid var(--persimmon); outline-offset: 1px; }
-.interjection-queue-icon:disabled { opacity: .4; cursor: default; }
-
-/* ---------- in-place editor ---------- */
-.interjection-queue-editor { display: grid; gap: 8px; min-width: 0; padding: 2px 10px 8px; }
-.interjection-queue-textarea { width: 100%; min-height: 62px; max-height: 200px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-s); background: var(--paper); color: var(--ink); font: inherit; font-size: 13px; line-height: 1.5; resize: vertical; }
-.interjection-queue-textarea:focus-visible { outline: 2px solid var(--persimmon); outline-offset: 1px; }
-.interjection-queue-attachments { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.interjection-queue-attachments li { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 4px 2px 6px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink-2); font-size: 11.5px; }
-.interjection-queue-attachments img { flex: none; width: 18px; height: 18px; border-radius: 3px; object-fit: cover; }
-.interjection-queue-attachments span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.interjection-queue-attachments button { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--ink-3); cursor: pointer; }
-.interjection-queue-attachments button:hover { background: var(--hover); color: var(--ink); }
-.interjection-queue-attachments button:focus-visible { outline: 2px solid var(--persimmon); outline-offset: 1px; }
-.interjection-queue-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.interjection-queue-editor-hint { flex: 1; min-width: 0; color: var(--ink-3); font-size: 11px; }
-.interjection-queue-note { margin: 0; padding: 0 10px; color: var(--persimmon); font-size: 11.5px; }
-
-/* ---------- composer circular send + lightning steer pair ---------- */
-.chat-composer-split .chat-composer-box[data-actions='3'] .chat-input-row { margin-right: 118px; }
-.chat-send-split { display: inline-flex; align-items: center; gap: 6px; }
-.chat-send-split .btn.chat-send { margin-left: 0; }
-.chat-composer-split .chat-send-split .btn.chat-send.chat-send-alt {
-  background: var(--paper-3);
-  color: var(--saffron-ink, var(--persimmon));
-  border: 1px solid color-mix(in srgb, var(--saffron, var(--persimmon)) 35%, var(--line));
-}
-.chat-composer-split .chat-send-split .btn.chat-send.chat-send-alt:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--saffron, var(--persimmon)) 18%, var(--paper-3));
-  color: var(--ink);
-  border-color: color-mix(in srgb, var(--saffron, var(--persimmon)) 55%, var(--line));
-}
-
 @media (prefers-reduced-motion: no-preference) {
-  .interjection-queue-item[data-enter='1'] { animation: interjection-queue-enter 180ms var(--ease-out, cubic-bezier(.2, .8, .2, 1)) both; }
-  .interjection-queue-item[data-leaving='1'] .interjection-queue-row { animation: interjection-queue-leave 140ms var(--ease) both; }
+  .interjection-queue-item[data-enter='1'] { animation: interjection-enter 220ms var(--ease-out, cubic-bezier(.2, .8, .2, 1)) both; }
   .interjection-queue-item[data-status='queued'] .interjection-queue-dot,
   .interjection-queue-item[data-status='dispatching'] .interjection-queue-dot { animation: interjection-dot 1.6s ease-in-out infinite; }
   .interjection-queue-state { animation: interjection-pill-swap 200ms var(--ease) both; }
@@ -86,11 +35,8 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .conversation-interjection-state[data-settle='1'] { display: none; }
-  .interjection-queue-quick { transition: none; }
 }
 @keyframes interjection-dot { 50% { opacity: .35; } }
 @keyframes interjection-enter { from { opacity: 0; transform: translateY(6px); } }
-@keyframes interjection-queue-enter { from { opacity: 0; transform: translateY(8px); } }
-@keyframes interjection-queue-leave { to { opacity: 0; transform: scale(.96); } }
 @keyframes interjection-pill-swap { from { opacity: 0; transform: translateY(2px); } }
 @keyframes interjection-settle { to { grid-template-rows: 0fr; opacity: 0; margin-top: -6px; } }

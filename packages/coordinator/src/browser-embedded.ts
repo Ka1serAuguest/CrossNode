@@ -99,11 +99,15 @@ export class EmbeddedBrowsers {
   async isNativeComAvailable(): Promise<boolean> {
     const root = process.env.CROSSNODE_EMBEDDED_BROWSER_ROOT;
     if (!root || !path.isAbsolute(root)) return false;
-    try {
-      return (await shellRequest(root, '/v1/health', {}, 1000)).ok === true;
-    } catch {
-      return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if ((await shellRequest(root, '/v1/health', {}, 2500)).ok === true) return true;
+      } catch {
+        // Retry briefly while the desktop embedded browser shell finishes cold startup.
+      }
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 300));
     }
+    return false;
   }
 
   async createNativeCom(scope: string, id: string, profileId: string | null, width: number, height: number) {

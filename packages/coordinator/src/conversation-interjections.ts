@@ -190,7 +190,7 @@ export class ConversationInterjections {
       const isSteer = args.mode === 'steer';
       // Steering jumps the queue but never stops the running reply on its own (native Claude Code
       // semantics: Enter never interrupts, only Esc does). Interrupting is an explicit owner choice.
-      const interruptOnUnsteerable = args.interrupt_if_unsteerable === true;
+      const interruptOnUnsteerable = false;
       const snapshot={settings:args.settings??c.settings,runtime_options:args.runtime_options??c.runtime_options,
         profile_id:c.agent_profile_id,profile_revision:c.agent_profile.revision,stop_generation:this.stops.get(c.id)??0,
         ...(isSteer || interruptOnUnsteerable ? { resume_authorized: true } : {})};
@@ -374,7 +374,7 @@ export class ConversationInterjections {
           .run(c.active_session_id,JSON.stringify(snapshot),priority,displayAnchor?JSON.stringify(displayAnchor):null,now,args.id);
         if(Number(result.changes)!==1)fail('BUSY','This input is already being delivered or has finished.');
         try {this.onChange?.({conversation_id:c.id,id:args.id,status:'dispatching'});} catch {}
-        const task=this.deliver(args.id,c.active_session_id!,args.interrupt_if_unsteerable);
+        const task=this.deliver(args.id,c.active_session_id!,false);
         this.work.set(args.id,task);void task.finally(()=>this.work.delete(args.id)).catch(()=>{});
         return this.view(this.row(args.id));
       }
@@ -383,9 +383,7 @@ export class ConversationInterjections {
         .run(JSON.stringify(snapshot),priority,now,args.id);
       if(Number(result.changes)!==1)fail('BUSY','This input is already being delivered or has finished.');
       try {this.onChange?.({conversation_id:c.id,id:args.id,status:'queued'});} catch {}
-      if(args.interrupt_if_unsteerable && c.active_session_id && (running?.status==='running'||c.status==='running')) {
-        this.ports.interrupt?.(c.id,c.active_session_id);
-      }
+      // Never auto-interrupt an active turn on follow-up/send_now; queue cleanly for next turn.
       this.schedule(c.id);
       return this.view(this.row(args.id));
     } catch(error) {markRequestRejected(error);throw error;}

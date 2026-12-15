@@ -1413,6 +1413,9 @@ export class NativeComDriver {
   private snapshotId = 0;
   private lastTreeRecord?: { snapshot_id: number; lines: string[] };
   private cursorActive = false;
+  private screenshotHiding = 0;
+  private cursorKeepaliveTimer?: ReturnType<typeof setInterval>;
+  private cursorKeepaliveInFlight = false;
   private lastUpload?: BrowserUploadProgress;
 
   constructor(options: NativeComDriverOptions) {
@@ -1581,7 +1584,8 @@ export class NativeComDriver {
     }
     const newDocument = next.document_id !== undefined && this.documentId !== undefined && this.documentId !== next.document_id;
     this.documentId = next.document_id ?? this.documentId;
-    if (newDocument || (typeof next.url === 'string' && next.url.trim().length > 0 && next.url !== this.url)) {
+    const navigated = newDocument || (typeof next.url === 'string' && next.url.trim().length > 0 && next.url !== this.url);
+    if (navigated) {
       this.url = next.url || this.url;
       this.pendingSendConfirmation = undefined;
       this.clearApprovedSend();
@@ -1602,9 +1606,20 @@ export class NativeComDriver {
       this.canGoForward = next.can_go_forward;
       changed = true;
     }
+    const finishedLoading = typeof next.loading === 'boolean' && this.loading && !next.loading;
     if (typeof next.loading === 'boolean' && next.loading !== this.loading) {
       this.loading = next.loading;
       changed = true;
+    }
+    if (
+      (navigated || finishedLoading) &&
+      !this.closed &&
+      this.mode === 'agent' &&
+      this.agentId &&
+      !this.dialog &&
+      this.screenshotHiding === 0
+    ) {
+      void this.showVisualCursor({ mode: 'thinking', label: this.agentLabel + ' 思考中…' });
     }
     if (typeof next.popup_open === 'boolean') this.popupOpen = next.popup_open;
     if (typeof next.popup_url === 'string') this.popupUrl = next.popup_url;
@@ -1709,12 +1724,60 @@ export class NativeComDriver {
     throw this.mapBridgeError(status, parsed);
   }
 
+  private stopCursorKeepalive() {
+    if (this.cursorKeepaliveTimer) {
+      clearInterval(this.cursorKeepaliveTimer);
+      this.cursorKeepaliveTimer = undefined;
+    }
+  }
+
+  private ensureCursorKeepalive() {
+    if (this.closed || this.mode !== 'agent' || !this.agentId || !this.cursorActive) {
+      this.stopCursorKeepalive();
+      return;
+    }
+    if (this.cursorKeepaliveTimer) return;
+    this.cursorKeepaliveTimer = setInterval(() => {
+      if (this.closed || this.mode !== 'agent' || !this.agentId || !this.cursorActive) {
+        this.stopCursorKeepalive();
+        return;
+      }
+      if (this.dialog || this.screenshotHiding > 0 || this.cursorKeepaliveInFlight) return;
+      this.cursorKeepaliveInFlight = true;
+      void this.evalRaw<boolean>(
+        'Boolean(window.__crossnodeAgentCursor && window.__crossnodeAgentCursor.host && window.__crossnodeAgentCursor.host.isConnected && !window.__crossnodeAgentCursor.dismissed)',
+        false,
+        1500,
+      )
+        .then((present) => {
+          if (
+            present === false &&
+            !this.closed &&
+            this.mode === 'agent' &&
+            this.agentId &&
+            this.cursorActive &&
+            !this.dialog &&
+            this.screenshotHiding === 0
+          ) {
+            return this.showVisualCursor({ mode: 'thinking', label: this.agentLabel + ' 思考中…' });
+          }
+          return 0;
+        })
+        .catch(() => {})
+        .finally(() => {
+          this.cursorKeepaliveInFlight = false;
+        });
+    }, 1800);
+    this.cursorKeepaliveTimer.unref();
+  }
+
   async showVisualCursor(input: BrowserVisualStepInput): Promise<number> {
     if (this.closed || this.mode !== 'agent' || !this.agentId) return 0;
     if (this.dialog) return 0;
     const attention = this.currentAttention();
     if (attention) input = { mode: 'attention', label: attention.reason === 'human_attention_required' ? '等待人工验证…' : '等待发送确认…' };
     this.cursorActive = true;
+    this.ensureCursorKeepalive();
     const script = buildVisualCursorUpdateScript({ agentName: this.agentLabel, fastMode: shouldUseFastCursor(), ...input });
     const result = await this.evalRaw<{ glideMs?: number }>(script, false, 2000).catch(() => null);
     return result?.glideMs ?? 0;
@@ -1735,15 +1798,18 @@ export class NativeComDriver {
   }
 
   private async hideAgentCursorForScreenshot() {
+    this.screenshotHiding++;
     await this.evalRaw(buildVisualCursorHideForScreenshotScript(), false, 2000).catch(() => {});
   }
 
   private async restoreAgentCursorAfterScreenshot() {
+    this.screenshotHiding = Math.max(0, this.screenshotHiding - 1);
     await this.evalRaw(buildVisualCursorRestoreAfterScreenshotScript(), false, 2000).catch(() => {});
   }
 
   private async dismissVisualCursor() {
     clearTimeout(this.leaseExpiryTimer);
+    this.stopCursorKeepalive();
     if (this.closed || !this.cursorActive) return;
     this.cursorActive = false;
     await this.evalRaw(buildVisualCursorDismissScript(), false, 2000).catch(() => {});
@@ -1755,7 +1821,7 @@ export class NativeComDriver {
     const visual = this.agentId && this.mode === 'agent' ? buildLocatedVisualCursorScript({
       ...actionVisual(step), agentName: this.agentLabel, fastMode: shouldUseFastCursor(),
     }) : null;
-    if (visual) this.cursorActive = true;
+    if (visual) { this.cursorActive = true; this.ensureCursorKeepalive(); }
     const script = `(() => {
       const from = ${buildLocateTargetScript(spec)};
       if (!from.ok) return from;
@@ -3144,6 +3210,7 @@ export class NativeComDriver {
 
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
+    this.stopCursorKeepalive();
     const dismiss = this.dismissVisualCursor();
     this.closed = true;
     this.controlEpoch++;

@@ -272,6 +272,7 @@ export class RuntimeBridgeGate {
   async refreshToolCatalog(): Promise<void> {
     const epoch = this.active;
     if (!epoch || epoch.controller.signal.aborted || epoch.disableTools) return;
+    epoch.scope = undefined;
     epoch.catalog = undefined;
     epoch.catalogKey = undefined;
     this.catalogCache = undefined;

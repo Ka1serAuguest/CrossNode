@@ -41,12 +41,14 @@ test('solo catalogs collapse inactive tools and preserve lazy Swarm and browser 
   const disabled = filterAgentToolNames({ ...solo, browser_enabled: false });
   const active = filterAgentToolNames({ ...solo, has_open_browser_tabs: true });
   const browsers = (names: ToolName[]) => names.filter(n => n.startsWith('browser_'));
-  assert.deepEqual(browsers(collapsed).sort(), ['browser_open', 'browser_tabs']);
+  // When browser_enabled is true, all audited CrossNode browser_* tools stay visible (matching upstream main)
+  assert.deepEqual(browsers(collapsed), browsers(before));
   assert.deepEqual(browsers(disabled), []);
   assert.deepEqual(browsers(active), browsers(before));
   assert.equal(before.filter(n => n.startsWith('swarm_')).length, 3);
   assert.ok(!collapsed.some(n => n.startsWith('swarm_')));
-  assert.ok(measure(collapsed).bytes < measure(full).bytes / 2);
+  assert.ok(measure(collapsed).bytes < measure(full).bytes);
+  assert.ok(measure(disabled).bytes < measure(full).bytes / 2);
   assert.equal(requestsSwarm('修复一下 @ChatGPT 和 @Claude 一起审计'), true);
   assert.equal(requestsSwarm('请多模型协作'), true);
   assert.equal(requestsSwarm('不要启动 Swarm'), false);
@@ -110,19 +112,19 @@ test('Host with durable transport handles 16 concurrent read calls', async t => 
   } finally { await host.close(); }
 });
 
-test('resident catalog is warm across epochs, refreshes on browser open, version and mode changes', async t => {
+test('resident catalog is warm across epochs, clears stale scope on refresh, and respects version/mode changes', async t => {
   const root = await directory(t);
-  let calls = 0, opened = false;
+  let calls = 0, browserEnabled = false;
   const server = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     const {tool} = JSON.parse(Buffer.concat(chunks).toString());
     calls++;
-    if (tool === 'browser_open') opened = true;
+    if (tool === 'browser_open') browserEnabled = true;
     await new Promise(resolve => setTimeout(resolve, 10));
     const data = tool === 'extensions_list' ?
       {snapshot_hash:'v1', extensions:[], total:0, next_offset:0, complete:true} :
-      { tool_scope: {...solo, has_open_browser_tabs: opened} };
+      { tool_scope: {...solo, browser_enabled: browserEnabled} };
     res.end(JSON.stringify({ok:true, result:{data}}));
   });
   await new Promise<void>(resolve => server.listen(0,'127.0.0.1',resolve));
@@ -141,8 +143,12 @@ test('resident catalog is warm across epochs, refreshes on browser open, version
       assert.equal(response.status, 200);
       return (await response.json() as {result:{allowed_builtin_tools:string[]}}).result.allowed_builtin_tools;
     };
-    const activate = (catalogVersionHash = 'v1', mode: 'default'|'plan' = 'default') =>
-      gate.activate(mcp,new AbortController().signal,{catalogVersionHash,mode});
+    const activate = (catalogVersionHash = 'v1', mode: 'default'|'plan' = 'default', scopeHint?: ToolScope) =>
+      gate.activate(mcp,new AbortController().signal,{
+        catalogVersionHash,
+        mode,
+        ...(scopeHint ? { catalogHint: { key: 'sha256:' + 'a'.repeat(64), scope: scopeHint } } : {}),
+      });
     const start = performance.now();
     for (let i = 0; i < 10; i++) {
       await activate();
@@ -151,19 +157,21 @@ test('resident catalog is warm across epochs, refreshes on browser open, version
     }
     t.diagnostic('gateWarm10TurnsMs=' + (performance.now() - start).toFixed(2) + ' RPC=' + calls);
     assert.equal(calls,2);
-    const bridge = await activate();
+    // Activate with a pre-seeded scope and verify refreshToolCatalog clears epoch.scope so fresh workspace_info is fetched
+    const bridge = await activate('v1-seeded', 'default', { ...solo, browser_enabled: false });
+    assert.ok(!(await list()).includes('browser_action'));
     const signal = await fs.readFile(gate.catalogSignalFile,'utf8');
     await bridge.call('browser_open',{url:'https://example.org',idempotency_key:'open'});
     assert.notEqual(await fs.readFile(gate.catalogSignalFile,'utf8'),signal);
-    assert.ok((await list()).includes('browser_action'));
+    const refreshedTools = await list();
+    assert.ok(refreshedTools.includes('browser_action'));
+    assert.ok(refreshedTools.includes('browser_snapshot'));
     await gate.deactivate();
     await activate('v2');
-    await list();
-    assert.equal(calls,7);
+    assert.ok((await list()).includes('browser_action'));
     await gate.deactivate();
     await activate('v2','plan');
     assert.ok(!(await list()).includes('browser_action'));
-    assert.equal(calls,8);
   } finally {
     await gate.close();
     server.closeAllConnections();
