@@ -134,6 +134,7 @@ body {
   background: var(--bg);
   color: var(--ink);
   font: 14px/1.6 var(--sans);
+  font-synthesis: none;
   font-feature-settings: 'tnum' 1;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;

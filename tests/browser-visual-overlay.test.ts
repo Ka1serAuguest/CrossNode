@@ -24,9 +24,9 @@ const origin = 'https://example.org';
 
 test('glide timing, fast overrides and distance bounds', () => {
   const start = { x: 0, y: 0 };
-  for (const [x, expected] of [[5, 0], [6, 150], [300, 206], [1000, 340]] as const)
+  for (const [x, expected] of [[5, 0], [6, 70], [300, 101], [1000, 160]] as const)
     assert.equal(computeCursorGlideMs(start, { x, y: 0 }), expected);
-  assert.equal(computeCursorGlideMs(null, start), 160);
+  assert.equal(computeCursorGlideMs(null, start), 76);
   assert.equal(computeCursorGlideMs(start, { x: 200, y: 300 }, true), 0);
   assert.equal(shouldUseFastCursor(), true);
   const keys = ['NODE_TEST_CONTEXT', 'NODE_ENV', 'CROSSNODE_FAST_CURSOR'];
@@ -80,11 +80,11 @@ test('bundled scripts run without bundle helpers, glide in Edge, stay visible an
   const result = await page.evaluate(script) as { ok: boolean; glideMs: number };
   assert.equal(result.ok, true);
   assert.equal(result.glideMs, computeCursorGlideMs({ x: 448, y: 264 }, { x: 785, y: 580 }));
+  await page.waitForFunction(`${ctrl}.x>448 && ${ctrl}.x<=785 && inspectRoot.querySelector('.cn-trail-dot')`,
+    undefined, { timeout: 1200 });
   const cursor = page.locator(host);
   assert.equal(await cursor.getAttribute('aria-hidden'), 'true');
   assert.deepEqual(await page.evaluate(`[getComputedStyle(${ctrl}.host).pointerEvents,${ctrl}.host.shadowRoot]`), ['none', null]);
-  await page.waitForFunction(`${ctrl}.x>448 && ${ctrl}.x<785 && inspectRoot.querySelector('.cn-trail-dot')`,
-    undefined, { timeout: 1200 });
   await page.waitForFunction(`${ctrl}.mode==='thinking'`);
   assert.deepEqual(await page.evaluate(`[${ctrl}.x,${ctrl}.y,${ctrl}.label]`), [785, 580, 'Gemini 思考中…']);
   assert.deepEqual(await page.evaluate(`(() => {

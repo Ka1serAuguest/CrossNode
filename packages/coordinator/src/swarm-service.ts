@@ -317,6 +317,7 @@ export interface SwarmServicePorts {
   ) => void;
   recoverHostConversationIfInterrupted?: (conversationId: string) => Promise<void>;
   pendingHandoff?: (id: string) => string | null;
+  buildHostHandoffSummary?: (conversationId: string) => string | null;
   resolveHostConversationContext?: (conversationId: string) => {
     agent_profile_id?: string;
     agent_profile_name?: string;
@@ -1296,7 +1297,11 @@ export class SwarmService {
         new_agent_profile_id: nextProfile.id,
         old_provider: previousProvider,
         new_provider: parsedNextProvider,
-        cc_handoff_summary: hostCtx?.cc_handoff_summary ?? null,
+        cc_handoff_summary:
+          hostCtx?.cc_handoff_summary ??
+          (target.role === 'coordinator'
+            ? (this.ports.buildHostHandoffSummary?.(swarm.host_conversation_id) ?? null)
+            : null),
         member_epoch: nextEpoch,
         reason: input.reason,
         original_brief: origBrief,

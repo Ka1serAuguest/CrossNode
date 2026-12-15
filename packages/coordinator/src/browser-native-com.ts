@@ -4,7 +4,7 @@ import {
   shouldUseFastCursor, type BrowserVisualStepInput,
   actionVisual, buildLocatedVisualCursorScript, type BrowserVisualTargetBox,
 } from './browser-visual-overlay.ts';
-import { open, realpath, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { open, realpath, lstat, mkdir, mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { VIEWPORT_PRESETS, type BrowserEmulateInput, ownerUploadPayload, resolveUploadPaths, type UploadContext } from './browser-actions.ts';
 import type { BrowserAttention, BrowserSendConfirmation, WebAiHubSiteKey, WebAiRecipe, BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
@@ -1392,6 +1392,7 @@ export class NativeComDriver {
       if (!this.agentId || this.closed || this.mode !== 'agent') return;
       if (this.queued) return this.renewAgent();
       this.agentId = null;
+      this.recentDownloadAuthority = undefined;
       void this.dismissVisualCursor();
       this.emitState();
     }, AGENT_LEASE_MS);
@@ -1454,6 +1455,7 @@ export class NativeComDriver {
       this.ownerId = null;
       this.ownerExpires = 0;
       this.automaticOwner = false;
+      this.recentDownloadAuthority = undefined;
       this.controlEpoch++;
       this.emitState();
     }
@@ -1590,6 +1592,7 @@ export class NativeComDriver {
       this.pendingSendConfirmation = undefined;
       this.clearApprovedSend();
       this.verificationAttention = false;
+      this.recentDownloadAuthority = undefined;
       this.docEpoch++;
       this.pageRevision++;
       changed = true;
@@ -2017,6 +2020,7 @@ export class NativeComDriver {
     this.ownerExpires = Date.now() + ttl;
     this.agentId = null;
     this.agentExpires = 0;
+    this.recentDownloadAuthority = undefined;
     await this.dismissVisualCursor();
     this.record?.('control.owner', { control_epoch: epoch, automatic });
     this.emitState();
@@ -2034,6 +2038,7 @@ export class NativeComDriver {
     this.ownerId = null;
     this.ownerExpires = 0;
     this.automaticOwner = false;
+    this.recentDownloadAuthority = undefined;
     this.controlEpoch++;
     this.record?.('control.returned', { control_epoch: this.controlEpoch });
     this.emitState();
@@ -2048,6 +2053,7 @@ export class NativeComDriver {
       if (this.queued) this.controlEpoch++;
       this.agentId = null;
       this.agentExpires = 0;
+      this.recentDownloadAuthority = undefined;
       await this.dismissVisualCursor();
       this.record?.('control.agent_released', { session_id: sessionId });
       this.emitState();
@@ -2063,6 +2069,7 @@ export class NativeComDriver {
       this.ownerId = null;
       this.ownerExpires = 0;
       this.automaticOwner = false;
+      this.recentDownloadAuthority = undefined;
       this.controlEpoch++;
       this.emitState();
     }
@@ -2368,13 +2375,18 @@ export class NativeComDriver {
       const files = await resolveUploadPaths(ctx, step.paths);
       check();
       progress('uploading');
+      const recipe = webAiRecipe(this.url);
+      const effectiveStep: NativeComActionStepInput =
+        step.action === 'drop_files' && recipe?.site === 'gemini' && (!step.upload_mode || step.upload_mode === 'auto' || step.upload_mode === 'drop')
+          ? { ...step, action: 'upload', upload_mode: 'paste', selector: step.selector ?? recipe.editor }
+          : step;
       const target = await this.evalRaw<{ mode: 'input' | 'file_chooser' | 'paste' | 'drop'; x: number; y: number; rect?: BrowserVisualTargetBox } | null>(
-        uploadTargetScript(step, true, origin));
+        uploadTargetScript(effectiveStep, true, origin));
       if (!target || !['input', 'file_chooser', 'drop', 'paste'].includes(target.mode))
         fail('ELEMENT_NOT_ACTIONABLE', 'Choose an available upload target.');
       if (!files.length && target.mode !== 'input') fail('INVALID_REQUEST', 'Only file inputs can be cleared.');
       check();
-      await this.glide(step, target, deadline);
+      await this.glide(effectiveStep, target, deadline);
       const rechecked = await resolveUploadPaths(ctx, step.paths);
       check();
       if (files.length !== rechecked.length || files.some((file, i) => file !== rechecked[i]))
@@ -2383,8 +2395,11 @@ export class NativeComDriver {
       await this.postBridge('/v1/upload', {
         mode: target.mode, files, timeout_ms: timeout, expected_origin: origin,
         ...(target.mode === 'file_chooser' ? { click_x: target.x, click_y: target.y }
-          : { target_script: uploadTargetScript({ ...step, upload_mode: target.mode }, false, origin) }),
+          : { target_script: uploadTargetScript({ ...effectiveStep, upload_mode: target.mode }, false, origin) }),
       }, timeout + 15000);
+      if (files.length > 0 && target.mode !== 'file_chooser' && !shouldUseFastCursor()) {
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
       progress('done');
       await this.showVisualCursor({ mode: 'upload', label: '已上传', targetBox: target.rect });
     } catch (error) {
@@ -3053,6 +3068,54 @@ export class NativeComDriver {
   private nativeDiagnosticsAvailable = false;
   private capturingDownloads = false;
   private activeDownloads = new Set<string>();
+  private recentDownloadAuthority?: {
+    expiresAt: number;
+    docEpoch: number;
+    mode: 'agent' | 'owner';
+    actorId: string;
+    excluded: Set<string>;
+    budget: { remaining: number };
+    resolveFiles: () => Promise<Files>;
+    check: () => void;
+  };
+
+  private activeGraceDownloadAuthority() {
+    const grace = this.recentDownloadAuthority;
+    if (!grace) return undefined;
+    const actorId = this.mode === 'agent' ? this.agentId : this.ownerId;
+    if (
+      this.closed || this.dialog || Date.now() > grace.expiresAt ||
+      grace.docEpoch !== this.docEpoch || grace.mode !== this.mode || !actorId || grace.actorId !== actorId
+    ) {
+      this.recentDownloadAuthority = undefined;
+      return undefined;
+    }
+    try {
+      grace.check();
+      return grace;
+    } catch {
+      this.recentDownloadAuthority = undefined;
+      return undefined;
+    }
+  }
+
+  private async resolveSafeStagedPath(item: StagedDownload): Promise<string | null> {
+    if (!item.path) return null;
+    const root = path.join(tmpdir(), 'crossnode-webview-downloads', this.browserId);
+    const realRoot = await realpath(root).catch(() => null);
+    const realItem = realRoot ? await realpath(item.path).catch(() => null) : null;
+    const relative = realRoot && realItem ? path.relative(realRoot, realItem) : '..';
+    const parts = relative ? relative.split(path.sep) : [];
+    const stat = realItem ? await lstat(item.path).catch(() => null) : null;
+    if (
+      !realRoot || !realItem || !stat || stat.isSymbolicLink() ||
+      path.isAbsolute(relative) || parts.length === 0 || parts.length > 2 || parts.includes('..') ||
+      !path.basename(realItem).startsWith(item.id + '-')
+    ) {
+      return null;
+    }
+    return realItem;
+  }
 
   private addDiagnostic<K extends DiagnosticKind>(kind: K, item: Omit<DiagnosticEntry<K>, 'seq'>) {
     const ring = this.rings[kind] as DiagnosticEntry<K>[];
@@ -3065,6 +3128,7 @@ export class NativeComDriver {
     const entry: Omit<BrowserDownloadEntry, 'seq'> = {
       filename, url: sanitizeDiagnosticUrl(item.url), at: diagnosticTime(item.at), status: 'failed',
     };
+    let safeStagedPath: string | null = null;
     try {
       if (item.state !== 'completed') return;
       if (!resolveFiles) {
@@ -3078,14 +3142,8 @@ export class NativeComDriver {
       };
       assertAuthorized();
       await resolveFiles();
-      const root = path.join(tmpdir(), 'crossnode-webview-downloads', this.browserId);
-      const realRoot = await realpath(root).catch(() => null);
-      const realItem = realRoot ? await realpath(item.path).catch(() => null) : null;
-      const relative = realRoot && realItem ? path.relative(realRoot, realItem) : '..';
-      const parts = relative ? relative.split(path.sep) : [];
-      if (!realRoot || !realItem || path.isAbsolute(relative) || parts.length === 0 || parts.length > 2 || parts.includes('..') ||
-          !path.basename(realItem).startsWith(item.id + '-') || (await lstat(item.path)).isSymbolicLink())
-        fail('SCOPE_DENIED', 'Invalid staged download location.');
+      safeStagedPath = await this.resolveSafeStagedPath(item);
+      if (!safeStagedPath) fail('SCOPE_DENIED', 'Invalid staged download location.');
       const handle = await open(item.path, 'r');
       let bytes: Buffer;
       try {
@@ -3113,6 +3171,10 @@ export class NativeComDriver {
       entry.error = error instanceof CrossnodeError ? sanitizeText(error.message, 300) : 'Unable to save staged download.';
     } finally {
       this.addDiagnostic('downloads', entry);
+      if (entry.status === 'saved' || (entry.status === 'denied' && !this.capturingDownloads && item.state === 'completed')) {
+        const target = safeStagedPath ?? (await this.resolveSafeStagedPath(item));
+        if (target) await unlink(target).catch(() => {});
+      }
     }
   }
 
@@ -3120,10 +3182,20 @@ export class NativeComDriver {
     return this.readDiagnostics(afterSeq, resolveDownloadFiles);
   }
 
-  private async readDiagnostics(afterSeq?: number, resolveDownloadFiles?: () => Promise<Files>, beforeCommit?: () => void,
-    capture?: { eligible: (id: string) => boolean; budget: { remaining: number } }) {
+  private async readDiagnostics(
+    afterSeq?: number,
+    resolveDownloadFiles?: () => Promise<Files>,
+    beforeCommit?: () => void,
+    capture?: {
+      eligible: (id: string) => boolean;
+      budget: { remaining: number };
+      grace?: NativeComDriver['recentDownloadAuthority'];
+    },
+    skipPageEval = false,
+  ) {
     if (this.capturingDownloads && !capture) return this.diagnostics(afterSeq);
-    const budget = capture?.budget ?? { remaining: Math.min(maxAttachmentBytes, maxRpcAttachmentBytes) };
+    const activeGrace = !capture && !resolveDownloadFiles ? this.activeGraceDownloadAuthority() : capture?.grace;
+    const budget = capture?.budget ?? activeGrace?.budget ?? { remaining: Math.min(maxAttachmentBytes, maxRpcAttachmentBytes) };
     this.diagTail = this.diagTail.then(async () => {
       this.nativeDiagnosticsAvailable = false;
       const native = await this.postBridge<NativeDiagnostics>('/v1/diagnostics', { after_seq: this.bridgeSeq }, 2500).catch(() => null);
@@ -3136,14 +3208,34 @@ export class NativeComDriver {
           if (item.seq > this.bridgeSeq + 1) this.evicted = ++this.diagSeq;
           this.bridgeSeq = item.seq;
           if ('state' in item) {
-            await this.saveDownload(item, budget, item.popup || (capture && !capture.eligible(item.id)) ? undefined : resolveDownloadFiles, beforeCommit);
+            let itemResolve = resolveDownloadFiles;
+            let itemBeforeCommit = beforeCommit;
+            let itemBudget = budget;
+            if (item.popup) {
+              itemResolve = undefined;
+            } else if (capture) {
+              if (!capture.eligible(item.id)) {
+                if (activeGrace && !activeGrace.excluded.has(item.id)) {
+                  itemResolve = activeGrace.resolveFiles;
+                  itemBeforeCommit = activeGrace.check;
+                  itemBudget = activeGrace.budget;
+                } else {
+                  itemResolve = undefined;
+                }
+              }
+            } else if (!itemResolve && activeGrace && !activeGrace.excluded.has(item.id)) {
+              itemResolve = activeGrace.resolveFiles;
+              itemBeforeCommit = activeGrace.check;
+              itemBudget = activeGrace.budget;
+            }
+            await this.saveDownload(item, itemBudget, itemResolve, itemBeforeCommit);
           } else {
             this.addDiagnostic('failed_requests', { method: item.method, url: sanitizeDiagnosticUrl(item.url),
               status: item.status, failure: sanitizeText(item.status_text ?? '', 300), resource_type: 'other', at: diagnosticTime(item.at) });
           }
         }
       }
-      if (this.dialog) return;
+      if (this.dialog || skipPageEval) return;
       const page = await this.evalRaw<PageDiagnostics>('window.__crossnodeDiag || null', this.popupOpen, 1500);
       if (!page || !Array.isArray(page.console_errors) || !Array.isArray(page.page_errors)) return;
       let cursor = this.pageCursors.get(this.popupOpen);
@@ -3168,11 +3260,13 @@ export class NativeComDriver {
   }
 
   async withDownloadCapture<T>(resolveFiles: (() => Promise<Files>) | undefined, check: () => void, work: () => Promise<T>) {
-    // Only downloads started during this action may use its workspace authority.
+    // Only downloads started during this action (or within its bounded post-action SPA grace window) may use its workspace authority.
+    const priorGrace = this.activeGraceDownloadAuthority();
     const capture = { budget: { remaining: Math.min(maxAttachmentBytes, maxRpcAttachmentBytes) }, eligible: (_id: string) => false };
     this.capturingDownloads = true;
     try {
-      await this.readDiagnostics(undefined, undefined, undefined, capture);
+      await this.readDiagnostics(undefined, undefined, undefined, { ...capture, grace: priorGrace }, true);
+      this.recentDownloadAuthority = undefined;
       const excluded = this.activeDownloads;
       const authorized = this.nativeDiagnosticsAvailable ? resolveFiles : undefined;
       check();
@@ -3185,7 +3279,20 @@ export class NativeComDriver {
           [...this.activeDownloads].some(capture.eligible)) {
         check();
         await new Promise(resolve => setTimeout(resolve, 100));
-        await this.readDiagnostics(undefined, authorized, check, capture);
+        await this.readDiagnostics(undefined, authorized, check, capture, true);
+      }
+      const actorId = this.mode === 'agent' ? this.agentId : this.ownerId;
+      if (authorized && this.nativeDiagnosticsAvailable && !this.closed && !this.dialog && actorId && (this.mode === 'agent' || this.mode === 'owner')) {
+        this.recentDownloadAuthority = {
+          expiresAt: Date.now() + 20_000,
+          docEpoch: this.docEpoch,
+          mode: this.mode,
+          actorId,
+          excluded: new Set(excluded),
+          budget: capture.budget,
+          resolveFiles: authorized,
+          check,
+        };
       }
       return value;
     } finally {
@@ -3216,6 +3323,7 @@ export class NativeComDriver {
     this.controlEpoch++;
     this.ownerId = null;
     this.agentId = null;
+    this.recentDownloadAuthority = undefined;
     this.stateListeners.clear();
     this.closePromise = dismiss.then(() => this.postBridge('/v1/close', {}, 5_000))
       .then(() => {})

@@ -927,11 +927,9 @@ button.swarm-card { cursor: pointer; }
   padding: 2px 10px;
   border: 1px solid var(--line-2);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--paper) 92%, transparent);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: var(--paper);
   color: var(--ink-2);
-  font: 500 11.5px/1.5 var(--sans);
+  font: 500 12px/1.5 var(--sans);
   letter-spacing: 0.01em;
   box-shadow: 0 2px 8px -2px rgb(0 0 0 / 0.12);
   opacity: 0;
@@ -1257,7 +1255,7 @@ button.swarm-card { cursor: pointer; }
 .swarm-orch-pill rect { fill: var(--paper); stroke: var(--line); }
 .swarm-orch-pill text { fill: var(--ink-2); font: 10px var(--sans); }
 .swarm-orch-edge[data-kind=supervise]:not(:hover,:focus-visible,[data-selected]) .swarm-orch-pill { visibility: hidden; }
-.swarm-orch-node { position: absolute; transform: translateX(-50%); text-align: center; width: 104px; }
+.swarm-orch-node { position: absolute; margin-left: -52px; text-align: center; width: 104px; }
 .swarm-orch-node .swarm-node {
   position: static; transform: none; margin: auto; padding: 0; gap: 3px;
   background: none; border: 0; touch-action: none; cursor: grab;

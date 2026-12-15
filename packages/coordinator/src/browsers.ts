@@ -1451,14 +1451,22 @@ export class Browsers {
     if (recipe?.send_confirmation_required) return driver.inspectNativeSendSubmission(step, recipe);
   }
 
-  async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
+  async snapshot(
+    host: Host,
+    id: string,
+    options: BrowserSnapshotOptions = {},
+    actor?: BrowserActor,
+    internal?: { skipPreRefresh?: boolean; skipDiagnostics?: boolean },
+  ) {
     const parsed = snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
       driver.observe(actor);
-      await driver.refreshState();
-      await driver.refreshAttention();
+      if (!internal?.skipPreRefresh) {
+        await driver.refreshState();
+        await driver.refreshAttention();
+      }
       const observed = driver.state();
       const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
       const initialRecipe = this.resolveWebAiRecipe(host, driver.currentUrl(), Boolean(observed.attention));
@@ -1478,7 +1486,9 @@ export class Browsers {
       }, Boolean(actor));
       this.rememberUrl(surface);
       const currentState = driver.state();
-      const diagnostics = await driver.collectDiagnostics(parsed.diag_after);
+      const diagnostics = internal?.skipDiagnostics
+        ? driver.diagnostics(parsed.diag_after)
+        : await driver.collectDiagnostics(parsed.diag_after);
       const recipe = this.resolveWebAiRecipe(host, snap.url, Boolean(currentState.attention));
       const trimmed = snap.text_truncated || snap.tree_truncated || snap.elements_truncated;
       return {
@@ -1793,7 +1803,7 @@ export class Browsers {
         ...options,
       };
       try {
-        const snapshot = await this.snapshot(host, id, postOptions);
+        const snapshot = await this.snapshot(host, id, postOptions, undefined, { skipPreRefresh: true, skipDiagnostics: true });
         return { ...snapshot, ...nativeResult };
       } catch (error) {
         const current = driver.state();

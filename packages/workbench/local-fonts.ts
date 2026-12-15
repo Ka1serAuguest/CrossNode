@@ -201,7 +201,9 @@ export async function buildLocalFontsCss(
         family: 'Anthropic Sans CJK',
         resolved: sansRegular,
         weight: '400',
-        ...(sansRegular.spec.latinOnly ? { unicodeRange: LATIN_UNICODE_RANGE } : {}),
+        // Restrict single-weight Anthropic Sans to Latin 400 so bold Latin uses Figtree Variable
+        // (real 500-700 weights) and CJK UI uses native ClearType-hinted system fonts without faux-bold blur.
+        unicodeRange: LATIN_UNICODE_RANGE,
       }),
     );
   }

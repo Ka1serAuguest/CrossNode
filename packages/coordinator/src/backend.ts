@@ -1401,6 +1401,8 @@ export class Backend {
       recoverHostConversationIfInterrupted: (conversationId) =>
         this.conversations.recoverInterruptedContextIfAvailable(conversationId),
       pendingHandoff: (id) => this.conversations.pendingHandoff(id),
+      buildHostHandoffSummary: (conversationId) =>
+        this.conversations.buildCompactHandoffSummaryText(conversationId),
       resolveHostConversationContext: (conversationId) => {
         try {
           const conv = this.conversations.get(conversationId);
@@ -1412,7 +1414,6 @@ export class Backend {
             model: conv.runtime_options.model ?? conv.agent_profile?.model ?? null,
             reasoning_effort: conv.runtime_options.reasoning_effort ?? null,
             auto_compact: conv.runtime_options.auto_compact,
-            cc_handoff_summary: this.conversations.buildCompactHandoffSummaryText(conversationId),
             last_session_id: conv.last_session_id,
             ...(conv.settings.extension_ids !== undefined
               ? { extension_ids: conv.settings.extension_ids }

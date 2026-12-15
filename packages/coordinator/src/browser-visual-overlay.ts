@@ -23,7 +23,7 @@ export function shouldUseFastCursor(): boolean {
 
 export function computeCursorGlideMs(from: Point | null, to: Point, fastMode = false): number {
   const distance = from ? Math.hypot(to.x - from.x, to.y - from.y) : 90;
-  return fastMode || distance < 6 ? 0 : Math.round(Math.min(340, Math.max(150, 140 + distance * 0.22)));
+  return fastMode || distance < 6 ? 0 : Math.round(Math.min(160, Math.max(70, 65 + distance * 0.12)));
 }
 
 export function actionVisual(step: {
@@ -197,7 +197,7 @@ const update = `(p => {
   const confirmingUpload=p.mode==='upload' && p.targetBox===undefined && p.autoThinkAfterMs!==0;
   if(!confirmingUpload)c.target(p.targetBox,p.mode);
   const sx=c.x,sy=c.y,dx=(p.x??sx)-sx,dy=(p.y??sy)-sy,d=Math.hypot(dx,dy);
-  const glideMs=p.fastMode||reduced||d<6?0:Math.round(Math.min(340,Math.max(150,140+d*.22)));
+  const glideMs=p.fastMode||reduced||d<6?0:Math.round(Math.min(160,Math.max(70,65+d*.12)));
   const bow=Math.min(32,Math.max(6,d*.08))/(d||1), start=performance.now();
   let dots=0;
   function move(now){

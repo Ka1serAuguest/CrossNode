@@ -1927,23 +1927,44 @@ mod win {
                     "DOM.setFileInputFiles",
                     json!({"objectId":object,"files":p.files}),
                 )?;
+                let mime_table = "{jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',gif:'image/gif',avif:'image/avif',svg:'image/svg+xml',heic:'image/heic',pdf:'application/pdf',md:'text/markdown',txt:'text/plain',csv:'text/csv',json:'application/json',ts:'text/plain',tsx:'text/plain',mts:'text/plain',cts:'text/plain',js:'text/plain',jsx:'text/plain',mjs:'text/plain',cjs:'text/plain',py:'text/plain',rs:'text/plain',go:'text/plain',java:'text/plain',kt:'text/plain',swift:'text/plain',c:'text/plain',cc:'text/plain',cpp:'text/plain',h:'text/plain',hpp:'text/plain',cs:'text/plain',rb:'text/plain',php:'text/plain',sh:'text/plain',bash:'text/plain',zsh:'text/plain',ps1:'text/plain',bat:'text/plain',cmd:'text/plain',yaml:'text/plain',yml:'text/plain',toml:'text/plain',ini:'text/plain',conf:'text/plain',sql:'text/plain',graphql:'text/plain',proto:'text/plain',vue:'text/plain',svelte:'text/plain',log:'text/plain',css:'text/css',scss:'text/plain',less:'text/plain',html:'text/html',htm:'text/html',xml:'application/xml',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',mp3:'audio/mpeg',wav:'audio/wav',zip:'application/zip',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'}";
                 let function = if input {
-                    "function(){for(const type of ['input','change'])this.dispatchEvent(new Event(type,{bubbles:true,composed:true}));}".to_owned()
+                    format!(
+                        r#"function(){{
+                            const types={mime_table};
+                            let rewrite=false;
+                            for(const f of this.files){{
+                                const t=types[f.name.split('.').pop().toLowerCase()];
+                                if(t && t!==f.type){{rewrite=true;break;}}
+                            }}
+                            if(rewrite){{
+                                const data=new DataTransfer();
+                                for(const f of this.files){{
+                                    const t=types[f.name.split('.').pop().toLowerCase()];
+                                    data.items.add(t && t!==f.type ? new File([f],f.name,{{type:t,lastModified:f.lastModified}}) : f);
+                                }}
+                                this.files=data.files;
+                            }}
+                            for(const type of ['input','change'])this.dispatchEvent(new Event(type,{{bubbles:true,composed:true}}));
+                        }}"#
+                    )
                 } else {
-                    r#"function(mode){
-                        const el=(TARGET);
-                        if(!el) throw Error('Upload target unavailable');
-                        const types={jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',webp:'image/webp',gif:'image/gif',avif:'image/avif',svg:'image/svg+xml',heic:'image/heic',pdf:'application/pdf',md:'text/markdown',txt:'text/plain',csv:'text/csv',json:'application/json',mp4:'video/mp4',webm:'video/webm',mov:'video/quicktime',mp3:'audio/mpeg',wav:'audio/wav',zip:'application/zip',docx:'application/vnd.openxmlformats-officedocument.wordprocessingml.document',xlsx:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',pptx:'application/vnd.openxmlformats-officedocument.presentationml.presentation'};
-                        const data=new DataTransfer();
-                        for(const f of this.files){
-                            const type=types[f.name.split('.').pop().toLowerCase()];
-                            data.items.add(type && type!==f.type ? new File([f],f.name,{type,lastModified:f.lastModified}) : f);
-                        }
-                        const r=el.getBoundingClientRect();
-                        const opts={bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2};
-                        if(mode==='paste')el.dispatchEvent(new ClipboardEvent('paste',{...opts,clipboardData:data}));
-                        else for(const type of ['dragenter','dragover','drop'])el.dispatchEvent(new DragEvent(type,{...opts,dataTransfer:data}));
-                    }"#.replace("TARGET",&p.target)
+                    format!(
+                        r#"function(mode){{
+                            const el=(TARGET);
+                            if(!el) throw Error('Upload target unavailable');
+                            const types={mime_table};
+                            const data=new DataTransfer();
+                            for(const f of this.files){{
+                                const type=types[f.name.split('.').pop().toLowerCase()];
+                                data.items.add(type && type!==f.type ? new File([f],f.name,{{type,lastModified:f.lastModified}}) : f);
+                            }}
+                            const r=el.getBoundingClientRect();
+                            const opts={{bubbles:true,cancelable:true,composed:true,clientX:r.left+r.width/2,clientY:r.top+r.height/2}};
+                            if(mode==='paste')el.dispatchEvent(new ClipboardEvent('paste',{{...opts,clipboardData:data}}));
+                            else for(const type of ['dragenter','dragover','drop'])el.dispatchEvent(new DragEvent(type,{{...opts,dataTransfer:data}}));
+                        }}"#
+                    ).replace("TARGET",&p.target)
                 };
                 let response = call(
                     "Runtime.callFunctionOn",

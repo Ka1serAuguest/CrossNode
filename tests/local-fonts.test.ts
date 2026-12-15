@@ -43,7 +43,8 @@ test('buildLocalFontsCss emits paired 100-499 and 500-900 Anthropic Serif CJK pl
   assert.match(css, /font-family: 'Anthropic Serif CJK';[\s\S]*AnthropicSerifWebText-CJK-Only-Bold\.ttf\?v=[\s\S]*font-weight: 500 900;/);
   assert.match(css, /font-family: 'Anthropic Serif CJK Upright';/);
   assert.match(css, /font-family: 'Anthropic Sans CJK';[\s\S]*AnthropicSans-Regular-CJK\.ttf\?v=[\s\S]*font-weight: 400;/);
-  assert.doesNotMatch(css, /unicode-range:/);
+  assert.doesNotMatch(css.split("font-family: 'Anthropic Sans CJK'")[0] ?? '', /unicode-range:/);
+  assert.match(css, /font-family: 'Anthropic Sans CJK';[\s\S]*unicode-range: U\+0000-024F/);
 });
 
 test('resolveLocalFontFile rejects unknown filenames, path traversal, empty files, and symlinks', async (t) => {

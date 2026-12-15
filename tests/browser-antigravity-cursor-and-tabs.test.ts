@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
 import { EmbeddedBrowsers } from '../packages/coordinator/src/browser-embedded.ts';
 import { NativeComDriver } from '../packages/coordinator/src/browser-native-com.ts';
 import { TaskBrowsers } from '../packages/coordinator/src/task-browsers.ts';
+import { inferUploadMimeType } from '../packages/p0-host/src/browser-upload.ts';
+import { Files } from '../packages/p0-host/src/files.ts';
 
 test('EmbeddedBrowsers.isNativeComAvailable retries transient cold-start health failures', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'crossnode-native-health-'));
@@ -122,4 +124,86 @@ test('TaskBrowsers.agentList folds closed_after_restart and inactive tabs into c
   const full = fake.agentList(host, grant, { include_closed: true });
   assert.equal(full.tabs.length, 5);
   assert.equal(full.closed_tabs_count, 3);
+});
+
+test('inferUploadMimeType maps TypeScript and code files to text/plain instead of video/mp2t', () => {
+  for (const file of ['app.ts', 'view.tsx', 'mod.mts', 'cjs.cts', 'script.py', 'main.rs', 'config.yaml', 'query.sql']) {
+    assert.equal(inferUploadMimeType(file), 'text/plain', `expected text/plain for ${file}`);
+  }
+  assert.equal(inferUploadMimeType('clip.mp4'), 'video/mp4');
+});
+
+test('NativeComDriver saves delayed SPA downloads within bounded grace window, cleans staged temp file, and revokes on release', async (t) => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'cn-grace-dl-ws-'));
+  const browserId = 'tab-grace-' + Date.now();
+  const stageDir = path.join(tmpdir(), 'crossnode-webview-downloads', browserId);
+  t.after(async () => {
+    await rm(workspace, { recursive: true, force: true });
+    await rm(stageDir, { recursive: true, force: true });
+  });
+  await mkdir(stageDir, { recursive: true });
+  const staged1 = path.join(stageDir, 'dl1-render.png');
+  const staged2 = path.join(stageDir, 'dl2-late.png');
+  await writeFile(staged1, 'image-bytes-1');
+  await writeFile(staged2, 'image-bytes-2');
+  const files = await Files.open(workspace);
+
+  const downloads: Array<Record<string, unknown>> = [];
+  const driver = new NativeComDriver({
+    browserId,
+    projectId: 'proj-grace',
+    origin: 'https://labs.google',
+    nativeUrl: 'http://127.0.0.1:1234',
+    token: 't'.repeat(32),
+    width: 1280,
+    height: 800,
+  });
+  (driver as unknown as { postBridge: (p: string) => Promise<unknown> }).postBridge = async (p: string) => {
+    if (p === '/v1/diagnostics') return { failed_requests: [], downloads: [...downloads], active: [] };
+    return { ok: true };
+  };
+  driver.evalRaw = async <T>() => null as T;
+
+  const actor = { session_id: 'sess-grace', label: 'Gemini' };
+  await driver.runAction(actor, async (epoch) => {
+    const check = () => driver.assertAgentControl(actor, epoch);
+    await driver.withDownloadCapture(async () => files, check, async () => {
+      // Simulate SPA async fetch: no download fires during click itself
+    });
+  });
+
+  // Delayed blob: download completes after withDownloadCapture returned
+  downloads.push({
+    seq: 1,
+    id: 'dl1',
+    filename: 'render.png',
+    path: staged1,
+    url: 'blob:https://labs.google/abc',
+    total_bytes: 13,
+    state: 'completed',
+    at: Date.now(),
+  });
+  const afterGrace = await driver.collectDiagnostics();
+  assert.equal(afterGrace.downloads?.[0]?.status, 'saved');
+  assert.ok(afterGrace.downloads?.[0]?.saved_path?.startsWith('crossnode-downloads/'));
+  assert.equal(await readFile(path.join(workspace, afterGrace.downloads![0]!.saved_path!), 'utf8'), 'image-bytes-1');
+  // Staged temp file must be unlinked after saving
+  await assert.rejects(() => access(staged1));
+
+  // Releasing the agent immediately revokes the grace window
+  await driver.releaseAgent('sess-grace');
+  downloads.push({
+    seq: 2,
+    id: 'dl2',
+    filename: 'late.png',
+    path: staged2,
+    url: 'blob:https://labs.google/def',
+    total_bytes: 13,
+    state: 'completed',
+    at: Date.now(),
+  });
+  const afterRelease = await driver.collectDiagnostics(afterGrace.next_diag_seq);
+  assert.equal(afterRelease.downloads?.[0]?.status, 'denied');
+  // Denied completed temp file outside capture is also cleaned up
+  await assert.rejects(() => access(staged2));
 });

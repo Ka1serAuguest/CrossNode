@@ -56,10 +56,10 @@
 .swarm-tl-row-head b { font: 600 13px/19px var(--sans); }
 .swarm-tl-row-head time { color: var(--quiet); font: 400 11px/16px var(--sans); font-variant-numeric: tabular-nums; flex: none; }
 .swarm-tl-row-detail {
-  font: 400 12.5px/19px var(--sans); color: var(--ink-2); display: -webkit-box;
+  font: 400 12px/19px var(--sans); color: var(--ink-2); display: -webkit-box;
   -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
-.swarm-tl-empty, .swarm-tl-note { color: var(--quiet); font: 400 11.5px/18px var(--sans); }
+.swarm-tl-empty, .swarm-tl-note { color: var(--quiet); font: 400 12px/18px var(--sans); }
 .swarm-tl-entry:is([data-kind=ask],[data-kind=sent]) .swarm-tl-note { color: var(--peer); }
 @media (prefers-reduced-motion: reduce) {
   .swarm-tl-row { transition: none; }
