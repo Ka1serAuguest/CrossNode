@@ -53,6 +53,20 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
   const [editing, setEditing] = useState(false);
   const [address, setAddress] = useState('');
   const [error, setError] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const attention = control?.attention;
+  const confirmSend = async (decision: 'approve' | 'reject') => {
+    if (attention?.reason !== 'send_confirmation_required' || confirming) return;
+    setConfirming(true);
+    try {
+      const result = await client.call('task_browsers.confirm_send', {
+        ...base, browser_id: browserId, confirmation_id: attention.confirmation_id, decision,
+      });
+      setControl(result.state);
+      setError(false);
+    } catch { setError(true); }
+    finally { setConfirming(false); }
+  };
   const [cookieModalOpen, setCookieModalOpen] = useState(false);
   const [cookieDomainCount, setCookieDomainCount] = useState(0);
   const hasCookieApi = Boolean(bridge.listCookies);
@@ -182,6 +196,15 @@ export function NativeEmbeddedBrowser({ base, browserId, active, initialState, a
         {cookieDomainCount > 0 ? <span className="native-cookie-badge">{cookieDomainCount}</span> : null}
       </button>}
       {owned && <Button small variant="quiet" onClick={handoff}>{tr('交还 Agent', 'Return to Agent')}</Button>}
+    </div>}
+    {attention && <div role="status" className="task-browser-control" style={{ background: 'rgba(220, 150, 20, 0.16)' }}>
+      {attention.reason === 'send_confirmation_required' ? <>
+        <span className="task-browser-controller" title={attention.prompt_preview}>
+          {tr('等待发送确认', 'Awaiting send approval')} · {attention.summary} {attention.prompt_preview}
+        </span>
+        <Button disabled={confirming} title={confirming ? tr('正在处理…', 'Saving decision…') : undefined} onClick={() => void confirmSend('approve')}>{tr('放行发送', 'Approve')}</Button>
+        <Button disabled={confirming} title={confirming ? tr('正在处理…', 'Saving decision…') : undefined} onClick={() => void confirmSend('reject')}>{tr('拒绝发送', 'Reject')}</Button>
+      </> : <span>{tr('请在下方浏览器中完成人工验证', 'Complete verification in the browser below.')}</span>}
     </div>}
     <div ref={slot} className="task-browser-viewport">
       {popup && <div className="embedded-browser-popup">

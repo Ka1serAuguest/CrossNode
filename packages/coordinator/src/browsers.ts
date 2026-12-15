@@ -1439,12 +1439,26 @@ export class Browsers {
   async closeProfile(profileId: string): Promise<void> {
     await this.daemonPool?.closeProfile(profileId);
   }
+  private async inspectNativeSendSubmission(host: Host, driver: NativeComDriver, step: BrowserActionStepInput, actor?: BrowserActor) {
+    await driver.refreshState();
+    if (step.action === 'dialog') return;
+    driver.assertNoDialog();
+    if (!actor) return;
+    await driver.refreshAttention();
+    driver.assertVerified();
+    if (['fill', 'type', 'upload', 'drop_files', 'select', 'check', 'uncheck'].includes(step.action)) driver.clearApprovedSend();
+    const recipe = this.resolveWebAiRecipe(host, driver.currentUrl());
+    if (recipe?.send_confirmation_required) return driver.inspectNativeSendSubmission(step, recipe);
+  }
+
   async snapshot(host: Host, id: string, options: BrowserSnapshotOptions = {}, actor?: BrowserActor) {
     const parsed = snapshotOptionsSchema.parse(options);
     const surface = this.get(host, id);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
       driver.observe(actor);
+      await driver.refreshState();
+      await driver.refreshAttention();
       const observed = driver.state();
       const effectiveDetail = options.detail ?? (actor ? 'compact' : parsed.detail);
       const initialRecipe = this.resolveWebAiRecipe(host, driver.currentUrl(), Boolean(observed.attention));
@@ -1464,7 +1478,7 @@ export class Browsers {
       }, Boolean(actor));
       this.rememberUrl(surface);
       const currentState = driver.state();
-      const diagnostics = driver.diagnostics();
+      const diagnostics = await driver.collectDiagnostics(parsed.diag_after);
       const recipe = this.resolveWebAiRecipe(host, snap.url, Boolean(currentState.attention));
       const trimmed = snap.text_truncated || snap.tree_truncated || snap.elements_truncated;
       return {
@@ -1639,9 +1653,11 @@ export class Browsers {
       const dest = isHistoryNav ? lower : publicBrowserTarget(trimmed, driver.currentUrl()).href;
       await driver.runAction(actor, async () => {
         try {
+          await driver.refreshState();
+          driver.assertNoDialog();
           await driver.navigateRaw(dest);
         } catch (error) {
-          if (error instanceof CrossnodeError && ['SCOPE_DENIED', 'INVALID_REQUEST', 'BROWSER_CLOSED'].includes(error.code)) {
+          if (error instanceof CrossnodeError && ['SCOPE_DENIED', 'INVALID_REQUEST', 'BROWSER_CLOSED', 'BROWSER_DIALOG_PENDING'].includes(error.code)) {
             throw error;
           }
           fail(
@@ -1748,11 +1764,20 @@ export class Browsers {
     const upload = this.uploadContext(host, actor, approvedUploadPaths);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
-      const nativeResult: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> = {};
+      const nativeResult: Pick<BrowserBatchStepOutcome, 'final_text' | 'final_text_truncated'> & {
+        blocked_for_confirmation?: boolean; action_executed?: boolean; attention?: BrowserAttention;
+      } = {};
       await driver.runAction(actor, async (epoch) => {
-        const outcome = await driver.executeStep(p, () => {
+        const attention = await this.inspectNativeSendSubmission(host, driver, p, actor);
+        if (attention) {
+          Object.assign(nativeResult, { blocked_for_confirmation: true, action_executed: false, attention });
+          return;
+        }
+        const check = () => {
           driver.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, epoch);
-        }, upload);
+        };
+        const outcome = await driver.withDownloadCapture(actor ? actor.resolveDownloadFiles : async () => host.files, check,
+          () => driver.executeStep(p, check, upload));
         if (outcome) Object.assign(nativeResult, outcome);
         this.event(surface, 'action.' + p.action, {
           ...(p.ref ? { ref: p.ref } : {}),
@@ -1780,7 +1805,7 @@ export class Browsers {
           title: current.title,
           snapshot_id: 0,
           ...nativeResult,
-          action_succeeded: true,
+          action_succeeded: !nativeResult.blocked_for_confirmation,
           snapshot_error: error instanceof Error ? error.message : String(error),
           page_revision: current.page_revision,
           doc_epoch: current.doc_epoch,
@@ -1796,8 +1821,8 @@ export class Browsers {
           text_truncated: false,
           elements: [],
           elements_truncated: false,
-          diagnostics: driver.diagnostics(),
-          pending_dialog: null,
+          diagnostics: driver.diagnostics(options.diag_after),
+          pending_dialog: driver.pendingDialog(),
           execution_node_id: host.config.node_id,
         };
       }
@@ -1964,7 +1989,11 @@ export class Browsers {
     const upload = this.uploadContext(host, actor, approvedUploadPaths);
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
-      const { outcomes, halted } = await driver.executeBatch(input, actor, upload);
+      const { outcomes, halted } = await driver.executeBatch(input, actor, upload,
+        step => this.inspectNativeSendSubmission(host, driver, step, actor),
+        actor ? actor.resolveDownloadFiles : async () => host.files);
+      const guidance = outcomes.findLast(o => o.recipe_fallback_guidance)?.recipe_fallback_guidance;
+      const blocked = outcomes.at(-1)?.error?.code === 'SEND_CONFIRMATION_REQUIRED';
       this.rememberUrl(surface);
       const batchSnapshotOpts: BrowserSnapshotOptions = {
         ...(actor && options.detail === undefined ? { detail: 'compact' as const } : {}),
@@ -1980,7 +2009,11 @@ export class Browsers {
           page_revision: driver.state().page_revision,
           doc_epoch: driver.getDocEpoch(),
           control: driver.state(),
+          diagnostics: driver.diagnostics(options.diag_after),
+          pending_dialog: driver.pendingDialog(),
         }),
+        ...(guidance ? { recipe_fallback_guidance: guidance } : {}),
+        ...(blocked ? { blocked_for_confirmation: true, action_executed: outcomes.some(o => o.status === 'succeeded'), attention: driver.currentAttention() } : {}),
         batch: {
           total_steps: input.steps.length,
           executed_steps: outcomes.length,
@@ -2175,6 +2208,9 @@ export class Browsers {
     if (surface.nativeCom) {
       const driver = surface.nativeCom;
       const result = await driver.runAction(actor, async () => {
+        await driver.refreshState();
+        driver.assertNoDialog();
+        await driver.refreshAttention();
         if (actor && this.resolveWebAiRecipe(host, driver.currentUrl())?.send_confirmation_required) {
           fail(
             'SCOPE_DENIED',
@@ -2226,30 +2262,14 @@ export class Browsers {
     actor?: BrowserActor,
   ) {
     const surface = this.get(host, id);
-    if (surface.nativeCom) {
-      const driver = surface.nativeCom;
-      if (actor) driver.observe(actor);
-      const state = driver.state();
-      return {
-        browser_id: id,
-        project_id: host.config.workspace.id,
-        viewport: { width: state.width, height: state.height },
-        device_scale_factor: state.device_scale_factor,
-        ...(input.is_mobile !== undefined ? { is_mobile: input.is_mobile } : {}),
-        ...(input.color_scheme !== undefined ? { color_scheme: input.color_scheme } : {}),
-        page_revision: state.page_revision,
-        doc_epoch: state.doc_epoch,
-        viewport_epoch: state.viewport_epoch,
-        control: state,
-      };
-    }
-    if (actor) surface.interaction.observe(actor);
+    const driver = surface.nativeCom ?? surface.interaction;
+    if (actor) driver.observe(actor);
     const presetDefaults = input.preset ? VIEWPORT_PRESETS[input.preset] : undefined;
     const width = input.width ?? presetDefaults?.width;
     const height = input.height ?? presetDefaults?.height;
     const device_scale_factor = input.device_scale_factor ?? presetDefaults?.device_scale_factor;
     const is_mobile = input.is_mobile ?? presetDefaults?.is_mobile;
-    const state = await surface.interaction.emulate({
+    const state = await driver.emulate({
       ...(width !== undefined ? { width } : {}),
       ...(height !== undefined ? { height } : {}),
       ...(device_scale_factor !== undefined ? { device_scale_factor } : {}),
@@ -2443,6 +2463,7 @@ export class Browsers {
       const driver = surface.nativeCom;
       driver.observe(actor);
       const observed = driver.state();
+      driver.assertNoDialog();
       const effectiveAnnotateRefs =
         options.annotate_refs !== undefined
           ? Boolean(options.annotate_refs)

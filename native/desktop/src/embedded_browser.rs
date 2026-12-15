@@ -562,6 +562,204 @@ mod win {
         proxy: String,
         env: ICoreWebView2Environment,
     }
+    type BridgeReply = oneshot::Sender<Result<Value, (u16, String)>>;
+    type DialogWaiter = Weak<RefCell<Option<BridgeReply>>>;
+
+    // An input or evaluation can open a modal before its own COM callback returns.
+    fn wake_dialog_waiters(waiters: &mut Vec<(bool, DialogWaiter)>, popup: bool, info: &Value) {
+        waiters.retain(|(target, weak)| {
+            let Some(slot) = weak.upgrade() else {
+                return false;
+            };
+            if *target != popup {
+                return true;
+            }
+            if let Some(sender) = slot.borrow_mut().take() {
+                let _ = sender.send(Ok(json!({"pending_dialog":info,"dialog_popup":popup})));
+            }
+            false
+        });
+    }
+
+    struct PendingDialog {
+        args: ICoreWebView2ScriptDialogOpeningEventArgs,
+        info: Value,
+        _finish: Deferral,
+    }
+
+    thread_local! {
+        static DIALOGS: RefCell<HashMap<(String, bool), PendingDialog>> = RefCell::default();
+    }
+
+    fn take_dialog(id: &str, popup: bool) -> Option<PendingDialog> {
+        DIALOGS.with_borrow_mut(|dialogs| dialogs.remove(&(id.to_owned(), popup)))
+    }
+
+    fn timestamp_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    #[derive(Default)]
+    struct Diagnostics {
+        seq: u64,
+        failed_requests: std::collections::VecDeque<Value>,
+        downloads: std::collections::VecDeque<Value>,
+        active: HashMap<String, ICoreWebView2DownloadOperation>,
+    }
+
+    impl Diagnostics {
+        fn push(&mut self, mut item: Value, download: bool) {
+            self.seq += 1;
+            item["seq"] = json!(self.seq);
+            item["at"] = json!(timestamp_ms());
+            let (ring, limit) = if download {
+                (&mut self.downloads, 50)
+            } else {
+                (&mut self.failed_requests, 100)
+            };
+            if ring.len() == limit {
+                ring.pop_front();
+            }
+            ring.push_back(item);
+        }
+
+        fn snapshot(&self, after: u64) -> Value {
+            let recent = |item: &&Value| item["seq"].as_u64().unwrap_or_default() > after;
+            json!({"next_seq":self.seq,
+                "failed_requests":self.failed_requests.iter().filter(recent).collect::<Vec<_>>(),
+                "downloads":self.downloads.iter().filter(recent).collect::<Vec<_>>(),
+                "active":self.active.keys().collect::<Vec<_>>()})
+        }
+    }
+
+    fn safe_download_name(raw: &str) -> String {
+        let leaf = raw
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches(['.', ' ']);
+        if leaf.is_empty() {
+            return "download.bin".into();
+        }
+        leaf.chars()
+            .take(100)
+            .map(|c| {
+                if c.is_control() || "<>:\"|?*".contains(c) {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
+    fn agent_input_active(until: Option<std::time::Instant>) -> bool {
+        until.is_some_and(|deadline| std::time::Instant::now() < deadline)
+    }
+
+    fn install_native_events(tab: &Rc<Tab>, core: &ICoreWebView2, popup: bool) -> ComResult<()> {
+        unsafe {
+            core.Settings()?.SetAreDefaultScriptDialogsEnabled(false)?;
+            let mut token = 0;
+            let weak = Rc::downgrade(tab);
+            core.add_ScriptDialogOpening(&ScriptDialogOpeningEventHandler::create(Box::new(move |_, args| {
+                let Some(tab) = weak.upgrade() else { return Ok(()) };
+                let args = args.ok_or(E_FAIL)?;
+                let finish = Deferral(args.GetDeferral()?);
+                let mut kind = COREWEBVIEW2_SCRIPT_DIALOG_KIND_ALERT;
+                args.Kind(&mut kind)?;
+                let ty = match kind {
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_CONFIRM => "confirm",
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_PROMPT => "prompt",
+                    COREWEBVIEW2_SCRIPT_DIALOG_KIND_BEFOREUNLOAD => "beforeunload",
+                    _ => "alert",
+                };
+                let mut text = PWSTR::null();
+                args.Message(&mut text)?;
+                let message = take_pwstr(text);
+                args.DefaultText(&mut text)?;
+                let info = json!({"id":uuid::Uuid::new_v4().to_string(),"opened_at":timestamp_ms(),
+                    "type":ty,"message":message,"default_value":take_pwstr(text)});
+                wake_dialog_waiters(&mut tab.dialog_waiters.borrow_mut(),popup,&info);
+                let pending = PendingDialog {args, info, _finish: finish};
+                drop(DIALOGS.with_borrow_mut(|d| d.insert((tab.id.clone(),popup),pending)));
+                tab.notify_nav_completed();
+                Ok(())
+            })), &mut token)?;
+            core.AddScriptToExecuteOnDocumentCreated(
+                &HSTRING::from(include_str!("embedded_browser_diag.js")),
+                &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+                    |status, _| status,
+                )),
+            )?;
+            let weak = Rc::downgrade(tab);
+            core.cast::<ICoreWebView2_2>()?.add_WebResourceResponseReceived(&WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(tab) = weak.upgrade() else { return Ok(()) };
+                let args = args.ok_or(E_FAIL)?;
+                let response = args.Response()?;
+                let mut status = 0;
+                response.StatusCode(&mut status)?;
+                if status >= 400 {
+                    let request = args.Request()?;
+                    let mut text = PWSTR::null();
+                    request.Uri(&mut text)?;
+                    let url = take_pwstr(text);
+                    request.Method(&mut text)?;
+                    let method = take_pwstr(text);
+                    response.ReasonPhrase(&mut text)?;
+                    tab.diagnostics.borrow_mut().push(json!({"url":url,"method":method,"status":status,"status_text":take_pwstr(text)}),false);
+                }
+                Ok(())
+            })), &mut token)?;
+            let weak = Rc::downgrade(tab);
+            core.cast::<ICoreWebView2_4>()?.add_DownloadStarting(&DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                let args = args.ok_or(E_FAIL)?;
+                args.SetHandled(true)?;
+                args.SetCancel(true)?;
+                let Some(tab) = weak.upgrade() else { return Ok(()) };
+                let mut text = PWSTR::null();
+                args.ResultFilePath(&mut text)?;
+                let filename = safe_download_name(&take_pwstr(text));
+                let id = uuid::Uuid::new_v4().to_string();
+                std::fs::create_dir_all(&tab.download_dir).map_err(|_| E_FAIL)?;
+                let path = tab.download_dir.join(format!("{id}-{filename}"));
+                args.SetResultFilePath(&HSTRING::from(path.as_os_str()))?;
+                let op = args.DownloadOperation()?;
+                op.Uri(&mut text)?;
+                let url = take_pwstr(text);
+                op.MimeType(&mut text)?;
+                let mime = take_pwstr(text);
+                let weak = Rc::downgrade(&tab);
+                let key = id.clone();
+                op.add_StateChanged(&StateChangedEventHandler::create(Box::new(move |sender,_| {
+                    let Some(tab) = weak.upgrade() else { return Ok(()) };
+                    let op = sender.ok_or(E_FAIL)?;
+                    let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                    op.State(&mut state)?;
+                    let outcome = match state {
+                        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED => "completed",
+                        COREWEBVIEW2_DOWNLOAD_STATE_INTERRUPTED => "failed",
+                        _ => return Ok(())
+                    };
+                    let mut bytes = -1;
+                    let _ = op.TotalBytesToReceive(&mut bytes);
+                    let mut diag = tab.diagnostics.borrow_mut();
+                    if diag.active.remove(&id).is_some() {
+                        diag.push(json!({"id":id,"popup":popup,"filename":filename,"path":path,"url":url,"mime_type":mime,"total_bytes":bytes,"state":outcome}),true);
+                    }
+                    Ok(())
+                })), &mut 0)?;
+                tab.diagnostics.borrow_mut().active.insert(key, op);
+                args.SetCancel(false)
+            })), &mut token)?;
+        }
+        Ok(())
+    }
+
     struct Tab {
         window: WebviewWindow,
         id: String,
@@ -572,9 +770,39 @@ mod win {
         visible: Cell<bool>,
         loading: Cell<bool>,
         revision: Cell<u64>,
+        dialog_waiters: RefCell<Vec<(bool, DialogWaiter)>>,
+        document_id: Cell<u64>,
+        agent_input_until: Cell<Option<std::time::Instant>>,
+        diagnostics: RefCell<Diagnostics>,
+        download_dir: PathBuf,
         nav_waiters: RefCell<Vec<oneshot::Sender<()>>>,
     }
     impl Tab {
+        fn watch_dialog(
+            &self,
+            popup: bool,
+            sender: BridgeReply,
+        ) -> Option<Rc<RefCell<Option<BridgeReply>>>> {
+            let slot = Rc::new(RefCell::new(Some(sender)));
+            let mut waiters = self.dialog_waiters.borrow_mut();
+            waiters.retain(|(_, w)| w.strong_count() > 0);
+            waiters.push((popup, Rc::downgrade(&slot)));
+            let open =
+                DIALOGS.with_borrow(|d| d.get(&(self.id.clone(), popup)).map(|p| p.info.clone()));
+            if let Some(info) = open {
+                wake_dialog_waiters(&mut waiters, popup, &info);
+                return None;
+            }
+            Some(slot)
+        }
+
+        fn mark_agent_input(&self, duration: Duration) {
+            self.agent_input_until
+                .set(Some(std::time::Instant::now() + duration));
+        }
+        fn is_agent_input_active(&self) -> bool {
+            agent_input_active(self.agent_input_until.get())
+        }
         // Async IPC calls can arrive out of order during a drag or a stage remount.
         fn accept(&self, revision: Option<u64>) -> bool {
             if let Some(next) = revision {
@@ -612,6 +840,7 @@ mod win {
             );
         }
         fn close_popup(&self) -> ComResult<()> {
+            drop(take_dialog(&self.id, true));
             let old = self.popup.take();
             drop(old);
             self.popup_state("");
@@ -667,6 +896,9 @@ mod win {
                     "can_go_back": back.as_bool(),
                     "can_go_forward": forward.as_bool(),
                     "loading": self.loading.get(),
+                    "document_id":self.document_id.get(),
+                    "pending_dialog":DIALOGS.with_borrow(|d| d.get(&(self.id.clone(),popup_open)).or_else(|| d.get(&(self.id.clone(),false))).map(|p| p.info.clone())),
+                    "dialog_popup":popup_open && DIALOGS.with_borrow(|d| d.contains_key(&(self.id.clone(),true))),
                     "popup_open": popup_open,
                     "popup_url": popup_url,
                 }))
@@ -758,6 +990,9 @@ mod win {
         unsafe {
             let core = view.0.CoreWebView2()?;
             let settings = core.Settings()?;
+            if tab.profile.mode == BridgeMode::NativeCom {
+                install_native_events(tab, &core, popup)?;
+            }
             settings.SetAreDefaultContextMenusEnabled(true)?;
             settings.SetAreDevToolsEnabled(false)?;
             settings.SetIsWebMessageEnabled(false)?;
@@ -783,7 +1018,7 @@ mod win {
                         if popup {
                             tab.close_popup()?
                         } else {
-                            TABS.with_borrow_mut(|tabs| tabs.remove(&tab.id));
+                            remove(&tab.id);
                         }
                     }
                     Ok(())
@@ -793,7 +1028,10 @@ mod win {
             let weak = Rc::downgrade(tab);
             view.0.add_GotFocus(
                 &FocusChangedEventHandler::create(Box::new(move |_, _| {
-                    if let Some(tab) = weak.upgrade() && tab.visible.get() {
+                    if let Some(tab) = weak.upgrade()
+                        && tab.visible.get()
+                        && !tab.is_agent_input_active()
+                    {
                         tab.emit("focus", json!({}));
                     }
                     Ok(())
@@ -801,6 +1039,18 @@ mod win {
                 &mut token,
             )?;
             let weak = Rc::downgrade(tab);
+            if !popup {
+                let weak = Rc::downgrade(tab);
+                core.add_ContentLoading(
+                    &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                        if let Some(t) = weak.upgrade() {
+                            t.document_id.set(t.document_id.get().wrapping_add(1));
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )?;
+            }
             core.add_NavigationStarting(
                 &NavigationStartingEventHandler::create(Box::new(move |sender, args| {
                     let args = args.ok_or(E_FAIL)?;
@@ -1335,7 +1585,7 @@ mod win {
         use_popup: bool,
         step: InputProtocolStep,
         timeout: Duration,
-    ) -> Result<(), (u16, String)> {
+    ) -> Result<bool, (u16, String)> {
         invoke_cdp_method_json(
             window,
             browser_id,
@@ -1344,7 +1594,7 @@ mod win {
             step.params.to_string(),
             timeout,
         )
-        .map(|_| ())
+        .map(|reply| !reply["pending_dialog"].is_null())
     }
 
     fn invoke_cdp_method_json(
@@ -1370,7 +1620,15 @@ mod win {
                         return;
                     }
                 };
-                let tx_slot = Rc::new(RefCell::new(Some(tx)));
+                let tx_slot = if method_name.starts_with("Input.") {
+                    let Some(slot) = t.watch_dialog(use_popup, tx) else {
+                        return;
+                    };
+                    t.mark_agent_input(Duration::from_millis(200));
+                    slot
+                } else {
+                    Rc::new(RefCell::new(Some(tx)))
+                };
                 let cb_slot = tx_slot.clone();
                 let call_res = unsafe {
                     core.CallDevToolsProtocolMethod(
@@ -1615,7 +1873,9 @@ mod win {
                         params["button"] = json!("left");
                         params["clickCount"] = json!(1);
                     }
-                    call("Input.dispatchMouseEvent", params)?;
+                    if !call("Input.dispatchMouseEvent", params)?["pending_dialog"].is_null() {
+                        return Err((409, err("Browser dialog pending")));
+                    }
                 }
                 let data = wait_with_timeout(p.timeout, event)?;
                 // A trusted click may navigate before the chooser event arrives.
@@ -1706,6 +1966,58 @@ mod win {
         }
     }
 
+    fn parse_dialog_payload(body: &Value) -> Result<(bool, Option<String>), (u16, String)> {
+        let accept = body["accept"]
+            .as_bool()
+            .ok_or_else(|| (400, err("Missing boolean accept")))?;
+        let prompt = body
+            .get("prompt_text")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| (400, err("Invalid prompt_text")))
+            })
+            .transpose()?;
+        Ok((accept, prompt))
+    }
+
+    fn parse_emulate_payload(
+        body: &Value,
+    ) -> Result<(Option<Value>, Option<Value>), (u16, String)> {
+        let media = match body.get("color_scheme") {
+            None => None,
+            Some(Value::Null) => Some(json!({"features":[]})),
+            Some(v) => Some(match v.as_str() {
+                Some("dark" | "light") => {
+                    json!({"features":[{"name":"prefers-color-scheme","value":v}]})
+                }
+                Some("no-preference") => json!({"features":[]}),
+                _ => return Err((400, err("Invalid color_scheme"))),
+            }),
+        };
+        let number = |key: &str, default: f64| {
+            body.get(key).map_or(Ok(default), |v| {
+                v.as_f64().ok_or_else(|| (400, format!("Invalid {key}")))
+            })
+        };
+        let metrics = if ["width", "height", "device_scale_factor", "is_mobile"]
+            .iter()
+            .any(|k| body.get(k).is_some())
+        {
+            let mobile = body.get("is_mobile").map_or(Ok(false), |v| {
+                v.as_bool().ok_or_else(|| (400, err("Invalid is_mobile")))
+            })?;
+            Some(
+                json!({"width":number("width",1280.)?.clamp(240.,3840.) as u32,
+                "height":number("height",720.)?.clamp(240.,3840.) as u32,
+                "deviceScaleFactor":number("device_scale_factor",1.)?.clamp(0.5,4.),"mobile":mobile}),
+            )
+        } else {
+            None
+        };
+        Ok((metrics, media))
+    }
+
     fn dispatch_bridge_endpoint(
         window: &WebviewWindow,
         path: &str,
@@ -1742,6 +2054,61 @@ mod win {
                     }
                 });
                 wait_with_timeout(Duration::from_secs(20), rx)?
+            }
+            "/v1/dialog" => {
+                let (accept, prompt) = parse_dialog_payload(body)?;
+                let popup = body["use_popup"].as_bool().unwrap_or(false);
+                let bid = browser_id.clone();
+                run_main_async(window, Duration::from_secs(5), move |tx| {
+                    let result = take_dialog(&bid, popup)
+                        .ok_or_else(|| (409, err("No pending dialog")))
+                        .and_then(|pending| unsafe {
+                            if accept {
+                                if pending.info["type"] == "prompt"
+                                    && let Some(text) = prompt
+                                {
+                                    pending
+                                        .args
+                                        .SetResultText(&HSTRING::from(text))
+                                        .map_err(|e| (500, err(e)))?;
+                                }
+                                pending.args.Accept().map_err(|e| (500, err(e)))?;
+                            }
+                            Ok(())
+                        });
+                    let _ = tx.send(result);
+                })?;
+                Ok(json!({"ok":true,"handled":true,"state":bridge_tab_state(window,browser_id)?}))
+            }
+            "/v1/diagnostics" => {
+                let after = body["after_seq"].as_u64().unwrap_or_default();
+                run_main_async(window, Duration::from_secs(5), move |tx| {
+                    let _ = tx.send(
+                        tab(&browser_id)
+                            .map(|t| t.diagnostics.borrow().snapshot(after))
+                            .ok_or_else(|| (404, err("Tab not found"))),
+                    );
+                })
+            }
+            "/v1/emulate" => {
+                let (metrics, media) = parse_emulate_payload(body)?;
+                let popup = body["use_popup"].as_bool().unwrap_or(false);
+                for (method, params) in [
+                    ("Emulation.setDeviceMetricsOverride", metrics),
+                    ("Emulation.setEmulatedMedia", media),
+                ] {
+                    if let Some(params) = params {
+                        invoke_cdp_method_json(
+                            window,
+                            &browser_id,
+                            popup,
+                            method,
+                            params.to_string(),
+                            Duration::from_secs(5),
+                        )?;
+                    }
+                }
+                Ok(json!({"ok":true,"state":bridge_tab_state(window,browser_id)?}))
             }
             "/v1/upload" => upload_files(
                 window,
@@ -1790,7 +2157,9 @@ mod win {
                     let state = bridge_tab_state(window, browser_id.clone())?;
                     let cur_url = state["url"].as_str().unwrap_or("");
                     let still_loading = state["loading"].as_bool().unwrap_or(false);
-                    if !cur_url.is_empty() && cur_url != "about:blank" {
+                    if !state["pending_dialog"].is_null()
+                        || (!cur_url.is_empty() && cur_url != "about:blank")
+                    {
                         return Ok(state);
                     }
                     if !still_loading {
@@ -1913,7 +2282,7 @@ mod win {
                     .ok_or_else(|| (400, err("Missing script")))?
                     .to_owned();
                 let use_popup = body["use_popup"].as_bool().unwrap_or(false);
-                let result_json = run_main_async(window, Duration::from_secs(15), move |tx| {
+                run_main_async(window, Duration::from_secs(15), move |tx| {
                     let Some(t) = tab(&browser_id) else {
                         let _ = tx.send(Err((404, err("Tab not found"))));
                         return;
@@ -1925,24 +2294,58 @@ mod win {
                             return;
                         }
                     };
+                    let Some(slot) = t.watch_dialog(use_popup, tx) else {
+                        return;
+                    };
                     let _ = unsafe {
                         core.ExecuteScript(
                             &HSTRING::from(script),
                             &ExecuteScriptCompletedHandler::create(Box::new(
                                 move |status, data| {
-                                    let out = status.map(|_| data).map_err(|e| (500, err(e)));
-                                    let _ = tx.send(out);
+                                    if let Some(tx) = slot.borrow_mut().take() {
+                                        let out = status
+                                            .map(|_| json!({"result_json":data}))
+                                            .map_err(|e| (500, err(e)));
+                                        let _ = tx.send(out);
+                                    }
                                     Ok(())
                                 },
                             )),
                         )
                     };
-                })?;
-                Ok(json!({ "result_json": result_json }))
+                })
             }
             "/v1/screenshot" => {
                 let format = body["format"].as_str().unwrap_or("auto");
                 let use_popup = body["use_popup"].as_bool().unwrap_or(false);
+                let full_page = body["full_page"].as_bool().unwrap_or(false);
+                if full_page {
+                    let fmt = match format {
+                        "auto" | "png" => "png",
+                        "jpeg" => "jpeg",
+                        _ => return Err((400, err("Unsupported screenshot format"))),
+                    };
+                    let mut params =
+                        json!({"format":fmt,"captureBeyondViewport":true,"fromSurface":true});
+                    if fmt == "jpeg" {
+                        params["quality"] = json!(85);
+                    }
+                    let result = invoke_cdp_method_json(
+                        window,
+                        &browser_id,
+                        use_popup,
+                        "Page.captureScreenshot",
+                        params.to_string(),
+                        Duration::from_secs(15),
+                    )?;
+                    let data = result["data"]
+                        .as_str()
+                        .ok_or_else(|| (500, err("Missing screenshot data")))?;
+                    let len = data.trim_end_matches('=').len() * 3 / 4;
+                    return Ok(
+                        json!({"base64":data,"mime_type":format!("image/{fmt}"),"bytes":len}),
+                    );
+                }
                 let (bytes, mime_type) = match format {
                     "png" => (
                         capture_tab_preview(
@@ -2001,13 +2404,15 @@ mod win {
                     if remain.is_zero() {
                         return Err((504, err("WebView2 input sequence timed out")));
                     }
-                    invoke_whitelisted_input_step(
+                    if invoke_whitelisted_input_step(
                         window,
                         &browser_id,
                         use_popup,
                         step,
                         remain.min(Duration::from_secs(5)),
-                    )?;
+                    )? {
+                        break;
+                    }
                 }
                 let state = bridge_tab_state(window, browser_id)?;
                 Ok(json!({ "ok": true, "state": state }))
@@ -2030,6 +2435,7 @@ mod win {
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            409 => "Conflict",
             413 => "Payload Too Large",
             503 => "Service Unavailable",
             504 => "Gateway Timeout",
@@ -2236,6 +2642,14 @@ mod win {
                             }
                             let tab = Rc::new(Tab {
                                 window: self.window,
+                                dialog_waiters: RefCell::default(),
+                                document_id: Cell::new(0),
+                                agent_input_until: Cell::new(None),
+                                diagnostics: RefCell::default(),
+                                download_dir: std::env::temp_dir()
+                                    .join("crossnode-webview-downloads")
+                                    .join(&self.id)
+                                    .join(uuid::Uuid::new_v4().to_string()),
                                 id: self.id,
                                 profile,
                                 main,
@@ -2470,6 +2884,20 @@ mod win {
         result
     }
     fn remove(id: &str) {
+        drop(take_dialog(id, false));
+        drop(take_dialog(id, true));
+        if let Some(t) = tab(id) {
+            let active = std::mem::take(&mut t.diagnostics.borrow_mut().active);
+            for op in active.into_values() {
+                unsafe {
+                    let _ = op.Cancel();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&t.download_dir);
+            if let Some(parent) = t.download_dir.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
         drop(TABS.with_borrow_mut(|tabs| tabs.remove(id)));
     }
     async fn apply(
@@ -2944,7 +3372,9 @@ mod win {
                 }
             }
             WindowEvent::Destroyed => {
-                drop(TABS.with_borrow_mut(std::mem::take));
+                for id in TABS.with_borrow(|tabs| tabs.keys().cloned().collect::<Vec<_>>()) {
+                    remove(&id);
+                }
                 if let Some(manager) = cleanup_window.try_state::<EmbeddedBrowserManager>() {
                     manager.shutdown_bridge();
                 }
@@ -2955,6 +3385,72 @@ mod win {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn dialog_payload_validation() {
+            assert_eq!(
+                parse_dialog_payload(&json!({"accept":true,"prompt_text":"ok"})).unwrap(),
+                (true, Some("ok".into()))
+            );
+            assert_eq!(
+                parse_dialog_payload(&json!({"accept":false})).unwrap(),
+                (false, None)
+            );
+            assert!(parse_dialog_payload(&json!({"accept":1})).is_err());
+            assert!(parse_dialog_payload(&json!({"accept":true,"prompt_text":false})).is_err());
+        }
+
+        #[test]
+        fn emulate_payload_validation() {
+            let (metrics,media)=parse_emulate_payload(&json!({"width":1,"height":9000,"device_scale_factor":8,"is_mobile":true,"color_scheme":"dark"})).unwrap();
+            assert_eq!(
+                metrics.unwrap(),
+                json!({"width":240,"height":3840,"deviceScaleFactor":4.0,"mobile":true})
+            );
+            assert_eq!(media.unwrap()["features"][0]["value"], "dark");
+            assert_eq!(
+                parse_emulate_payload(&json!({"color_scheme":null})).unwrap(),
+                (None, Some(json!({"features":[]})))
+            );
+            assert!(parse_emulate_payload(&json!({"width":"x"})).is_err());
+            assert!(parse_emulate_payload(&json!({"color_scheme":"blue"})).is_err());
+        }
+
+        #[test]
+        fn modal_wakes_only_matching_requests() {
+            let (tx, mut rx) = oneshot::channel();
+            let slot = Rc::new(RefCell::new(Some(tx)));
+            let mut waiters = vec![(true, Rc::downgrade(&slot))];
+            let info = json!({"type":"prompt"});
+            wake_dialog_waiters(&mut waiters, false, &info);
+            assert!(rx.try_recv().is_err());
+            wake_dialog_waiters(&mut waiters, true, &info);
+            assert_eq!(rx.try_recv().unwrap().unwrap()["pending_dialog"], info);
+            assert!(waiters.is_empty());
+            assert!(slot.borrow().is_none());
+        }
+
+        #[test]
+        fn synthetic_focus_window() {
+            assert!(!agent_input_active(None));
+            assert!(agent_input_active(Some(
+                std::time::Instant::now() + Duration::from_millis(200)
+            )));
+            assert!(!agent_input_active(Some(std::time::Instant::now())));
+        }
+
+        #[test]
+        fn diagnostics_ring_and_paths() {
+            let mut d = Diagnostics::default();
+            for _ in 0..110 {
+                d.push(json!({}), false);
+                d.push(json!({}), true);
+            }
+            assert_eq!(d.downloads.len(), 50);
+            assert_eq!(d.failed_requests.len(), 100);
+            assert_eq!(d.snapshot(219)["downloads"][0]["seq"], 220);
+            assert_eq!(safe_download_name("../folder/file?.txt"), "file_.txt");
+        }
+
         #[test]
         fn upload_payload_validation() {
             let dir = std::env::temp_dir().join(format!(

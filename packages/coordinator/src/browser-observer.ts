@@ -56,6 +56,7 @@ export interface BrowserPendingDialog {
 export interface BrowserDownloadEntry {
   seq: number;
   filename: string;
+  saved_path?: string;
   relative_path?: string;
   size_bytes?: number;
   url: string;
@@ -126,7 +127,7 @@ const DIALOG_MESSAGE_LIMIT = 1000;
 const DIALOG_DEFAULT_VALUE_LIMIT = 500;
 const DEFAULT_SNAPSHOT_LIMIT = 20;
 
-function sanitizeText(raw: string, maxChars: number): string {
+export function sanitizeText(raw: string, maxChars: number): string {
   // Strip non-printable ASCII control characters except tab and newline, normalize CRLF.
   const cleaned = raw
     .replace(/\r\n?/g, '\n')
@@ -135,7 +136,7 @@ function sanitizeText(raw: string, maxChars: number): string {
   return `${cleaned.slice(0, maxChars - 1)}…`;
 }
 
-function sanitizeDiagnosticUrl(rawUrl: string): string {
+export function sanitizeDiagnosticUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
   try {
@@ -162,7 +163,7 @@ function sanitizeDiagnosticUrl(rawUrl: string): string {
   }
 }
 
-function sanitizeEmbeddedUrls(text: string): string {
+export function sanitizeEmbeddedUrls(text: string): string {
   return text.replace(/https?:\/\/[^\s"'`<>)\]]+/gi, (match) => {
     let core = match;
     let suffix = '';

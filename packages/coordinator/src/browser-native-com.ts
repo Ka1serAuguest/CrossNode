@@ -4,10 +4,10 @@ import {
   shouldUseFastCursor, type BrowserVisualStepInput,
   actionVisual, buildLocatedVisualCursorScript, type BrowserVisualTargetBox,
 } from './browser-visual-overlay.ts';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { open, realpath, lstat, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { ownerUploadPayload, resolveUploadPaths, type UploadContext } from './browser-actions.ts';
-import type { BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
+import { VIEWPORT_PRESETS, type BrowserEmulateInput, ownerUploadPayload, resolveUploadPaths, type UploadContext } from './browser-actions.ts';
+import type { BrowserAttention, BrowserSendConfirmation, WebAiHubSiteKey, WebAiRecipe, BrowserUploadProgress } from '../../contracts/src/browser-target.ts';
 import type { StageFiles } from './browser-live.ts';
 import { webAiRecipe } from './browser-web-ai-hub.ts';
 import { snapshotPriorityScript } from './browser-snapshot-priority.ts';
@@ -24,7 +24,10 @@ import type { BrowserActionStepInput, BrowserBatchStepOutcome, BrowserEvalInput,
 import type { BrowserAxElement } from './browser-ax.ts';
 import { AGENT_LEASE_MS, type BrowserActor, type BrowserLiveFrame, type BrowserLiveState } from './browser-live.ts';
 import { publicBrowserTarget } from './browser-network.ts';
-import type { BrowserDiagnosticsSummary } from './browser-observer.ts';
+import { sanitizeDiagnosticUrl, sanitizeDownloadFilename, sanitizeEmbeddedUrls, sanitizeText, type BrowserDownloadEntry } from './browser-observer.ts';
+import type { Files } from '../../p0-host/src/files.ts';
+import { maxAttachmentBytes, maxRpcAttachmentBytes } from './artifacts.ts';
+import type { BrowserDiagnosticsSummary, BrowserPendingDialog } from './browser-observer.ts';
 
 const OWNER_LEASE_MS = 30_000;
 const AUTOMATIC_OWNER_IDLE_MS = 2_500;
@@ -251,6 +254,9 @@ export interface NativeComBridgeState {
   can_go_forward: boolean;
   loading: boolean;
   popup_open: boolean;
+  pending_dialog?: BrowserPendingDialog | null;
+  document_id?: number;
+  dialog_popup?: boolean;
   popup_url: string;
 }
 
@@ -307,15 +313,36 @@ function truncateUtf8(str: string, maxBytes: number): string {
   return buf.subarray(0, end).toString('utf8');
 }
 
-function emptyDiagnostics(): BrowserDiagnosticsSummary {
-  return {
-    console_errors: [],
-    page_errors: [],
-    failed_requests: [],
-    pending_dialog: null,
-    next_diag_seq: 0,
-    dropped: false,
-  };
+interface StagedDownload {
+  popup?: boolean;
+  id: string;
+  seq: number;
+  path: string;
+  filename: string;
+  url: string;
+  at: number;
+  total_bytes: number;
+  state: 'completed' | 'failed';
+}
+interface NativeDiagnostics {
+  failed_requests: { seq: number; method: string; url: string; status: number; status_text: string; at: number }[];
+  downloads: StagedDownload[];
+  active?: string[];
+  next_seq: number;
+}
+interface PageDiagnostic { seq: number; message?: string; text?: string; at: number }
+interface PageDiagnostics {
+  documentId: string;
+  console_errors: PageDiagnostic[];
+  page_errors: PageDiagnostic[];
+}
+
+type DiagnosticKind = 'console_errors' | 'page_errors' | 'failed_requests' | 'downloads';
+type DiagnosticEntry<K extends DiagnosticKind> = NonNullable<BrowserDiagnosticsSummary[K]>[number];
+
+function diagnosticTime(at: number) {
+  const date = new Date(at);
+  return Number.isFinite(date.getTime()) ? date.toISOString() : new Date().toISOString();
 }
 
 function parseEvalJsonResult(resultJson: string): unknown {
@@ -764,22 +791,7 @@ function uploadTargetScript(step: NativeComActionStepInput, inspect: boolean, or
   })()`;
 }
 
-function buildLocateTargetScript(spec: InputTarget): string {
-  if (spec.point) {
-    const { x, y } = spec.point;
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      fail('INVALID_REQUEST', 'Point coordinates must be finite numbers.');
-    }
-    return JSON.stringify({ ok: true, x, y, alreadyFocused: false });
-  }
-  const payload = JSON.stringify({
-    ref: spec.ref ?? null,
-    selector: spec.selector ?? null,
-    allowActiveElement: Boolean(spec.allowActiveElement),
-  });
-  return `(() => {
-    const spec = ${payload};
-    function isInternalOverlay(el) {
+const DEEP_QUERY_SCRIPT = `    function isInternalOverlay(el) {
       return el instanceof Element && (
         el.getAttribute('data-crossnode-agent-cursor') === '1' ||
         el.getAttribute('data-crossnode-som') === '1'
@@ -811,6 +823,24 @@ function buildLocateTargetScript(spec: InputTarget): string {
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
     }
+`;
+
+function buildLocateTargetScript(spec: InputTarget): string {
+  if (spec.point) {
+    const { x, y } = spec.point;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      fail('INVALID_REQUEST', 'Point coordinates must be finite numbers.');
+    }
+    return JSON.stringify({ ok: true, x, y, alreadyFocused: false });
+  }
+  const payload = JSON.stringify({
+    ref: spec.ref ?? null,
+    selector: spec.selector ?? null,
+    allowActiveElement: Boolean(spec.allowActiveElement),
+  });
+  return `(() => {
+    const spec = ${payload};
+    ${DEEP_QUERY_SCRIPT}
     function viewportCenter(el) {
       const rect = el.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
@@ -1336,6 +1366,14 @@ export class NativeComDriver {
   private pageRevision = 1;
   private docEpoch = 1;
   private viewportEpoch = 1;
+  private deviceScaleFactor = 1;
+  private mobile = false;
+  private dialog: BrowserPendingDialog | null = null;
+  private documentId?: number;
+  private dialogPopup = false;
+  private verificationAttention = false;
+  private pendingSendConfirmation?: BrowserSendConfirmation & { doc_epoch: number };
+  private approvedSend?: { site: WebAiHubSiteKey; doc_epoch: number; prompt_preview: string; expires_at: number };
   private width: number;
   private height: number;
   private ownerId: string | null = null;
@@ -1430,10 +1468,124 @@ export class NativeComDriver {
     }
   }
 
+  pendingDialog() { return this.dialog && { ...this.dialog }; }
+
+  assertNoDialog() {
+    if (this.dialog) fail('BROWSER_DIALOG_PENDING', 'Resolve the pending browser dialog with action "dialog" before continuing.');
+  }
+
+  async emulate(input: Omit<BrowserEmulateInput, 'color_scheme'> & { color_scheme?: BrowserEmulateInput['color_scheme'] | 'no-preference' | null }) {
+    this.assertNoDialog();
+    const preset = input.preset && VIEWPORT_PRESETS[input.preset];
+    const width = Math.round(Math.max(240, Math.min(3840, input.width ?? preset?.width ?? this.width)));
+    const height = Math.round(Math.max(240, Math.min(3840, input.height ?? preset?.height ?? this.height)));
+    const device_scale_factor = Math.max(0.5, Math.min(4, input.device_scale_factor ?? preset?.device_scale_factor ?? this.deviceScaleFactor));
+    const is_mobile = input.is_mobile ?? preset?.is_mobile ?? this.mobile;
+    const metrics = preset || [input.width, input.height, input.device_scale_factor, input.is_mobile].some(v => v !== undefined);
+    const result = await this.postBridge<{ state: NativeComBridgeState }>('/v1/emulate', {
+      ...(metrics ? { width, height, device_scale_factor, is_mobile } : {}),
+      color_scheme: input.color_scheme === 'system' ? null : input.color_scheme,
+    });
+    if (metrics) {
+      this.width = width;
+      this.height = height;
+      this.deviceScaleFactor = device_scale_factor;
+      this.mobile = is_mobile;
+    }
+    this.viewportEpoch++;
+    this.pageRevision++;
+    this.applyBridgeState(result.state);
+    this.emitState();
+    return this.state();
+  }
+
+  currentAttention(): BrowserAttention | undefined {
+    if (this.verificationAttention) return { reason: 'human_attention_required' };
+    const pending = this.pendingSendConfirmation;
+    if (!pending || pending.doc_epoch !== this.docEpoch) return;
+    const { confirmation_id, site, action, summary, prompt_preview, requested_at } = pending;
+    return { reason: 'send_confirmation_required', confirmation_id, site, action, summary, prompt_preview, requested_at };
+  }
+
+  requestSendConfirmation(input: Omit<BrowserSendConfirmation, 'confirmation_id' | 'requested_at'> & { doc_epoch: number }) {
+    this.requireOpen();
+    this.assertVerified();
+    const prev = this.pendingSendConfirmation;
+    const prompt_preview = input.prompt_preview.slice(0, 500);
+    const reuse = prev && prev.site === input.site && prev.doc_epoch === input.doc_epoch && prev.prompt_preview === prompt_preview;
+    const confirmation_id = reuse ? prev.confirmation_id : 'confirm_' + randomUUID().replaceAll('-', '').slice(0, 12);
+    this.pendingSendConfirmation = { ...input, confirmation_id, prompt_preview, summary: input.summary.slice(0, 240),
+      requested_at: reuse ? prev.requested_at : new Date().toISOString() };
+    this.clearApprovedSend();
+    if (!reuse) this.record?.('send_confirmation.requested', { confirmation_id, site: input.site, action: input.action });
+    this.emitState();
+    return this.currentAttention() as Extract<BrowserAttention, { reason: 'send_confirmation_required' }>;
+  }
+
+  resolveSendConfirmation(confirmationId: string, decision: 'approve' | 'reject') {
+    this.requireOpen();
+    this.assertVerified();
+    const pending = this.pendingSendConfirmation;
+    if (!pending || pending.doc_epoch !== this.docEpoch || pending.confirmation_id !== confirmationId)
+      fail('VERSION_CONFLICT', 'Pending send confirmation does not match or has already been resolved.');
+    this.pendingSendConfirmation = undefined;
+    const { site, doc_epoch, prompt_preview, confirmation_id } = pending;
+    this.approvedSend = decision === 'approve' ? { site, doc_epoch, prompt_preview, expires_at: Date.now() + 300_000 } : undefined;
+    this.record?.('send_confirmation.' + (decision === 'approve' ? 'approved' : 'rejected'), { confirmation_id, site });
+    void this.showVisualCursor({ mode: 'thinking', label: this.agentLabel + ' 思考中…' });
+    this.emitState();
+    return { decision, confirmation_id, state: this.state() };
+  }
+
+  consumeApprovedSend(site: WebAiHubSiteKey, docEpoch: number, promptPreview: string) {
+    const approved = this.approvedSend;
+    this.clearApprovedSend();
+    return Boolean(approved && approved.expires_at >= Date.now() && approved.site === site &&
+      approved.doc_epoch === docEpoch && approved.prompt_preview === promptPreview);
+  }
+
+  clearApprovedSend() { this.approvedSend = undefined; }
+
+  assertVerified() {
+    if (this.verificationAttention)
+      fail('BROWSER_OWNER_CONTROLLED', 'human_attention_required: complete verification in the task browser before continuing.');
+  }
+
+  async refreshAttention() {
+    if (this.dialog || this.closed) return;
+    const probe = await this.evalRaw<{ visible: boolean }>(`({ visible: (() => {
+      if (/^(?:just a moment|attention required!.*cloudflare|security verification|请稍候|正在进行安全验证)/i.test(document.title)) return true;
+      return Array.from(document.querySelectorAll('#challenge-running, #challenge-stage, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha/api2/bframe"], iframe[src*="hcaptcha.com"][src*="challenge"], [role="dialog"] iframe[title*="captcha" i]')).some(el => {
+        const box = el.getBoundingClientRect(), style = getComputedStyle(el);
+        return box.width > 1 && box.height > 1 && style.visibility !== 'hidden' && style.opacity !== '0';
+      });
+    })() })`, false, 1500).catch(() => null);
+    const visible = probe?.visible;
+    if (typeof visible !== 'boolean' || visible === this.verificationAttention) return;
+    this.verificationAttention = visible;
+    this.record?.(visible ? 'human_attention_required' : 'verification.cleared', {});
+    this.emitState();
+    await this.showVisualCursor({ mode: 'thinking', label: this.agentLabel });
+  }
+
   private applyBridgeState(next: Partial<NativeComBridgeState>): void {
     let changed = false;
-    if (typeof next.url === 'string' && next.url.trim().length > 0 && next.url !== this.url) {
-      this.url = next.url;
+    if ('pending_dialog' in next) {
+      const info = next.pending_dialog;
+      this.dialogPopup = next.dialog_popup ?? Boolean(next.popup_open);
+      this.dialog = info ? {
+        ...info, id: info.id ?? this.dialog?.id ?? randomUUID(),
+        opened_at: new Date(info.opened_at ?? Date.now()).toISOString(),
+        message: info.message.slice(0, 1000), default_value: (info.default_value ?? '').slice(0, 500),
+      } : null;
+    }
+    const newDocument = next.document_id !== undefined && this.documentId !== undefined && this.documentId !== next.document_id;
+    this.documentId = next.document_id ?? this.documentId;
+    if (newDocument || (typeof next.url === 'string' && next.url.trim().length > 0 && next.url !== this.url)) {
+      this.url = next.url || this.url;
+      this.pendingSendConfirmation = undefined;
+      this.clearApprovedSend();
+      this.verificationAttention = false;
       this.docEpoch++;
       this.pageRevision++;
       changed = true;
@@ -1516,6 +1668,8 @@ export class NativeComDriver {
 
   private mapBridgeError(status: number, parsed: Record<string, unknown>): CrossnodeError {
     const msg = typeof parsed.error === 'string' && parsed.error ? parsed.error : `Native COM bridge HTTP ${status}`;
+    if (status === 409 && msg === 'No pending dialog') return new CrossnodeError('NOT_FOUND', msg);
+    if (status === 409 && msg === 'Browser dialog pending') return new CrossnodeError('BROWSER_DIALOG_PENDING', msg);
     if (status === 403) return new CrossnodeError('SCOPE_DENIED', msg);
     if (status === 404) return new CrossnodeError('BROWSER_CLOSED', msg);
     if (status === 400) return new CrossnodeError('INVALID_REQUEST', msg);
@@ -1557,6 +1711,9 @@ export class NativeComDriver {
 
   async showVisualCursor(input: BrowserVisualStepInput): Promise<number> {
     if (this.closed || this.mode !== 'agent' || !this.agentId) return 0;
+    if (this.dialog) return 0;
+    const attention = this.currentAttention();
+    if (attention) input = { mode: 'attention', label: attention.reason === 'human_attention_required' ? '等待人工验证…' : '等待发送确认…' };
     this.cursorActive = true;
     const script = buildVisualCursorUpdateScript({ agentName: this.agentLabel, fastMode: shouldUseFastCursor(), ...input });
     const result = await this.evalRaw<{ glideMs?: number }>(script, false, 2000).catch(() => null);
@@ -1655,7 +1812,8 @@ export class NativeComDriver {
       viewport_epoch: this.viewportEpoch,
       width: this.width,
       height: this.height,
-      device_scale_factor: 1,
+      device_scale_factor: this.deviceScaleFactor,
+      attention: this.currentAttention(),
       title: this.title,
       url: this.url,
       display_url: this.url,
@@ -1855,16 +2013,21 @@ export class NativeComDriver {
 
   async evalRaw<T = unknown>(script: string, usePopup = false, timeoutMs = 15_000): Promise<T> {
     this.requireOpen();
-    const res = await this.postBridge<{ result_json?: string }>(
+    const res = await this.postBridge<Partial<NativeComBridgeState> & { result_json?: string }>(
       '/v1/eval',
       { script, ...(usePopup ? { use_popup: true } : {}) },
       timeoutMs,
     );
+    if (res.pending_dialog) {
+      this.applyBridgeState(res);
+      this.assertNoDialog();
+    }
     return parseEvalJsonResult(res.result_json ?? 'null') as T;
   }
 
   async navigateRaw(url: string, waitMs = 15_000): Promise<NativeComBridgeState> {
     this.requireOpen();
+    this.assertNoDialog();
     const trimmed = url.trim();
     const lower = trimmed.toLowerCase();
     if (lower === 'back' || lower === 'forward' || lower === 'reload') {
@@ -1903,7 +2066,7 @@ export class NativeComDriver {
       includeHidden: Boolean(options.include_hidden),
       docEpoch: this.docEpoch,
     });
-    const raw = await this.evalRaw<{
+    const raw = this.dialog ? null : await this.evalRaw<{
       url?: string;
       title?: string;
       tree?: string;
@@ -1918,6 +2081,8 @@ export class NativeComDriver {
     const data = raw ?? {};
     if (typeof data.url === 'string' && data.url) {
       if (data.url !== this.url) {
+        this.pendingSendConfirmation = undefined;
+        this.clearApprovedSend();
         this.url = data.url;
         if (!visual && !options.som_annotate) await this.showVisualCursor({ mode: 'reading', label: '正在读取页面…' });
         this.docEpoch++;
@@ -1954,7 +2119,7 @@ export class NativeComDriver {
     }
     this.lastTreeRecord = { snapshot_id: snapshotId, lines };
 
-    if (options.som_annotate) {
+    if (options.som_annotate && !this.dialog) {
       await this.evalRaw(buildSomOverlayScript(true)).catch(() => {});
     }
 
@@ -1981,6 +2146,25 @@ export class NativeComDriver {
   ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
     const timeout = step.timeout_ms ?? (step.wait_state === 'stable' ? 60_000 : 5_000);
     const deadline = Date.now() + timeout;
+
+    if (step.wait_state === 'network_idle') {
+      const probe = `(() => {
+        const net = window.__crossnodeNet;
+        const now = performance.now();
+        const last = performance.getEntriesByType('resource').reduce((t, entry) => Math.max(t, entry.responseEnd || entry.startTime), 0);
+        return now - last >= 500 && (net ? net.inflight === 0 && Date.now() - net.lastActivity >= 500 :
+          document.readyState === 'complete' && now - (performance.getEntriesByType('navigation')[0]?.loadEventEnd || 0) >= 500);
+      })()`;
+      while (Date.now() < deadline) {
+        assertControl();
+        const idle = await this.evalRaw(probe, false, Math.max(1, deadline - Date.now())).catch(() => false);
+        assertControl();
+        this.assertNoDialog();
+        if (idle === true && Date.now() <= deadline) return;
+        await new Promise(resolve => setTimeout(resolve, Math.min(80, Math.max(0, deadline - Date.now()))));
+      }
+      fail('TIMEOUT', 'Timed out waiting for 500 ms of network inactivity.');
+    }
 
     if (step.wait_state === 'stable') {
       const stableMs = step.stable_ms ?? 1500;
@@ -2179,6 +2363,45 @@ export class NativeComDriver {
     });
   }
 
+  async inspectNativeSendSubmission(step: BrowserActionStepInput, recipe: WebAiRecipe) {
+    if (!['press', 'click', 'dblclick'].includes(step.action)) return;
+    const key = (step.value || 'Enter').trim();
+    if (step.action === 'press' && (!/(?:^|\+)(?:numpad)?enter$/i.test(key) || /shift\+/i.test(key) || step.modifiers?.includes('Shift'))) return;
+    const result = await this.evalRaw<{ matched: boolean; label: string; preview: string }>(`(() => {
+      ${DEEP_QUERY_SCRIPT}
+      const { selector, ref, point, send, editor, press } = ${JSON.stringify({
+        selector: step.selector, ref: step.ref, point: step.point, send: recipe.send, editor: recipe.editor, press: step.action === 'press',
+      })};
+      let el = null;
+      if (point) {
+        el = document.elementFromPoint(point.x, point.y);
+        while (el?.shadowRoot) {
+          const inner = el.shadowRoot.elementFromPoint(point.x, point.y);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+      } else if (ref) el = window.__crossnodeRefs?.map?.[ref];
+      else if (selector) el = queryAllDeep(selector).find(isElVisible);
+      const button = el?.closest('button,[role="button"],input[type="submit"]') || el;
+      const label = button ? ['aria-label','title','data-testid'].map(k => button.getAttribute(k)).concat(button.textContent).filter(Boolean).join(' ').trim() : '';
+      const pattern = /\\b(?:send|submit|ask|run|execute|generate)\\b|发送|提交|运行|执行|生成/i;
+      let matched = press || (selector && (selector.trim() === send.trim() || pattern.test(selector))) ||
+        pattern.test(label) || button?.matches('button[type="submit"],input[type="submit"]');
+      try { matched ||= !!el?.closest(send); } catch {}
+      const preview = queryAllDeep(editor).map(e => (e.value ?? e.innerText ?? e.textContent ?? '').trim()).find(Boolean) || '';
+      return { matched: !!matched, label: label.slice(0,80), preview: preview.slice(0,400) };
+    })()`);
+    if (typeof result?.matched !== 'boolean') fail('BROWSER_PAGE_CHANGED', 'Unable to inspect send target. Refresh the page snapshot before retrying.');
+    if (!result.matched || this.consumeApprovedSend(recipe.site, this.docEpoch, result.preview)) return;
+    const attention = this.requestSendConfirmation({
+      site: recipe.site, url: this.url, action: step.action, doc_epoch: this.docEpoch,
+      summary: (step.action === 'press' ? 'Press ' + key : 'Click ' + (result.label || 'send control')) + ' on ' + recipe.site,
+      prompt_preview: result.preview, target_ref: step.ref, target_selector: step.selector,
+    });
+    await this.showAttentionCursor('等待发送确认…');
+    return attention;
+  }
+
   async executeStep(
     step: NativeComActionStepInput,
     assertControl: () => void,
@@ -2186,6 +2409,15 @@ export class NativeComDriver {
   ): Promise<void | { final_text: string; final_text_truncated: boolean }> {
     this.requireOpen();
     assertControl();
+    if (step.action === 'dialog') {
+      const result = await this.postBridge<{ state: NativeComBridgeState }>('/v1/dialog', {
+        accept: step.accept !== false, prompt_text: step.value, use_popup: this.dialogPopup,
+      });
+      this.applyBridgeState(result.state);
+      return;
+    }
+    this.assertNoDialog();
+    this.assertVerified();
     if (step.action === 'upload' || step.action === 'drop_files') return this.upload(step, assertControl, upload);
     if (step.action === 'wait_for' || step.action === 'wait') {
       await this.showVisualCursor(actionVisual(step));
@@ -2362,6 +2594,8 @@ export class NativeComDriver {
     input: { steps: BrowserActionStepInput[]; stop_on_error?: boolean },
     actor?: BrowserActor,
     upload: UploadContext = actor ?? {},
+    inspect?: (step: BrowserActionStepInput) => Promise<BrowserAttention | undefined>,
+    resolveFiles = actor?.resolveDownloadFiles,
   ): Promise<{
     outcomes: BrowserBatchStepOutcome[];
     halted: boolean;
@@ -2396,7 +2630,16 @@ export class NativeComDriver {
               'The page navigated mid-batch; take a fresh snapshot before targeting elements by selector or coordinates.',
             );
           }
-          const result = await this.executeStep(
+          if (await inspect?.(step)) {
+            outcomes.push({ index, action: step.action, status: 'failed', duration_ms: Date.now() - started,
+              error: { code: 'SEND_CONFIRMATION_REQUIRED', message: 'Paused before sending. Waiting for owner confirmation.' } });
+            halted = true;
+            break;
+          }
+          const check = () => {
+            this.assertAgentControl(actor ? { ...actor, expected_revision: undefined } : undefined, controlEpoch);
+          };
+          const execute = () => this.executeStep(
             {
               ...step,
               timeout_ms: Math.min(
@@ -2409,6 +2652,7 @@ export class NativeComDriver {
             },
             upload,
           );
+          const result = inspect || resolveFiles ? await this.withDownloadCapture(resolveFiles, check, execute) : await execute();
           outcomes.push({
             index,
             action: step.action,
@@ -2450,6 +2694,8 @@ export class NativeComDriver {
   }
 
   async evaluateExpression(input: BrowserEvalInput): Promise<BrowserEvalResult> {
+    this.assertNoDialog();
+    this.assertVerified();
     await this.showVisualCursor({ mode: 'reading', label: '检查页面…' });
     this.requireOpen();
     const timeoutMs = Math.max(100, Math.min(10_000, input.timeout_ms ?? 5_000));
@@ -2643,6 +2889,7 @@ export class NativeComDriver {
 
   async captureScreenshot(options: BrowserScreenshotOptions = {}): Promise<NativeComScreenshotResult> {
     this.requireOpen();
+    this.assertNoDialog();
     const format = options.format ?? 'auto';
     let overlayInjected = false;
     try {
@@ -2653,12 +2900,8 @@ export class NativeComDriver {
           `(() => {
             const ref = ${JSON.stringify(options.ref ?? null)};
             const selector = ${JSON.stringify(options.selector ?? null)};
-            let el = null;
-            if (ref && window.__crossnodeRefMap && window.__crossnodeRefMap[ref]) {
-              el = window.__crossnodeRefMap[ref];
-            } else if (selector) {
-              try { el = document.querySelector(selector); } catch { return { found: false }; }
-            }
+            ${DEEP_QUERY_SCRIPT}
+            const el = ref ? window.__crossnodeRefs?.map?.[ref] : queryAllDeep(selector).find(isElVisible);
             if (!(el instanceof Element) || !el.isConnected) return { found: false };
             try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch {}
             const r = el.getBoundingClientRect();
@@ -2689,7 +2932,7 @@ export class NativeComDriver {
       }
       const res = await this.postBridge<{ base64?: string; mime_type?: string; bytes?: number }>(
         '/v1/screenshot',
-        { format },
+        { format, full_page: Boolean(options.full_page) },
         20_000,
       );
       if (typeof res.base64 !== 'string' || !res.base64) {
@@ -2704,7 +2947,7 @@ export class NativeComDriver {
       if (bytes.byteLength > MAX_SCREENSHOT_BYTES && format === 'auto' && mimeType === 'image/png') {
         const retry = await this.postBridge<{ base64?: string; mime_type?: string }>(
           '/v1/screenshot',
-          { format: 'jpeg' },
+          { format: 'jpeg', full_page: Boolean(options.full_page) },
           20_000,
         );
         if (typeof retry.base64 === 'string' && retry.base64) {
@@ -2733,8 +2976,170 @@ export class NativeComDriver {
     }
   }
 
-  diagnostics(): BrowserDiagnosticsSummary {
-    return emptyDiagnostics();
+  private diagSeq = 0;
+  private bridgeSeq = 0;
+  private readonly pageCursors = new Map<boolean, { documentId: string; seq: number }>();
+  private evicted = 0;
+  private readonly rings: Required<Pick<BrowserDiagnosticsSummary, DiagnosticKind>> = {
+    console_errors: [], page_errors: [], failed_requests: [], downloads: [],
+  };
+  private diagTail = Promise.resolve();
+  private nativeDiagnosticsAvailable = false;
+  private capturingDownloads = false;
+  private activeDownloads = new Set<string>();
+
+  private addDiagnostic<K extends DiagnosticKind>(kind: K, item: Omit<DiagnosticEntry<K>, 'seq'>) {
+    const ring = this.rings[kind] as DiagnosticEntry<K>[];
+    ring.push({ ...item, seq: ++this.diagSeq } as DiagnosticEntry<K>);
+    if (ring.length > 50) this.evicted = Math.max(this.evicted, ring.shift()!.seq);
+  }
+
+  private async saveDownload(item: StagedDownload, budget: { remaining: number }, resolveFiles?: () => Promise<Files>, beforeCommit?: () => void) {
+    const filename = sanitizeDownloadFilename(item.filename);
+    const entry: Omit<BrowserDownloadEntry, 'seq'> = {
+      filename, url: sanitizeDiagnosticUrl(item.url), at: diagnosticTime(item.at), status: 'failed',
+    };
+    try {
+      if (item.state !== 'completed') return;
+      if (!resolveFiles) {
+        entry.status = 'denied';
+        entry.error = 'Automatic download requires an authorized workspace edit action.';
+        return;
+      }
+      const assertAuthorized = () => {
+        if (this.closed) fail('SCOPE_DENIED', 'Download action is no longer active.');
+        beforeCommit?.();
+      };
+      assertAuthorized();
+      await resolveFiles();
+      const root = path.join(tmpdir(), 'crossnode-webview-downloads', this.browserId);
+      const realRoot = await realpath(root).catch(() => null);
+      const realItem = realRoot ? await realpath(item.path).catch(() => null) : null;
+      const relative = realRoot && realItem ? path.relative(realRoot, realItem) : '..';
+      const parts = relative ? relative.split(path.sep) : [];
+      if (!realRoot || !realItem || path.isAbsolute(relative) || parts.length === 0 || parts.length > 2 || parts.includes('..') ||
+          !path.basename(realItem).startsWith(item.id + '-') || (await lstat(item.path)).isSymbolicLink())
+        fail('SCOPE_DENIED', 'Invalid staged download location.');
+      const handle = await open(item.path, 'r');
+      let bytes: Buffer;
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.nlink !== 1) fail('SCOPE_DENIED', 'Expected a regular download without hard links.');
+        if (Math.max(stat.size, item.total_bytes) > budget.remaining)
+          fail('PAYLOAD_TOO_LARGE', 'Downloads exceed the buffered attachment limit for this action.');
+        budget.remaining -= stat.size;
+        bytes = Buffer.alloc(stat.size);
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+          if (!bytesRead) fail('IO_ERROR', 'Incomplete download.');
+          offset += bytesRead;
+        }
+      } finally { await handle.close(); }
+      const files = await resolveFiles();
+      assertAuthorized();
+      const saved = await files.writeBinary('crossnode-downloads/' + randomUUID() + '-' + filename, bytes, { overwrite: false, beforeCommit: assertAuthorized });
+      entry.status = 'saved';
+      entry.saved_path = entry.relative_path = saved.path;
+      entry.size_bytes = saved.bytes;
+    } catch (error) {
+      if (error instanceof CrossnodeError && ['SCOPE_DENIED', 'APPROVAL_REQUIRED'].includes(error.code)) entry.status = 'denied';
+      entry.error = error instanceof CrossnodeError ? sanitizeText(error.message, 300) : 'Unable to save staged download.';
+    } finally {
+      this.addDiagnostic('downloads', entry);
+    }
+  }
+
+  collectDiagnostics(afterSeq?: number, resolveDownloadFiles?: () => Promise<Files>) {
+    return this.readDiagnostics(afterSeq, resolveDownloadFiles);
+  }
+
+  private async readDiagnostics(afterSeq?: number, resolveDownloadFiles?: () => Promise<Files>, beforeCommit?: () => void,
+    capture?: { eligible: (id: string) => boolean; budget: { remaining: number } }) {
+    if (this.capturingDownloads && !capture) return this.diagnostics(afterSeq);
+    const budget = capture?.budget ?? { remaining: Math.min(maxAttachmentBytes, maxRpcAttachmentBytes) };
+    this.diagTail = this.diagTail.then(async () => {
+      this.nativeDiagnosticsAvailable = false;
+      const native = await this.postBridge<NativeDiagnostics>('/v1/diagnostics', { after_seq: this.bridgeSeq }, 2500).catch(() => null);
+      if (native && Array.isArray(native.downloads) && Array.isArray(native.failed_requests)) {
+        this.nativeDiagnosticsAvailable = true;
+        this.activeDownloads = new Set(native.active);
+        const entries = [...native.failed_requests, ...native.downloads].sort((a, b) => a.seq - b.seq);
+        for (const item of entries) {
+          if (item.seq <= this.bridgeSeq) continue;
+          if (item.seq > this.bridgeSeq + 1) this.evicted = ++this.diagSeq;
+          this.bridgeSeq = item.seq;
+          if ('state' in item) {
+            await this.saveDownload(item, budget, item.popup || (capture && !capture.eligible(item.id)) ? undefined : resolveDownloadFiles, beforeCommit);
+          } else {
+            this.addDiagnostic('failed_requests', { method: item.method, url: sanitizeDiagnosticUrl(item.url),
+              status: item.status, failure: sanitizeText(item.status_text ?? '', 300), resource_type: 'other', at: diagnosticTime(item.at) });
+          }
+        }
+      }
+      if (this.dialog) return;
+      const page = await this.evalRaw<PageDiagnostics>('window.__crossnodeDiag || null', this.popupOpen, 1500);
+      if (!page || !Array.isArray(page.console_errors) || !Array.isArray(page.page_errors)) return;
+      let cursor = this.pageCursors.get(this.popupOpen);
+      if (!cursor || cursor.documentId !== page.documentId) {
+        cursor = { documentId: page.documentId, seq: 0 };
+        this.pageCursors.set(this.popupOpen, cursor);
+      }
+      const entries = [...page.console_errors.map(e => ({ ...e, console: true })), ...page.page_errors.map(e => ({ ...e, console: false }))];
+      for (const item of entries.sort((a, b) => a.seq - b.seq)) {
+        const raw = item.text ?? item.message;
+        if (!Number.isSafeInteger(item.seq) || item.seq <= cursor.seq || typeof raw !== 'string') continue;
+        if (item.seq > cursor.seq + 1) this.evicted = ++this.diagSeq;
+        cursor.seq = item.seq;
+        const message = sanitizeEmbeddedUrls(raw);
+        const at = diagnosticTime(item.at);
+        if (item.console) this.addDiagnostic('console_errors', { text: sanitizeText(message, 500), level: 'error', at });
+        else this.addDiagnostic('page_errors', { message: sanitizeText(message, 1000), at });
+      }
+    }).catch(() => {});
+    await this.diagTail;
+    return this.diagnostics(afterSeq);
+  }
+
+  async withDownloadCapture<T>(resolveFiles: (() => Promise<Files>) | undefined, check: () => void, work: () => Promise<T>) {
+    // Only downloads started during this action may use its workspace authority.
+    const capture = { budget: { remaining: Math.min(maxAttachmentBytes, maxRpcAttachmentBytes) }, eligible: (_id: string) => false };
+    this.capturingDownloads = true;
+    try {
+      await this.readDiagnostics(undefined, undefined, undefined, capture);
+      const excluded = this.activeDownloads;
+      const authorized = this.nativeDiagnosticsAvailable ? resolveFiles : undefined;
+      check();
+      const value = await work();
+      capture.eligible = id => !excluded.has(id);
+      await this.readDiagnostics(undefined, authorized, check, capture);
+      const pending = new Set([...this.activeDownloads].filter(capture.eligible));
+      capture.eligible = id => pending.has(id);
+      while (authorized && this.nativeDiagnosticsAvailable && !this.closed && !this.dialog &&
+          [...this.activeDownloads].some(capture.eligible)) {
+        check();
+        await new Promise(resolve => setTimeout(resolve, 100));
+        await this.readDiagnostics(undefined, authorized, check, capture);
+      }
+      return value;
+    } finally {
+      this.capturingDownloads = false;
+    }
+  }
+
+  diagnostics(afterSeq?: number): BrowserDiagnosticsSummary {
+    const cursor = Math.max(0, Math.floor(afterSeq ?? 0));
+    const entries = Object.values(this.rings).flat().filter(e => e.seq > cursor).sort((a, b) => a.seq - b.seq);
+    const slice = afterSeq === undefined ? entries.slice(-20) : entries.slice(0, 20);
+    const selected = new Set(slice.map(e => e.seq));
+    const pick = <T extends { seq: number }>(ring: T[]) => ring.filter(e => selected.has(e.seq)).map(e => ({ ...e }));
+    const downloads = pick(this.rings.downloads);
+    return {
+      console_errors: pick(this.rings.console_errors), page_errors: pick(this.rings.page_errors),
+      failed_requests: pick(this.rings.failed_requests), ...(downloads.length ? { downloads } : {}),
+      next_diag_seq: slice.at(-1)?.seq ?? Math.max(cursor, this.diagSeq),
+      pending_dialog: this.pendingDialog(), dropped: this.evicted > cursor,
+    };
   }
 
   close(): Promise<void> {
