@@ -12,6 +12,7 @@ coverage/
 /output/
 /previews/
 /delivery/
+/crossnode-downloads/
 /.agents/
 /.codex/
 /.claude/

@@ -207,19 +207,89 @@ test('composer key helpers alternate delivery modes and gate ArrowUp edit on emp
   assert.equal(shouldEditLastQueued({ action: 'send', isEmpty: true, hasHandler: true }), false);
 });
 
-test('ConversationInterjections renders original clean tray with folder chips and no pause/edit/send-now interrupt controls', async () => {
+test('interjection helpers distinguish edit-paused (EDITING) labels in Chinese and English', async () => {
+  const mod = await loadInterjectionsModule();
   const prevLocale = getLocale();
-  setLocale('en');
   try {
-    const mod = await loadInterjectionsModule();
+    const editingItem = makeInterjection({
+      status: 'paused',
+      error: { code: 'EDITING', message: 'Editing queued input.' },
+    });
+    const pausedItem = makeInterjection({
+      status: 'paused',
+      error: { code: 'COORDINATOR_RESTARTED', message: 'Queued input is paused after restart.' },
+    });
+    const queuedItem = makeInterjection({ status: 'queued' });
+    const deliveredCurrent = makeInterjection({ status: 'accepted', delivery: 'current_turn' });
+    const deliveredNext = makeInterjection({ status: 'accepted', delivery: 'next_turn' });
+
+    assert.equal(mod.isEditPausedInterjection(editingItem), true);
+    assert.equal(mod.isEditPausedInterjection(pausedItem), false);
+    assert.equal(mod.isEditPausedInterjection(queuedItem), false);
+
+    assert.equal(mod.interjectionErrorText(editingItem), '');
+    assert.equal(mod.interjectionErrorText(pausedItem), 'Queued input is paused after restart.');
+
+    setLocale('zh-CN');
+    assert.equal(mod.interjectionLabel(editingItem), '正在编辑');
+    assert.equal(mod.interjectionLabel(pausedItem), '已暂停');
+    assert.equal(mod.interjectionLabel(queuedItem), '等待当前回复结束');
+    assert.equal(mod.interjectionLabel(deliveredCurrent), '已送入当前回合');
+    assert.equal(mod.interjectionLabel(deliveredNext), '已开始下一回合');
+
+    setLocale('en');
+    assert.equal(mod.interjectionLabel(editingItem), 'Editing');
+    assert.equal(mod.interjectionLabel(pausedItem), 'Paused');
+    assert.equal(mod.interjectionLabel(queuedItem), 'Waiting for current reply');
+    assert.equal(mod.interjectionLabel(deliveredCurrent), 'Delivered to current turn');
+    assert.equal(mod.interjectionLabel(deliveredNext), 'Next turn started');
+
+    assert.equal(mod.isInterjectionEditable(queuedItem), true);
+    assert.equal(mod.isInterjectionEditable(pausedItem), true);
+    assert.equal(mod.isInterjectionEditable(makeInterjection({ status: 'dispatching' })), false);
+    assert.equal(mod.isInterjectionEditable(deliveredCurrent), false);
+
+    assert.equal(
+      mod.findLastEditableInterjection([
+        makeInterjection({ id: 'ij-1', status: 'queued' }),
+        makeInterjection({ id: 'ij-2', status: 'paused' }),
+        makeInterjection({ id: 'ij-3', status: 'dispatching' }),
+      ])?.id,
+      'ij-2',
+    );
+    assert.equal(
+      mod.findLastEditableInterjection([
+        makeInterjection({ id: 'ij-3', status: 'dispatching' }),
+      ]),
+      undefined,
+    );
+  } finally {
+    setLocale(prevLocale);
+  }
+});
+
+test('InterjectionQueue renders send-now, pause/resume, edit, cancel, unknown check, and editing state', async () => {
+  const mod = await loadInterjectionsModule();
+  const prevLocale = getLocale();
+  try {
+    setLocale('en');
     const html = renderToStaticMarkup(
       createElement(mod.ConversationInterjections, {
         compact: true,
         projectId: 'proj-1',
         items: [
-          makeInterjection({ id: 'ij-q', status: 'queued', text: 'Queued item\n\n<crossnode_directory_refs>\nnote\n["/workspace/app"]\n</crossnode_directory_refs>' }),
-          makeInterjection({ id: 'ij-p', status: 'paused', text: 'Paused item' }),
-          makeInterjection({ id: 'ij-u', status: 'unknown', text: 'Unconfirmed item' }),
+          makeInterjection({ id: 'ij-q', status: 'queued', text: 'Queued item' }),
+          makeInterjection({
+            id: 'ij-edit',
+            status: 'paused',
+            text: 'Being edited',
+            error: { code: 'EDITING', message: 'Editing queued input.' },
+          }),
+          makeInterjection({
+            id: 'ij-u',
+            status: 'unknown',
+            text: 'Unconfirmed item',
+          }),
           makeInterjection({
             id: 'ij-acc',
             status: 'accepted',
@@ -231,38 +301,63 @@ test('ConversationInterjections renders original clean tray with folder chips an
         onCancel: () => {},
         onResume: () => {},
         onReload: () => {},
+        onPause: async () => 'ok',
+        onEdit: async () => 'ok',
+        onSendNow: () => {},
       }),
     );
 
     assert.ok(html.includes('interjection-queue'));
     assert.ok(html.includes('data-status="queued"'));
-    assert.ok(html.includes('data-status="paused"'));
-    assert.ok(html.includes('📁 app'));
-    assert.ok(html.includes('Cancel'));
+    assert.ok(html.includes('data-editing="1"'));
+    assert.ok(html.includes('Editing'));
+    assert.ok(!html.includes('Editing queued input.'));
+    assert.ok(html.includes('interjection-queue-icon-steer'));
+    assert.ok(html.includes('Pause this queued message'));
+    assert.ok(html.includes('Edit this queued message'));
+    assert.ok(html.includes('Cancel this queued message'));
     assert.ok(html.includes('Continue sending'));
     assert.ok(html.includes('Check status'));
     assert.ok(html.includes('Execution records'));
-    // Legacy pause/edit/send_now interrupt UI must be completely absent
-    assert.ok(!html.includes('data-editing="1"'));
-    assert.ok(!html.includes('interjection-queue-icon-steer'));
-    assert.ok(!html.includes('Pause this queued message'));
-    assert.ok(!html.includes('Edit this queued message'));
   } finally {
     setLocale(prevLocale);
   }
 });
 
-test('ChatComposer and ConversationDetail restore clean single-send non-interrupting follow-up UX', () => {
-  assert.ok(!composerSource.includes('className="chat-send-split"'));
-  assert.ok(!composerSource.includes("icon={activeSendBehavior === 'steer' ? 'send' : 'bolt'}"));
-  assert.ok(!queueSource.includes('QueuedEditor'));
-  assert.ok(!queueSource.includes('interjection-queue-editor'));
-  assert.ok(!detailSource.includes("'conversations.interjection.pause'"));
-  assert.ok(!detailSource.includes("'conversations.interjection.edit'"));
-  assert.ok(!detailSource.includes("'conversations.interjection.send_now'"));
-  assert.ok(!detailSource.includes('interrupt_if_unsteerable: true'));
-  assert.ok(detailSource.includes('interrupt_if_unsteerable: false'));
-  assert.ok(!detailSource.includes('activeSendBehavior="queue"'));
-  assert.ok(detailSource.includes('PendingSwarmSend'));
-  assert.ok(detailSource.includes('classifySwarmSnapshotDelivery'));
+test('ChatComposer and ConversationDetail wire deliveryMode, ArrowUp edit, and preserve Swarm/backend safeguards', () => {
+  // ChatComposer opt-in keys, optional deliveryMode, and split circular send + steer actions
+  assert.ok(composerSource.includes(`createComposerKeys(undefined, { altEnter: true, arrowUp: true })`));
+  assert.ok(composerSource.includes(`deliveryMode?: DeliveryMode`));
+  assert.ok(composerSource.includes(`activeSendBehavior?: DeliveryMode`));
+  assert.ok(composerSource.includes(`onEditLastQueued?: () => void`));
+  assert.match(composerSource, /action === ['"]native['"] \|\| \(action === ['"]alt-send['"] && !alternateMode\)/);
+  assert.ok(composerSource.includes(`className="chat-send-split"`));
+  assert.ok(composerSource.includes(`icon={activeSendBehavior === 'steer' ? 'send' : 'bolt'}`));
+  assert.ok(composerSource.includes(`void submit(primaryMode)`));
+  assert.ok(composerSource.includes(`void submit(alternateMode)`));
+
+  // InterjectionQueue source exports and editor UI
+  assert.ok(queueSource.includes(`export type QueuedActionOutcome`));
+  assert.ok(queueSource.includes(`export type QueuedEditInput`));
+  assert.ok(queueSource.includes(`QueuedEditor`));
+  assert.ok(queueSource.includes(`interjection-queue-editor`));
+
+  // ConversationDetail wires pause, edit, resume, send_now (interrupt_if_unsteerable: true),
+  // plain steer with interrupt_if_unsteerable: false, and keeps Swarm delivery logic intact.
+  assert.ok(detailSource.includes(`'conversations.interjection.pause'`));
+  assert.ok(detailSource.includes(`'conversations.interjection.edit'`));
+  assert.ok(detailSource.includes(`'conversations.interjection.resume'`));
+  assert.ok(detailSource.includes(`'conversations.interjection.send_now'`));
+  assert.ok(!detailSource.includes(`interrupt_if_unsteerable: true`));
+  assert.ok(detailSource.includes(`interrupt_if_unsteerable: false`));
+  assert.ok(detailSource.includes(`activeSendBehavior="queue"`));
+  assert.ok(detailSource.includes(`onEditLastQueued={!editing && lastEditableQueued ? editLastQueued : undefined}`));
+  assert.ok(detailSource.includes(`PendingSwarmSend`));
+  assert.ok(detailSource.includes(`classifySwarmSnapshotDelivery`));
+
+  // CSS guards animations behind prefers-reduced-motion and shows quick buttons on touch/narrow screens.
+  assert.ok(queueStyles.includes(`prefers-reduced-motion: no-preference`));
+  assert.ok(queueStyles.includes(`prefers-reduced-motion: reduce`));
+  assert.ok(queueStyles.includes(`@media (hover: none), (max-width: 720px)`));
+  assert.ok(queueStyles.includes(`.chat-send-split`));
 });

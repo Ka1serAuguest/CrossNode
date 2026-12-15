@@ -207,3 +207,65 @@ test('NativeComDriver saves delayed SPA downloads within bounded grace window, c
   // Denied completed temp file outside capture is also cleaned up
   await assert.rejects(() => access(staged2));
 });
+
+test('NativeComDriver saves delayed download whose item.at fell within 20s even if polled after 20s, and denies late item.at', async (t) => {
+  const workspace = await mkdtemp(path.join(tmpdir(), 'cn-grace-ts-ws-'));
+  const browserId = 'tab-grace-ts-' + Date.now();
+  const stageDir = path.join(tmpdir(), 'crossnode-webview-downloads', browserId);
+  t.after(async () => {
+    await rm(workspace, { recursive: true, force: true });
+    await rm(stageDir, { recursive: true, force: true });
+  });
+  await mkdir(stageDir, { recursive: true });
+  const stagedEarly = path.join(stageDir, 'dl-early-ok.png');
+  const stagedLate = path.join(stageDir, 'dl-late-deny.png');
+  await writeFile(stagedEarly, 'early-bytes');
+  await writeFile(stagedLate, 'late-bytes');
+  const files = await Files.open(workspace);
+
+  const downloads: Array<Record<string, unknown>> = [];
+  const driver = new NativeComDriver({
+    browserId,
+    projectId: 'proj-grace-ts',
+    origin: 'https://labs.google',
+    nativeUrl: 'http://127.0.0.1:1234',
+    token: 't'.repeat(32),
+    width: 1280,
+    height: 800,
+  });
+  (driver as unknown as { postBridge: (p: string) => Promise<unknown> }).postBridge = async (p: string) => {
+    if (p === '/v1/diagnostics') return { failed_requests: [], downloads: [...downloads], active: [] };
+    return { ok: true };
+  };
+  driver.evalRaw = async <T>() => null as T;
+
+  const actor = { session_id: 'sess-grace-ts', label: 'Gemini' };
+  await driver.runAction(actor, async (epoch) => {
+    const check = () => driver.assertAgentControl(actor, epoch);
+    await driver.withDownloadCapture(async () => files, check, async () => {});
+  });
+
+  const grace = (driver as unknown as { recentDownloadAuthority?: { expiresAt: number; retainUntil: number } }).recentDownloadAuthority!;
+  assert.ok(grace);
+  const simulatedActionEnd = Date.now() - 22_500;
+  grace.expiresAt = simulatedActionEnd + 20_000;
+  grace.retainUntil = Date.now() + 60_000;
+
+  downloads.push(
+    {
+      seq: 1, id: 'dl-early', filename: 'ok.png', path: stagedEarly,
+      url: 'blob:https://labs.google/early', total_bytes: 11, state: 'completed',
+      at: simulatedActionEnd + 4_100,
+    },
+    {
+      seq: 2, id: 'dl-late', filename: 'deny.png', path: stagedLate,
+      url: 'blob:https://labs.google/late', total_bytes: 10, state: 'completed',
+      at: simulatedActionEnd + 21_500,
+    },
+  );
+  const summary = await driver.collectDiagnostics();
+  assert.equal(summary.downloads?.[0]?.status, 'saved');
+  assert.equal(summary.downloads?.[1]?.status, 'denied');
+  await assert.rejects(() => access(stagedEarly));
+  await assert.rejects(() => access(stagedLate));
+});

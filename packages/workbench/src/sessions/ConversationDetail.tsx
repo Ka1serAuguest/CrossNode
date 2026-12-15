@@ -9,7 +9,12 @@ import { ConversationChangesCard } from '../ui-changes-card.tsx';
 import { UserQuestionEntries, useUserQuestions } from '../ui-user-questions.tsx';
 import { ExternalWriteApprovalEntries, useExternalWriteApprovals } from '../ui-external-approvals.tsx';
 import { NativeSubagentLayout } from '../ui-native-subagents.tsx';
-import { ConversationInterjections } from '../ui-conversation-interjections.tsx';
+import {
+  ConversationInterjections,
+  findLastEditableInterjection,
+  type QueuedActionOutcome,
+  type QueuedEditInput,
+} from '../ui-conversation-interjections.tsx';
 import { replyTimelineParts, mergeInterjectionReceipts, renderedCallBatchIds, renderedInterjectionIds, tailOrphanInterjections, type ReplyCallAnchor } from '../lib-interjection-transcript.ts';
 import { InterleavedReply } from '../ui-interleaved-reply.tsx';
 import { PlanCard } from '../ui-plan.tsx';
@@ -2666,9 +2671,14 @@ export function ConversationDetail({
     },
     [lockActiveTurnNav, resolveTurnNavElement],
   );
+  // Keep queued-edit hooks above early returns so hook order stays unconditional.
+  const [queuedEditRequest, setQueuedEditRequest] = useState<{ id: string; nonce: number } | null>(null);
   const [composerSeedNonce, setComposerSeedNonce] = useState(0);
   // Sending (or prefilling) a suggestion retires the bar for that turn immediately.
   const [dismissedNextStepsTurnId, setDismissedNextStepsTurnId] = useState<string | null>(null);
+  useEffect(() => {
+    setQueuedEditRequest(null);
+  }, [conversationId]);
   const currentQueueLabel = queueWaitLabel(
     latestTurn?.session?.scheduling,
     tr('等待资源', 'Waiting for resources'),
@@ -2866,6 +2876,88 @@ export function ConversationDetail({
     seedComposerDraft(project.id, draftKey, merged);
     setComposerSeedNonce((value) => value + 1);
   };
+  const pauseInterjection = async (id: string): Promise<QueuedActionOutcome> => {
+    const outcome = await interjectionAction.run<QueuedActionOutcome>(id + ':pause', async () => {
+      try {
+        const updated = await mutate(
+          'conversations.interjection.pause',
+          { conversation_id: c.id, id },
+          tr('暂停排队消息', 'Pause queued message'),
+          { project_id: project.id },
+        );
+        rememberInterjection(updated);
+        refresh();
+        return 'ok';
+      } catch (caught) {
+        if (toApiError(caught).code === 'BUSY') {
+          refresh();
+          return 'busy';
+        }
+        throw caught;
+      }
+    });
+    return outcome ?? 'failed';
+  };
+  const editInterjection = async (input: QueuedEditInput): Promise<QueuedActionOutcome> => {
+    const outcome = await interjectionAction.run<QueuedActionOutcome>(input.id + ':edit', async () => {
+      try {
+        const updated = await mutate(
+          'conversations.interjection.edit',
+          {
+            conversation_id: c.id,
+            id: input.id,
+            text: input.text,
+            ...(input.removeAttachmentIds.length
+              ? { remove_attachment_ids: input.removeAttachmentIds }
+              : {}),
+            // Keep paused when immediately sending so drain cannot race with send_now.
+            resume: input.sendNow ? false : input.resume,
+          },
+          tr('保存排队消息', 'Save queued message'),
+          { project_id: project.id },
+        );
+        rememberInterjection(updated);
+        if (input.sendNow) {
+          const sentNow = await mutate(
+            'conversations.interjection.send_now',
+            { conversation_id: c.id, id: input.id, interrupt_if_unsteerable: false },
+            tr('立即发送排队消息', 'Send queued message now'),
+            { project_id: project.id },
+          );
+          rememberInterjection(sentNow);
+        }
+        refresh();
+        return 'ok';
+      } catch (caught) {
+        if (toApiError(caught).code === 'BUSY') {
+          refresh();
+          return 'busy';
+        }
+        throw caught;
+      }
+    });
+    return outcome ?? 'failed';
+  };
+  const sendNowInterjection = (id: string) => {
+    void interjectionAction.run(id + ':send_now', async () => {
+      const updated = await mutate(
+        'conversations.interjection.send_now',
+        { conversation_id: c.id, id, interrupt_if_unsteerable: false },
+        tr('立即发送排队消息', 'Send queued message now'),
+        { project_id: project.id },
+      );
+      rememberInterjection(updated);
+      refresh();
+    });
+  };
+  const lastEditableQueued = findLastEditableInterjection(queuedInterjections);
+  const editLastQueued = () => {
+    if (!lastEditableQueued) return;
+    setQueuedEditRequest((current) => ({
+      id: lastEditableQueued.id,
+      nonce: (current?.nonce ?? 0) + 1,
+    }));
+  };
   const renderInterjections = (items: Data<'conversations.interjections'>, compact = false) => (
     <ConversationInterjections
       items={items}
@@ -2899,6 +2991,11 @@ export function ConversationDetail({
           refresh();
         })
       }
+      onPause={pauseInterjection}
+      onEdit={editInterjection}
+      onSendNow={sendNowInterjection}
+      onReturnToComposer={returnDraftToComposer}
+      editRequest={compact ? queuedEditRequest : null}
     />
   );
   const callList = calls.data?.calls ?? [];
@@ -5227,9 +5324,11 @@ export function ConversationDetail({
                 }
                 active={active}
                 allowWhileActive
+                activeSendBehavior="queue"
+                onEditLastQueued={!editing && lastEditableQueued ? editLastQueued : undefined}
                 stopping={action.busy === 'cancel'}
                 onStop={stopCurrentTurn}
-                onSend={async (text, attachmentIds, mentions, sentAttachments, _deliveryMode, submittedAt) => {
+                onSend={async (text, attachmentIds, mentions, sentAttachments, deliveryMode, submittedAt) => {
                   if (!project.open) return false;
                   if (editing) return (await editController.current?.send(text, attachmentIds)) ?? false;
                   const hasMainContent = !!(text.trim() || attachmentIds.length);
@@ -5356,7 +5455,12 @@ export function ConversationDetail({
                             expected_revision: c.revision,
                             text,
                             idempotency_key: newId('interjection-intent'),
-                            mode: 'auto',
+                            mode:
+                              deliveryMode === 'queue'
+                                ? 'queue'
+                                : deliveryMode === 'steer'
+                                  ? 'steer'
+                                  : 'auto',
                             interrupt_if_unsteerable: false,
                             ...(attachmentIds.length
                               ? {

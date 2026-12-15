@@ -1,3 +1,4 @@
+import { webAiRecipe } from './browser-web-ai-hub.ts';
 import { actionVisual, type BrowserVisualStepInput } from './browser-visual-overlay.ts';
 import { inspectUploadFile, SECRET_UPLOAD_BASENAME_RE, uploadMimeTypes } from '../../p0-host/src/browser-upload.ts';
 export { SECRET_UPLOAD_BASENAME_RE, inferUploadMimeType } from '../../p0-host/src/browser-upload.ts';
@@ -551,11 +552,17 @@ async function uploadFiles(ctx: BrowserActionExecutionContext, step: BrowserActi
   };
   const progress = (state: BrowserUploadProgress['state']) =>
     ctx.onUpload?.({ state, files: paths.map(p => path.basename(p)), total: paths.length });
-  const mode = step.action === 'drop_files' && (!step.upload_mode || step.upload_mode === 'auto')
-    ? 'drop' : step.upload_mode ?? 'auto';
-  if (!paths.length && (step.action === 'drop_files' || mode === 'drop' || mode === 'paste'))
+  const pageUrl = typeof ctx.page?.url === 'function' ? ctx.page.url() : '';
+  const geminiRecipe = pageUrl ? webAiRecipe(pageUrl) : undefined;
+  const effectiveStep: BrowserActionStepInput =
+    step.action === 'drop_files' && geminiRecipe?.site === 'gemini' && (!step.upload_mode || step.upload_mode === 'auto' || step.upload_mode === 'drop')
+      ? { ...step, action: 'upload', upload_mode: 'paste', selector: geminiRecipe.editor, ref: undefined, point: undefined }
+      : step;
+  const mode = effectiveStep.action === 'drop_files' && (!effectiveStep.upload_mode || effectiveStep.upload_mode === 'auto')
+    ? 'drop' : effectiveStep.upload_mode ?? 'auto';
+  if (!paths.length && (effectiveStep.action === 'drop_files' || mode === 'drop' || mode === 'paste'))
     fail('INVALID_REQUEST', 'Provide at least one path to drop or paste.');
-  const target = await resolveTarget(ctx, step.ref || step.selector || step.point ? step : {
+  const target = await resolveTarget(ctx, effectiveStep.ref || effectiveStep.selector || effectiveStep.point ? effectiveStep : {
     selector: mode === 'drop' || mode === 'paste' ? 'body' : 'input[type=file]',
   }, true);
   let handle: ElementHandle<Element> | null;

@@ -1004,7 +1004,7 @@ export function ChatComposer({
   toolbarEnd,
   active,
   allowWhileActive = false,
-  activeSendBehavior = 'auto',
+  activeSendBehavior = 'queue',
   onEditLastQueued,
   stopping,
   onStop,
@@ -1816,9 +1816,14 @@ export function ChatComposer({
   // Alt+Enter (and the secondary icon button) alternates between queue and steer.
   const followUpActive = !!active && allowWhileActive;
   const primaryMode: DeliveryMode | undefined = followUpActive ? activeSendBehavior : undefined;
-  const alternateMode: DeliveryMode | undefined = undefined;
-  void alternateDeliveryMode;
-  const activeHint = tr("补充信息…", "Add details…");
+  const alternateMode: DeliveryMode | undefined = followUpActive
+    ? alternateDeliveryMode(activeSendBehavior)
+    : undefined;
+  const activeHint = activeSendBehavior === 'steer'
+    ? tr("补充信息将立即插队发送（Alt+Enter 排队）…", "Your note steers the running reply (Alt+Enter queues it)…")
+    : activeSendBehavior === 'auto'
+      ? tr("补充信息会优先送入当前回合，无法插话时自动排队（Alt+Enter 立即插队）…", "Your note joins the running turn or queues automatically (Alt+Enter steers now)…")
+      : tr("补充信息将排队发送（Alt+Enter 立即插队）…", "Your note queues until the turn ends (Alt+Enter steers now)…");
   const composerIsEmpty = () => !hasContent;
   const lastQuoteInsertIdRef = useRef<string | null>(null);
   const applyQuoteInsert = useEventCallback((request: { id: string; capture: SelectionQuoteCapture }) => {
@@ -2505,7 +2510,49 @@ export function ChatComposer({
             >
               {tr("停止回复", "Stop response")}</Button>
           ) : null}
-          {(!active || allowWhileActive) && hasContent ? (
+          {followUpActive && hasContent ? (
+            <div className="chat-send-split" data-mode={activeSendBehavior}>
+              <Button
+                type="button"
+                className="chat-send chat-send-primary"
+                variant="primary"
+                icon={activeSendBehavior === 'steer' ? 'bolt' : 'send'}
+                iconOnly
+                busy={busy || submitting}
+                disabled={blocked || attachmentBlocked}
+                title={activeSendBehavior === 'steer'
+                  ? tr("立即插队（Enter）· 优先送入当前回合或排在队首", "Steer now (Enter) · sends into running turn or jumps to front of queue")
+                  : activeSendBehavior === 'auto'
+                    ? tr("发送补充消息（Enter）· 优先无损插话，否则排队", "Send follow-up (Enter) · steers losslessly or queues")
+                    : tr("排队发送（Enter）· 等待当前回复结束后发送", "Queue message (Enter) · waits for the current reply to finish")}
+                aria-label={activeSendBehavior === 'steer'
+                  ? tr("立即插队（Enter）", "Steer now (Enter)")
+                  : activeSendBehavior === 'auto'
+                    ? tr("发送补充消息（Enter）", "Send follow-up (Enter)")
+                    : tr("排队发送（Enter）", "Queue message (Enter)")}
+                onClick={() => void submit(primaryMode)}
+              >
+                {activeSendBehavior === 'steer' ? tr("立即插队", "Steer") : activeSendBehavior === 'auto' ? tr("发送", "Send") : tr("排队发送", "Queue")}
+              </Button>
+              <Button
+                type="button"
+                className="chat-send chat-send-alt"
+                variant="quiet"
+                icon={activeSendBehavior === 'steer' ? 'send' : 'bolt'}
+                iconOnly
+                disabled={blocked || attachmentBlocked}
+                title={activeSendBehavior === 'steer'
+                  ? tr("排队发送（Alt+Enter）· 等待当前回复结束后发送", "Queue message (Alt+Enter) · waits for the current reply to finish")
+                  : tr("立即插队（Alt+Enter）· 优先送入当前回合或排在队首（不打断当前回复）", "Steer now (Alt+Enter) · sends into running turn or jumps to front of queue without interrupting")}
+                aria-label={activeSendBehavior === 'steer'
+                  ? tr("排队发送（Alt+Enter）", "Queue message (Alt+Enter)")
+                  : tr("立即插队（Alt+Enter）", "Steer now (Alt+Enter)")}
+                onClick={() => void submit(alternateMode)}
+              >
+                {activeSendBehavior === 'steer' ? tr("排队发送", "Queue") : tr("立即插队", "Steer now")}
+              </Button>
+            </div>
+          ) : (!active || allowWhileActive) && hasContent ? (
             <Button
               type="submit"
               className="chat-send"

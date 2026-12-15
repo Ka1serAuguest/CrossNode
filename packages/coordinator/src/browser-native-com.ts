@@ -1392,7 +1392,7 @@ export class NativeComDriver {
       if (!this.agentId || this.closed || this.mode !== 'agent') return;
       if (this.queued) return this.renewAgent();
       this.agentId = null;
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       void this.dismissVisualCursor();
       this.emitState();
     }, AGENT_LEASE_MS);
@@ -1455,7 +1455,7 @@ export class NativeComDriver {
       this.ownerId = null;
       this.ownerExpires = 0;
       this.automaticOwner = false;
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       this.controlEpoch++;
       this.emitState();
     }
@@ -1592,7 +1592,7 @@ export class NativeComDriver {
       this.pendingSendConfirmation = undefined;
       this.clearApprovedSend();
       this.verificationAttention = false;
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       this.docEpoch++;
       this.pageRevision++;
       changed = true;
@@ -2020,7 +2020,7 @@ export class NativeComDriver {
     this.ownerExpires = Date.now() + ttl;
     this.agentId = null;
     this.agentExpires = 0;
-    this.recentDownloadAuthority = undefined;
+    this.clearDownloadGrace();
     await this.dismissVisualCursor();
     this.record?.('control.owner', { control_epoch: epoch, automatic });
     this.emitState();
@@ -2038,7 +2038,7 @@ export class NativeComDriver {
     this.ownerId = null;
     this.ownerExpires = 0;
     this.automaticOwner = false;
-    this.recentDownloadAuthority = undefined;
+    this.clearDownloadGrace();
     this.controlEpoch++;
     this.record?.('control.returned', { control_epoch: this.controlEpoch });
     this.emitState();
@@ -2053,7 +2053,7 @@ export class NativeComDriver {
       if (this.queued) this.controlEpoch++;
       this.agentId = null;
       this.agentExpires = 0;
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       await this.dismissVisualCursor();
       this.record?.('control.agent_released', { session_id: sessionId });
       this.emitState();
@@ -2069,7 +2069,7 @@ export class NativeComDriver {
       this.ownerId = null;
       this.ownerExpires = 0;
       this.automaticOwner = false;
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       this.controlEpoch++;
       this.emitState();
     }
@@ -2378,7 +2378,7 @@ export class NativeComDriver {
       const recipe = webAiRecipe(this.url);
       const effectiveStep: NativeComActionStepInput =
         step.action === 'drop_files' && recipe?.site === 'gemini' && (!step.upload_mode || step.upload_mode === 'auto' || step.upload_mode === 'drop')
-          ? { ...step, action: 'upload', upload_mode: 'paste', selector: step.selector ?? recipe.editor }
+          ? { ...step, action: 'upload', upload_mode: 'paste', selector: recipe.editor, ref: undefined, point: undefined }
           : step;
       const target = await this.evalRaw<{ mode: 'input' | 'file_chooser' | 'paste' | 'drop'; x: number; y: number; rect?: BrowserVisualTargetBox } | null>(
         uploadTargetScript(effectiveStep, true, origin));
@@ -3070,6 +3070,7 @@ export class NativeComDriver {
   private activeDownloads = new Set<string>();
   private recentDownloadAuthority?: {
     expiresAt: number;
+    retainUntil: number;
     docEpoch: number;
     mode: 'agent' | 'owner';
     actorId: string;
@@ -3078,23 +3079,34 @@ export class NativeComDriver {
     resolveFiles: () => Promise<Files>;
     check: () => void;
   };
+  private graceFlushTimer?: ReturnType<typeof setTimeout>;
 
-  private activeGraceDownloadAuthority() {
+  private clearDownloadGrace() {
+    clearTimeout(this.graceFlushTimer);
+    this.graceFlushTimer = undefined;
+    this.recentDownloadAuthority = undefined;
+  }
+
+  private activeGraceDownloadAuthority(downloadAtMs?: number) {
     const grace = this.recentDownloadAuthority;
     if (!grace) return undefined;
     const actorId = this.mode === 'agent' ? this.agentId : this.ownerId;
+    const now = Date.now();
     if (
-      this.closed || this.dialog || Date.now() > grace.expiresAt ||
+      this.closed || this.dialog || now > grace.retainUntil ||
       grace.docEpoch !== this.docEpoch || grace.mode !== this.mode || !actorId || grace.actorId !== actorId
     ) {
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
+      return undefined;
+    }
+    if (typeof downloadAtMs === 'number' && Number.isFinite(downloadAtMs) && downloadAtMs > grace.expiresAt) {
       return undefined;
     }
     try {
       grace.check();
       return grace;
     } catch {
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       return undefined;
     }
   }
@@ -3215,7 +3227,8 @@ export class NativeComDriver {
               itemResolve = undefined;
             } else if (capture) {
               if (!capture.eligible(item.id)) {
-                if (activeGrace && !activeGrace.excluded.has(item.id)) {
+                const itemAt = typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : Date.now();
+                if (activeGrace && !activeGrace.excluded.has(item.id) && itemAt <= activeGrace.expiresAt) {
                   itemResolve = activeGrace.resolveFiles;
                   itemBeforeCommit = activeGrace.check;
                   itemBudget = activeGrace.budget;
@@ -3224,9 +3237,12 @@ export class NativeComDriver {
                 }
               }
             } else if (!itemResolve && activeGrace && !activeGrace.excluded.has(item.id)) {
-              itemResolve = activeGrace.resolveFiles;
-              itemBeforeCommit = activeGrace.check;
-              itemBudget = activeGrace.budget;
+              const itemAt = typeof item.at === 'number' && Number.isFinite(item.at) ? item.at : Date.now();
+              if (itemAt <= activeGrace.expiresAt) {
+                itemResolve = activeGrace.resolveFiles;
+                itemBeforeCommit = activeGrace.check;
+                itemBudget = activeGrace.budget;
+              }
             }
             await this.saveDownload(item, itemBudget, itemResolve, itemBeforeCommit);
           } else {
@@ -3266,7 +3282,7 @@ export class NativeComDriver {
     this.capturingDownloads = true;
     try {
       await this.readDiagnostics(undefined, undefined, undefined, { ...capture, grace: priorGrace }, true);
-      this.recentDownloadAuthority = undefined;
+      this.clearDownloadGrace();
       const excluded = this.activeDownloads;
       const authorized = this.nativeDiagnosticsAvailable ? resolveFiles : undefined;
       check();
@@ -3283,8 +3299,11 @@ export class NativeComDriver {
       }
       const actorId = this.mode === 'agent' ? this.agentId : this.ownerId;
       if (authorized && this.nativeDiagnosticsAvailable && !this.closed && !this.dialog && actorId && (this.mode === 'agent' || this.mode === 'owner')) {
+        const now = Date.now();
+        this.clearDownloadGrace();
         this.recentDownloadAuthority = {
-          expiresAt: Date.now() + 20_000,
+          expiresAt: now + 20_000,
+          retainUntil: now + 90_000,
           docEpoch: this.docEpoch,
           mode: this.mode,
           actorId,
@@ -3293,6 +3312,15 @@ export class NativeComDriver {
           resolveFiles: authorized,
           check,
         };
+        if (!shouldUseFastCursor()) {
+          this.graceFlushTimer = setTimeout(() => {
+            this.graceFlushTimer = undefined;
+            if (this.activeGraceDownloadAuthority()) {
+              void this.readDiagnostics(undefined, undefined, undefined, undefined, true);
+            }
+          }, 5_500);
+          this.graceFlushTimer.unref();
+        }
       }
       return value;
     } finally {
@@ -3323,7 +3351,7 @@ export class NativeComDriver {
     this.controlEpoch++;
     this.ownerId = null;
     this.agentId = null;
-    this.recentDownloadAuthority = undefined;
+    this.clearDownloadGrace();
     this.stateListeners.clear();
     this.closePromise = dismiss.then(() => this.postBridge('/v1/close', {}, 5_000))
       .then(() => {})
